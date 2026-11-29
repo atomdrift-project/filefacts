@@ -33,6 +33,8 @@ pub(super) const TEXT_SHAPES: &[(&str, Holds)] = &[
     ("rexx_cms_exec", rexx_cms_exec),
     ("sap_abap_report", sap_abap_report),
     ("restructuredtext_document", restructuredtext_document),
+    ("llm_chat_template", llm_chat_template),
+    ("ollama_blob_text", ollama_blob_text),
 ];
 
 /// The name of the first shape `sniff` has.
@@ -101,6 +103,61 @@ fn gcc_specs(sniff: &Sniff<'_>) -> bool {
                     !name.is_empty() && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
                 })
         })
+}
+
+/// How far into a document [`llm_chat_template`] looks; Jinja chat templates
+/// run to tens of kilobytes and test `add_generation_prompt` near the end.
+const CHAT_TEMPLATE_LIMIT: usize = 64 * 1024;
+
+/// An LLM chat template with no name to type it. Ollama stores a model's Go
+/// template as a content-addressed blob (`blobs/sha256-<hex>`), and a Jinja
+/// `chat_template` is often saved bare. Either renders text the user never
+/// sees into every model turn, so the rules have to read it; unidentified, it
+/// was never analyzed at all, in a model store or on the wire.
+fn llm_chat_template(sniff: &Sniff<'_>) -> bool {
+    if sniff.ext_type().is_some_and(|ft| ft != FileType::Text) {
+        return false;
+    }
+    let data = sniff.text();
+    let head = data.get(..CHAT_TEMPLATE_LIMIT).unwrap_or(data);
+    if !text::head_is_text(head) {
+        return false;
+    }
+    let go = text::contains(head, b"{{")
+        && [
+            b".System".as_slice(),
+            b".Prompt",
+            b".Messages",
+            b".Response",
+        ]
+        .iter()
+        .any(|field| text::contains(head, field));
+    let jinja = text::contains(head, b"{%") && text::contains(head, b"add_generation_prompt");
+    go || jinja
+}
+
+/// A text layer in Ollama's content-addressed store: `blobs/sha256-<hex>` on
+/// disk, `.../blobs/sha256:<hex>` as the registry serves it. A model's SYSTEM
+/// prompt is plain prose there, with no name or marker to type it, and prose is
+/// left unidentified, so a prompt planted in one was never analyzed. Licenses
+/// share the store and become text too; JSON layers (params, messages) keep
+/// their own detection. The name gates it, so nothing else changes type.
+fn ollama_blob_text(sniff: &Sniff<'_>) -> bool {
+    let Some(name) = sniff.path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(hex) = name
+        .strip_prefix("sha256-")
+        .or_else(|| name.strip_prefix("sha256:"))
+    else {
+        return false;
+    };
+    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return false;
+    }
+    let data = sniff.text();
+    // Parsed rather than sniffed: a prompt may open with "[SYSTEM ...]".
+    text::head_is_text(data) && serde_json::from_slice::<serde::de::IgnoredAny>(data).is_err()
 }
 
 /// CMS REXX EXECs may be extensionless and otherwise look like comment-led
