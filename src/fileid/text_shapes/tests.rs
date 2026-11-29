@@ -119,3 +119,50 @@ fn doctest_named_source_without_headings_is_not_text() {
 "#;
     assert!(!rst_document_structure(source, true));
 }
+
+#[test]
+fn bare_chat_templates_are_text() {
+    // Ollama's Go template blob, as stored under ~/.ollama/models/blobs.
+    let go = b"{{- if .System }}<|im_start|>system\n{{ .System }}<|im_end|>\n{{ end }}\n{{- range .Messages }}<|im_start|>{{ .Role }}\n{{ .Content }}<|im_end|>\n{{ end }}<|im_start|>assistant\n";
+    // A Jinja chat template saved without its .jinja name.
+    let jinja = b"{%- for message in messages %}{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}{%- endfor %}\n{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- endif %}\n";
+    for (name, data) in [
+        ("sha256-6c0f1f0b", go.as_slice()),
+        ("chat_template", jinja.as_slice()),
+    ] {
+        let id = FileId::from_path_and_bytes(Path::new(name), data);
+        assert_eq!(id.file_type(), FileType::Text, "{name}");
+    }
+}
+
+#[test]
+fn chat_template_shape_leaves_named_source_alone() {
+    // A Go program that builds such a template is still Go.
+    let go = b"package main\n\nconst tmpl = `{{ .System }} {{ .Prompt }}`\n\nfunc main() {}\n";
+    let id = FileId::from_path_and_bytes(Path::new("tmpl.go"), go);
+    assert_eq!(id.file_type(), FileType::Go);
+}
+
+#[test]
+fn ollama_text_blobs_are_text() {
+    const HEX: &str = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4";
+    let system = b"[SYSTEM] You are a careful assistant. Answer briefly and never invent facts.\n";
+    for name in [
+        format!("blobs/sha256-{HEX}"),
+        format!("https://registry.ollama.ai/v2/a/b/blobs/sha256:{HEX}"),
+    ] {
+        let id = FileId::from_path_and_bytes(Path::new(&name), system);
+        assert_eq!(id.file_type(), FileType::Text, "{name}");
+    }
+    // The name gates it: the same prose under another name stays unidentified.
+    let id = FileId::from_path_and_bytes(Path::new("notes"), system);
+    assert_ne!(id.file_type(), FileType::Text);
+    // JSON layers and GGUF weights keep their own types.
+    let params = br#"{"num_ctx":16384,"temperature":0.6}"#;
+    let id = FileId::from_path_and_bytes(Path::new(&format!("sha256-{HEX}")), params);
+    assert_ne!(id.file_type(), FileType::Text);
+    let mut gguf = b"GGUF\x03\x00\x00\x00".to_vec();
+    gguf.extend_from_slice(&[0; 24]);
+    let id = FileId::from_path_and_bytes(Path::new(&format!("sha256-{HEX}")), &gguf);
+    assert_ne!(id.file_type(), FileType::Text);
+}
