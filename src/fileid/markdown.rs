@@ -8,7 +8,7 @@ pub(super) fn document_structure(data: &[u8]) -> bool {
     let complete_head = if data.len() > WINDOW {
         head.iter()
             .rposition(|b| *b == b'\n')
-            .map_or(&[][..], |i| &head[..=i])
+            .map_or(&[][..], |i| head.get(..=i).unwrap_or_default())
     } else {
         head
     };
@@ -180,7 +180,7 @@ fn prose_fences(head: &[u8]) -> bool {
     for line in lines {
         if let Some((marker, width)) = fence {
             let n = line.iter().take_while(|b| **b == marker).count();
-            if n >= width && line[n..].trim_ascii().is_empty() {
+            if n >= width && line.get(n..).unwrap_or_default().trim_ascii().is_empty() {
                 fence = None;
                 completed += 1;
                 if completed >= 2 && prose_between {
@@ -189,7 +189,7 @@ fn prose_fences(head: &[u8]) -> bool {
             }
         } else if let Some(&marker) = line.first().filter(|b| matches!(b, b'`' | b'~')) {
             let n = line.iter().take_while(|b| **b == marker).count();
-            if n >= 3 && (marker != b'`' || !line[n..].contains(&b'`')) {
+            if n >= 3 && (marker != b'`' || !line.get(n..).unwrap_or_default().contains(&b'`')) {
                 fence = Some((marker, n));
             }
         } else if !line.is_empty() {
@@ -216,7 +216,7 @@ fn without_inline_code(data: &[u8]) -> Vec<u8> {
     for line in data.split_inclusive(|b| *b == b'\n') {
         let mut i = 0;
         while i < line.len() {
-            if line[i] != b'`' {
+            if line.get(i) != Some(&b'`') {
                 i += 1;
                 continue;
             }
@@ -226,7 +226,12 @@ fn without_inline_code(data: &[u8]) -> Vec<u8> {
                 }
                 continue;
             }
-            let Some(end) = line[i + 1..].iter().position(|b| *b == b'`') else {
+            let Some(end) = line
+                .get(i + 1..)
+                .unwrap_or_default()
+                .iter()
+                .position(|b| *b == b'`')
+            else {
                 break;
             };
             let end = i + 1 + end;
@@ -234,7 +239,9 @@ fn without_inline_code(data: &[u8]) -> Vec<u8> {
                 i = end + 2;
                 continue;
             }
-            result[offset + i..=offset + end].fill(b' ');
+            if let Some(span) = result.get_mut(offset + i..=offset + end) {
+                span.fill(b' ');
+            }
             i = end + 1;
         }
         offset += line.len();
@@ -258,7 +265,7 @@ fn labeled_fences(head: &[u8]) -> bool {
     for line in lines {
         if let Some((marker, width)) = fence {
             let n = line.iter().take_while(|b| **b == marker).count();
-            if n >= width && line[n..].trim_ascii().is_empty() {
+            if n >= width && line.get(n..).unwrap_or_default().trim_ascii().is_empty() {
                 fence = None;
                 completed += 1;
                 if completed >= 2 {
@@ -269,7 +276,7 @@ fn labeled_fences(head: &[u8]) -> bool {
             continue;
         } else if let Some(&marker) = line.first().filter(|b| matches!(b, b'`' | b'~')) {
             let n = line.iter().take_while(|b| **b == marker).count();
-            if n < 3 || (marker == b'`' && line[n..].contains(&b'`')) {
+            if n < 3 || (marker == b'`' && line.get(n..).unwrap_or_default().contains(&b'`')) {
                 return false;
             }
             fence = Some((marker, n));
@@ -283,10 +290,12 @@ fn labeled_fences(head: &[u8]) -> bool {
 fn document_label(line: &[u8]) -> bool {
     (3..=80).contains(&line.len())
         && line.first().is_some_and(u8::is_ascii_alphabetic)
-        && line.last() == Some(&b':')
-        && line[..line.len() - 1]
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'-' | b'(' | b')'))
+        && line.split_last().is_some_and(|(last, rest)| {
+            *last == b':'
+                && rest.iter().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'-' | b'(' | b')')
+                })
+        })
 }
 
 /// A bullet (`-`, `*`, `+`) or ordered (`1.`, `1)`) list marker followed by a
