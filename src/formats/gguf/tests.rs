@@ -419,3 +419,55 @@ fn parse_skips_whole_file_passes_for_a_model() {
     assert!(parsed.text().is_empty());
     assert!(parsed.values().get("gguf.chat_templates").is_some());
 }
+
+#[test]
+fn layout_reads_the_regions_from_the_header_alone() {
+    let file = model().build(b"MZ payload");
+    let (v, _) = run(&file);
+    let data_offset = v
+        .lookup(value_key!("gguf.data_offset"))
+        .unwrap()
+        .as_u64()
+        .unwrap();
+    let data_end = v
+        .lookup(value_key!("gguf.data_end"))
+        .unwrap()
+        .as_u64()
+        .unwrap();
+    let want = Layout {
+        data_offset,
+        data_end: Some(data_end),
+    };
+    assert_eq!(layout(&file), Some(want));
+    // The header is enough; the weights and tail need not be present.
+    assert_eq!(layout(&file[..data_offset as usize]), Some(want));
+    // A prefix that ends inside the header, or another format, has none.
+    assert_eq!(layout(&file[..24]), None);
+    assert_eq!(layout(b"MZ\x90\x00not a model"), None);
+}
+
+#[test]
+fn long_metadata_strings_outside_the_tokenizer_are_reported() {
+    let payload = "TVqQAAMAAAAEAAAA//8AALgAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAA4fug4AtAnNIbgBTM0hVGhpcyBwcm9ncmFtIGNhbm5vdCBiZSBydW4gaW4gRE9TIG1vZGUuDQ0KJAAAAAAAAABQRQAATAEDAA".repeat(4);
+    let file = Builder::new()
+        .string("general.architecture", "qwen3")
+        .string("general.name", "Qwen3 1.7B")
+        .string("general.description", &payload)
+        .string("tokenizer.huggingface.json", &"x".repeat(4096))
+        .string("tokenizer.chat_template", TEMPLATE)
+        .tensor("w", 64)
+        .build(&[]);
+    let (v, m) = run(&file);
+    let strings = v.lookup(value_key!("gguf.metadata_strings")).unwrap();
+    let strings = strings.as_array().unwrap();
+    // The short name, the tokenizer's own JSON and the template stay out.
+    assert_eq!(strings.len(), 1);
+    assert_eq!(strings[0]["key"], "general.description");
+    let offset = strings[0]["offset"].as_u64().unwrap() as usize;
+    let length = strings[0]["length"].as_u64().unwrap() as usize;
+    assert_eq!(&file[offset..offset + length], payload.as_bytes());
+    assert_eq!(
+        metric(&m, &metric!("gguf.largest_metadata_string")),
+        Some(payload.len() as f64)
+    );
+}

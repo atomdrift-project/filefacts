@@ -193,6 +193,12 @@ pub mod recover {
     pub use crate::formats::jphp::class_frames as jphp_class_frames;
 }
 
+/// GGUF model layout, for hosts that read a model's header and the bytes past
+/// its last tensor without loading its weights.
+pub mod gguf {
+    pub use crate::formats::gguf::{Layout, layout};
+}
+
 pub mod cache;
 pub mod fileid;
 pub mod values;

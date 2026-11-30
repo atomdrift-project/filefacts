@@ -20,6 +20,10 @@
 //!   string, so a consumer can read the template without a second parser
 //! - `gguf.duplicate_keys[]`: metadata keys stored more than once, which
 //!   loaders resolve differently
+//! - `gguf.metadata_strings[]`: `{key, offset, length}` of the other string
+//!   values of at least [`MIN_METADATA_STRING`] bytes outside `tokenizer.*`,
+//!   where a payload can ride in a field no runtime reads; and the
+//!   `gguf.largest_metadata_string` metric, the longest such value in bytes
 //! - `gguf.data_offset` and `gguf.data_end`: where tensor data starts and
 //!   where the last tensor ends, when every tensor type is known
 //! - `gguf.truncated`: the input ends before `gguf.data_end` (a header-only
@@ -55,6 +59,12 @@ const MAX_ARRAY_DEPTH: u8 = 3;
 const MAX_DIMS: u32 = 8;
 /// Largest `general.alignment` honored; llama.cpp requires a power of two.
 const MAX_ALIGNMENT: u64 = 1 << 30;
+/// Shortest metadata string reported in `gguf.metadata_strings`: a name or
+/// a version string stays out, a sentence, a command or a payload comes in.
+const MIN_METADATA_STRING: usize = 64;
+/// Metadata strings reported per model.
+const MAX_METADATA_STRINGS: usize = 16;
+
 /// Bytes inspected when counting non-zero padding or trailing bytes.
 const NONZERO_WINDOW: usize = 1 << 20;
 
@@ -222,6 +232,10 @@ struct Header<'a> {
     alignment: u64,
     architecture: Option<&'a [u8]>,
     templates: Vec<Template<'a>>,
+    /// Long string values outside the tokenizer and the chat templates.
+    strings: Vec<Template<'a>>,
+    /// The longest string value outside the tokenizer and the chat templates.
+    largest_string: usize,
     duplicate_keys: Vec<&'a [u8]>,
     /// Where the tensor index ends.
     index_end: Option<usize>,
@@ -230,6 +244,31 @@ struct Header<'a> {
     /// Where the last tensor ends.
     data_end: Option<u64>,
     unknown_types: Vec<u32>,
+}
+
+/// Where a GGUF model's regions lie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    /// Where the tensor data begins; everything before it is the header.
+    pub data_offset: u64,
+    /// Where the last tensor ends, or `None` when a tensor type is unknown.
+    /// Bytes past it are read by no runtime.
+    pub data_end: Option<u64>,
+}
+
+/// The layout of the GGUF model that `prefix` begins, read from its header
+/// alone, or `None` when `prefix` is not one or ends inside its header. Lets a
+/// host keep a model's header and tail without loading its weights.
+#[must_use]
+pub fn layout(prefix: &[u8]) -> Option<Layout> {
+    if !is_gguf(prefix) {
+        return None;
+    }
+    let h = walk(prefix)?;
+    Some(Layout {
+        data_offset: h.data_offset?,
+        data_end: h.data_end,
+    })
 }
 
 /// Whether `data` opens with a GGUF header this extractor reads: the magic
@@ -331,6 +370,17 @@ fn read_entry<'a>(
                 h.architecture = Some(text);
             }
         }
+        T_STRING if !key.starts_with(b"tokenizer.") => {
+            let (offset, text) = r.string()?;
+            h.largest_string = h.largest_string.max(text.len());
+            if text.len() >= MIN_METADATA_STRING && h.strings.len() < MAX_METADATA_STRINGS {
+                h.strings.push(Template {
+                    key,
+                    offset,
+                    length: text.len(),
+                });
+            }
+        }
         T_U32 if key == KEY_ALIGNMENT => {
             let alignment = u64::from(r.u32()?);
             if alignment.is_power_of_two() && alignment <= MAX_ALIGNMENT {
@@ -410,6 +460,23 @@ pub(crate) fn extract(bytes: &[u8], values: &mut Values, metrics: &mut Metrics) 
         values.insert_key(
             value_key!("gguf.chat_templates"),
             JsonValue::Array(templates),
+        );
+    }
+    if !h.strings.is_empty() {
+        let strings = h
+            .strings
+            .iter()
+            .map(|s| json!({"key": lossy(s.key), "offset": s.offset, "length": s.length}))
+            .collect();
+        values.insert_key(
+            value_key!("gguf.metadata_strings"),
+            JsonValue::Array(strings),
+        );
+    }
+    if h.largest_string > 0 {
+        metrics.insert(
+            metric!("gguf.largest_metadata_string"),
+            h.largest_string as f64,
         );
     }
     if !h.duplicate_keys.is_empty() {

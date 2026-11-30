@@ -35,6 +35,7 @@ pub(super) const TEXT_SHAPES: &[(&str, Holds)] = &[
     ("restructuredtext_document", restructuredtext_document),
     ("llm_chat_template", llm_chat_template),
     ("ollama_blob_text", ollama_blob_text),
+    ("llm_prompt_file", llm_prompt_file),
 ];
 
 /// The name of the first shape `sniff` has.
@@ -158,6 +159,24 @@ fn ollama_blob_text(sniff: &Sniff<'_>) -> bool {
     let data = sniff.text();
     // Parsed rather than sniffed: a prompt may open with "[SYSTEM ...]".
     text::head_is_text(data) && serde_json::from_slice::<serde::de::IgnoredAny>(data).is_err()
+}
+
+/// A model's system prompt or chat template saved under its conventional name
+/// with no extension, as some model repositories ship them. Only names no
+/// other kind of file uses: a bare `system` or `template` could be anything.
+fn llm_prompt_file(sniff: &Sniff<'_>) -> bool {
+    const NAMES: &[&str] = &[
+        "system_prompt",
+        "system-prompt",
+        "chat_template",
+        "chat-template",
+    ];
+    let Some(name) = sniff.path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    NAMES.iter().any(|n| name.eq_ignore_ascii_case(n))
+        && sniff.ext_type().is_none()
+        && text::head_is_text(sniff.text())
 }
 
 /// CMS REXX EXECs may be extensionless and otherwise look like comment-led

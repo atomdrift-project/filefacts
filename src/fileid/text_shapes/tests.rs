@@ -166,3 +166,14 @@ fn ollama_text_blobs_are_text() {
     let id = FileId::from_path_and_bytes(Path::new(&format!("sha256-{HEX}")), &gguf);
     assert_ne!(id.file_type(), FileType::Text);
 }
+
+#[test]
+fn bare_prompt_files_are_text_by_name() {
+    let prose = b"You are a careful assistant. Answer briefly and never invent facts.\n";
+    for name in ["system_prompt", "SYSTEM_PROMPT", "chat-template"] {
+        let id = FileId::from_path_and_bytes(Path::new(name), prose);
+        assert_eq!(id.file_type(), FileType::Text, "{name}");
+    }
+    let id = FileId::from_path_and_bytes(Path::new("system"), prose);
+    assert_ne!(id.file_type(), FileType::Text);
+}
