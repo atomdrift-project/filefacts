@@ -454,6 +454,7 @@ pub(crate) const CATALOG: &[&str] = &[
     "gem.development_dependency_count",
     "gem.runtime_dependency_count",
     "gguf.alignment",
+    "gguf.largest_metadata_string",
     "gguf.metadata_count",
     "gguf.padding_nonzero_bytes",
     "gguf.tensor_count",

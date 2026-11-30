@@ -356,6 +356,7 @@ pub(crate) const VALUE_CATALOG: &[&str] = &[
     "gguf.data_end",
     "gguf.data_offset",
     "gguf.duplicate_keys",
+    "gguf.metadata_strings",
     "gguf.truncated",
     "gguf.unknown_tensor_types",
     "go_manifest.kind",
