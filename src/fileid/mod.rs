@@ -1143,6 +1143,31 @@ fn extension(sniff: &Sniff<'_>) -> Option<Detection> {
     if !data.is_empty() && file_type.strength() == file_type::Strength::MagicDefined {
         return misnamed();
     }
+    // OpenVMS command files and captures named after Internet hosts also
+    // end in .com. A structured text body can resolve this ambiguity.
+    if file_type == FileType::DosCom {
+        let body = text::strip_utf8_bom(data).trim_ascii_start();
+        if body.starts_with(b"$")
+            && body
+                .split(|&byte| byte == b'\n')
+                .filter(|line| line.trim_ascii_start().starts_with(b"$"))
+                .take(2)
+                .count()
+                == 2
+            && text::control_bytes(body, text::Controls::Text) == 0
+            && std::str::from_utf8(body).is_ok()
+        {
+            return Some(Detection::named(FileType::Text, DetectionSource::Heuristic));
+        }
+        if matches!(body.first(), Some(b'{' | b'['))
+            && serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok()
+        {
+            return Some(Detection::named(FileType::Json, DetectionSource::Heuristic));
+        }
+        if data.len() > dos::DOS_COM_MAX_SIZE {
+            return misnamed();
+        }
+    }
     // `.m` is shared by Objective-C, MATLAB and Mercury. Objective-C carries
     // directives the scorer knows (`#import`, `@interface`) or at least C
     // statement structure; text with neither is not Objective-C because of

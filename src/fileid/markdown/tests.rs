@@ -52,6 +52,66 @@ fn readmes_with_program_examples_remain_markdown() {
 }
 
 #[test]
+fn prose_sections_with_indented_examples_are_markdown() {
+    let doc = b"# Bot analysis\n\nCode for the botnet appears here.\n\nThis bot has two parts in total:\n\n1. A constantly executing TCP server.\n2. A program executed every ten minutes.\n\nThe controller can change which addresses use the relay.\nPermission by address can be given or revoked.\nIt looks like access to relays was sold.\n\n## Analysis\n\n    exec($command);\n";
+    let id = FileId::from_path_and_bytes(Path::new("README.md"), doc);
+    assert_eq!(id.file_type(), FileType::Markdown);
+    assert!(!id.extension_mismatch());
+
+    let code = b"# Script description\nimport os\nimport sys\ndef run():\n    return os.getcwd()\n# Another heading\nprint(run())\n";
+    assert_eq!(
+        FileId::from_path_and_bytes(Path::new("notes.md"), code).file_type(),
+        FileType::Python
+    );
+    let docstring = b"# Guide\n\"\"\"\nThis script has several descriptive words.\nAnother line of ordinary description appears here.\nA third line has enough words too.\n# Another heading\n\"\"\"\nimport os\nimport sys\nprint(os.getcwd())\n";
+    assert_eq!(
+        FileId::from_path_and_bytes(Path::new("notes.md"), docstring).file_type(),
+        FileType::Python
+    );
+}
+
+#[test]
+fn inline_code_in_prose_does_not_turn_document_into_source() {
+    let doc = b"# Runner\n\n`runner.c` is the daemon implementation.\n\nThe server waits on a pipe for requests.\nIt loads the received program in a child.\nThe parent continues to wait for requests.\n\nUse `memexec($_GET['url'], $_GET['args'])` in a web page.\n\n## TODO\nMore documentation follows here.\n";
+    assert_eq!(
+        FileId::from_path_and_bytes(Path::new("README.md"), doc).file_type(),
+        FileType::Markdown
+    );
+    let source = b"# Runner\nimport os\nimport sys\nprint('ordinary text with several words here')\nprint('another descriptive line with many words')\nprint('one more descriptive line with several words')\n# TODO\nexec('print(1)')\n";
+    assert_eq!(
+        FileId::from_path_and_bytes(Path::new("notes.md"), source).file_type(),
+        FileType::Python
+    );
+}
+
+#[test]
+fn tutorial_without_title_with_fenced_examples_is_markdown() {
+    let doc = b"The console can run commands when a session is opened.\n\n```bash\nreaction set\n```\n\nThe following example connects a client to the server.\n\n```python\nimport asyncio\nasyncio.run(main())\n```\n";
+    assert_eq!(
+        FileId::from_path_and_bytes(Path::new("tutorial.md"), doc).file_type(),
+        FileType::Markdown
+    );
+    let source = b"import os # this source file has a long explanatory comment here\n\n```python\nexample\n```\n\nAnother example is shown in the next block.\n\n```python\nexample\n```\n";
+    assert!(!document_structure(source));
+}
+
+#[test]
+fn labeled_fenced_catalog_is_markdown() {
+    let doc = b"Extension(s):\n```\n.RYK\n```\nRansom Note(s):\n```\nRyukReadMe.txt\n```\n```\nYour files are encrypted.\n```\n";
+    assert_eq!(
+        FileId::from_path_and_bytes(Path::new("README.md"), doc).file_type(),
+        FileType::Markdown
+    );
+    for code in [
+        b"#!/bin/sh\necho test\n```\nx\n```\n```\ny\n```\n".as_slice(),
+        b"Label:\nprint('payload')\n```\nx\n```\n```\ny\n```\n",
+        b"Label:\n```\nx\n```\nSome prose\n```\ny\n```\n",
+    ] {
+        assert!(!document_structure(code));
+    }
+}
+
+#[test]
 fn fenced_document_shapes() {
     for bytes in [
         b"# Guide\n\n```js\nconst x = require('fs');\n```\n".as_slice(),
