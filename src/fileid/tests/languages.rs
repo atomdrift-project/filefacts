@@ -621,6 +621,26 @@ fn dos_com_with_source_extension_is_data() {
     assert_detect("prog.com", &pe_stub(), FileType::Pe);
 }
 
+#[test]
+fn dot_com_with_structured_text_uses_the_body_type() {
+    assert_detect(
+        "test.com",
+        b"$! OpenVMS command procedure\r\n$ write sys$output \"hello\"\r\n$ exit\r\n",
+        FileType::Text,
+    );
+    assert_detect(
+        "example.com",
+        br#"{"version":"1","dependencies":[]}"#,
+        FileType::Json,
+    );
+    // Two apparent command lines do not decide the type of a binary image.
+    assert_detect(
+        "program.com",
+        b"$! one\n$! two\n\xb4\x4c\xcd\x21",
+        FileType::DosCom,
+    );
+}
+
 /// Content-addressed stores name files by hash or give them a generic data
 /// suffix, so a COM program there has no `.com` to go on.
 #[test]

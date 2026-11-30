@@ -663,6 +663,38 @@ pub(super) fn scored_type(sniff: &Sniff<'_>) -> Option<FileType> {
     // content rather than indentation.
     let body = data.trim_ascii_start();
     let head = body.get(..SCAN_LIMIT).unwrap_or(body);
+    // WHOIS transcripts may contain `>>>` status banners that resemble
+    // interpreter prompts. Multiple registry fields establish that these are
+    // response data, not Python source.
+    let mut whois_fields = [false; 3];
+    for line in head.split(|&b| b == b'\n') {
+        let line = line.trim_ascii();
+        whois_fields[0] |= line.starts_with(b"Domain Name:");
+        whois_fields[1] |= line.starts_with(b"Registry Domain ID:");
+        whois_fields[2] |= line.starts_with(b"Registrar WHOIS Server:");
+    }
+    if whois_fields.into_iter().all(|field| field) {
+        return Some(FileType::Text);
+    }
+    // Boo source resembles Python but uses .NET imports and typed `def`
+    // declarations that are not Python syntax. Keep it searchable as text;
+    // a Python program merely renamed .boo must still be identified by code.
+    if sniff
+        .path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("boo"))
+        && head.split(|&b| b == b'\n').any(|line| {
+            let line = line.trim_ascii();
+            (line.starts_with(b"public def ") || line.starts_with(b"public static def "))
+                && contains(line, b" as ")
+        })
+        && head.split(|&b| b == b'\n').any(|line| {
+            let line = line.trim_ascii();
+            line == b"import System" || line.starts_with(b"import System.")
+        })
+    {
+        return Some(FileType::Text);
+    }
     // Ring Qt programs can contain SQL `exec(...)` calls and otherwise score
     // as Python. Preserve them as searchable text until Ring has a language
     // parser; a Python string merely mentioning Ring is not a load statement.

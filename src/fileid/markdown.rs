@@ -5,6 +5,19 @@ const WINDOW: usize = 16 * 1024;
 pub(super) fn document_structure(data: &[u8]) -> bool {
     let data = super::strip_utf8_bom(data);
     let head = data.get(..WINDOW).unwrap_or(data);
+    let complete_head = if data.len() > WINDOW {
+        head.iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(&[][..], |i| &head[..=i])
+    } else {
+        head
+    };
+    if labeled_fences(complete_head) {
+        return true;
+    }
+    if prose_fences(complete_head) {
+        return true;
+    }
     let mut lines = head.split(|b| *b == b'\n');
     let Some(mut first) = lines.find(|line| !line.trim_ascii().is_empty()) else {
         return false;
@@ -66,6 +79,7 @@ pub(super) fn document_structure(data: &[u8]) -> bool {
     }
 
     let mut fence = None;
+    let mut prose_lines = 0;
     let mut in_list = false;
     for line in lines {
         // A truncated final line cannot establish a closing fence.
@@ -77,6 +91,34 @@ pub(super) fn document_structure(data: &[u8]) -> bool {
         let Some(line) = line.get(spaces..) else {
             continue;
         };
+        // A document can use indented examples without any fenced blocks.
+        // Several ordinary prose lines followed by another heading establish
+        // document structure, provided the opening section is not source.
+        if fence.is_none() && spaces == 0 {
+            let trimmed = line.trim_ascii();
+            let hashes = trimmed.iter().take_while(|b| **b == b'#').count();
+            if (1..=6).contains(&hashes)
+                && trimmed.get(hashes).is_some_and(u8::is_ascii_whitespace)
+                && prose_lines >= 3
+            {
+                let before = line.as_ptr() as usize - head.as_ptr() as usize;
+                if head.get(document_start..before).is_some_and(|prefix| {
+                    !prefix.windows(3).any(|w| w == b"\"\"\"" || w == b"'''")
+                        && super::heuristics::detect_from_content(&without_inline_code(prefix))
+                            .is_none()
+                }) {
+                    return true;
+                }
+            }
+            if trimmed.first().is_some_and(u8::is_ascii_alphabetic)
+                && trimmed.iter().filter(|b| **b == b' ').count() >= 4
+                && !trimmed.contains(&b'=')
+                && !trimmed.contains(&b';')
+                && !trimmed.contains(&b'{')
+            {
+                prose_lines += 1;
+            }
+        }
         if fence.is_none() && spaces <= 3 && !line.trim_ascii().is_empty() {
             in_list = list_item(line);
         }
@@ -112,6 +154,139 @@ pub(super) fn document_structure(data: &[u8]) -> bool {
         }
     }
     false
+}
+
+// Some tutorials begin directly with a paragraph rather than a title.
+// Require a prose introduction and two complete fenced examples separated
+// by more prose, so a source file quoting one example does not qualify.
+fn prose_fences(head: &[u8]) -> bool {
+    let mut lines = head.split(|b| *b == b'\n').map(|line| line.trim_ascii());
+    let Some(first) = lines.find(|line| !line.is_empty()) else {
+        return false;
+    };
+    if !first.first().is_some_and(u8::is_ascii_alphabetic)
+        || first
+            .split(|b| b.is_ascii_whitespace())
+            .filter(|s| !s.is_empty())
+            .count()
+            < 8
+        || super::heuristics::detect_from_content(first).is_some()
+    {
+        return false;
+    }
+    let mut fence = None;
+    let mut completed = 0;
+    let mut prose_between = false;
+    for line in lines {
+        if let Some((marker, width)) = fence {
+            let n = line.iter().take_while(|b| **b == marker).count();
+            if n >= width && line[n..].trim_ascii().is_empty() {
+                fence = None;
+                completed += 1;
+                if completed >= 2 && prose_between {
+                    return true;
+                }
+            }
+        } else if let Some(&marker) = line.first().filter(|b| matches!(b, b'`' | b'~')) {
+            let n = line.iter().take_while(|b| **b == marker).count();
+            if n >= 3 && (marker != b'`' || !line[n..].contains(&b'`')) {
+                fence = Some((marker, n));
+            }
+        } else if !line.is_empty() {
+            if completed == 0 && super::heuristics::detect_from_content(line).is_some() {
+                return false;
+            }
+            if completed == 1
+                && line.first().is_some_and(u8::is_ascii_alphabetic)
+                && line.split(|b| *b == b' ').count() >= 5
+            {
+                prose_between = true;
+            }
+        }
+    }
+    false
+}
+
+// Inline examples in prose can resemble executable source to the language
+// sniffer. Mask only complete single-backtick spans on one line; unmatched
+// markers and multi-backtick constructs remain available as source evidence.
+fn without_inline_code(data: &[u8]) -> Vec<u8> {
+    let mut result = data.to_vec();
+    let mut offset = 0;
+    for line in data.split_inclusive(|b| *b == b'\n') {
+        let mut i = 0;
+        while i < line.len() {
+            if line[i] != b'`' {
+                i += 1;
+                continue;
+            }
+            if line.get(i + 1) == Some(&b'`') {
+                while line.get(i) == Some(&b'`') {
+                    i += 1;
+                }
+                continue;
+            }
+            let Some(end) = line[i + 1..].iter().position(|b| *b == b'`') else {
+                break;
+            };
+            let end = i + 1 + end;
+            if line.get(end + 1) == Some(&b'`') {
+                i = end + 2;
+                continue;
+            }
+            result[offset + i..=offset + end].fill(b' ');
+            i = end + 1;
+        }
+        offset += line.len();
+    }
+    result
+}
+
+/// A catalog can start with labels and fenced values instead of a heading.
+/// Require two complete fences and only labels between them, so a source file
+/// that happens to quote a fence does not acquire a document identity.
+fn labeled_fences(head: &[u8]) -> bool {
+    let mut lines = head.split(|b| *b == b'\n').map(|line| line.trim_ascii());
+    let Some(first) = lines.find(|line| !line.is_empty()) else {
+        return false;
+    };
+    if !document_label(first) {
+        return false;
+    }
+    let mut fence = None;
+    let mut completed = 0;
+    for line in lines {
+        if let Some((marker, width)) = fence {
+            let n = line.iter().take_while(|b| **b == marker).count();
+            if n >= width && line[n..].trim_ascii().is_empty() {
+                fence = None;
+                completed += 1;
+                if completed >= 2 {
+                    return true;
+                }
+            }
+        } else if line.is_empty() || document_label(line) {
+            continue;
+        } else if let Some(&marker) = line.first().filter(|b| matches!(b, b'`' | b'~')) {
+            let n = line.iter().take_while(|b| **b == marker).count();
+            if n < 3 || (marker == b'`' && line[n..].contains(&b'`')) {
+                return false;
+            }
+            fence = Some((marker, n));
+        } else {
+            return false;
+        }
+    }
+    false
+}
+
+fn document_label(line: &[u8]) -> bool {
+    (3..=80).contains(&line.len())
+        && line.first().is_some_and(u8::is_ascii_alphabetic)
+        && line.last() == Some(&b':')
+        && line[..line.len() - 1]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'-' | b'(' | b')'))
 }
 
 /// A bullet (`-`, `*`, `+`) or ordered (`1.`, `1)`) list marker followed by a

@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn whois_response_is_text_not_a_python_session() {
+    let response = b"Server: 127.0.0.1\nAddress: 127.0.0.1#53\n\n>>> Last update of whois database: 2019-06-13 <<<\nDomain Name: EXAMPLE.COM\nRegistry Domain ID: 123_DOMAIN_COM\nRegistrar WHOIS Server: whois.example.com\n";
+    assert_eq!(detect_from_content(response), Some(FileType::Text));
+    let code = b"print('Domain Name: EXAMPLE.COM')\nprint('Registry Domain ID: 123')\nprint('Registrar WHOIS Server: whois.example.com')\n";
+    assert_ne!(detect_from_content(code), Some(FileType::Text));
+}
+
+#[test]
+fn boo_dotnet_typed_functions_are_text_not_python() {
+    let boo = b"import System\nimport Microsoft.Win32\npublic def initialize(command as string):\n    print command\n";
+    assert_eq!(
+        scored_type(&Sniff::new(Path::new("module.boo"), boo)),
+        Some(FileType::Text)
+    );
+    let python = b"import os\nimport sys\ndef run():\n    print(os.getcwd())\n";
+    assert_eq!(
+        scored_type(&Sniff::new(Path::new("module.boo"), python)),
+        Some(FileType::Python)
+    );
+}
+
+#[test]
 fn sectioned_desktop_config_does_not_score_as_python() {
     let config = b"; examples mention self. except def exec(\n[colors]\nbackground = #222222\nforeground = #ffffff\n[bar/example]\nmonitor = ${env:MONITOR:}\nwidth = 100%\n";
     assert_eq!(detect_from_content(config), Some(FileType::Text));
