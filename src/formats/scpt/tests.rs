@@ -1,6 +1,35 @@
 use super::*;
 
 #[test]
+fn compiled_jxa_exposes_its_javascript_without_a_filename() {
+    let source = "'é⚙️'.length";
+    let mut bytes = JXA_MAGIC.to_vec();
+    plist::to_writer_binary(&mut bytes, &json!({ "script": source })).unwrap();
+    bytes.extend_from_slice(JXA_FOOTER);
+
+    let parsed = crate::open(&bytes);
+    assert_eq!(parsed.fileid().file_type(), crate::FileType::AppleScript);
+    assert!(parsed.errors().is_empty());
+    let scripts: Vec<_> = parsed.embedded_sources().collect();
+    assert_eq!(scripts.len(), 1);
+    assert_eq!(scripts[0].file_type, Some(crate::FileType::JavaScript));
+    assert_eq!(scripts[0].source, source);
+    assert_eq!(
+        parsed.values().as_json().pointer(&scripts[0].pointer),
+        Some(&json!(source))
+    );
+}
+
+#[test]
+fn malformed_compiled_jxa_reports_a_parse_error() {
+    let mut bytes = JXA_MAGIC.to_vec();
+    bytes.extend_from_slice(b"bplist00broken");
+    let parsed = crate::open(&bytes);
+    assert!(!parsed.errors().is_empty());
+    assert_eq!(parsed.embedded_sources().count(), 0);
+}
+
+#[test]
 fn compiled_base64_exposes_decoded_text_without_changing_call_arguments() {
     let bytes = include_bytes!("../../../tests/fixtures/base64.scpt");
     let parsed = crate::open(bytes);

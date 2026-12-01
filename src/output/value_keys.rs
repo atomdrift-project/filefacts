@@ -860,6 +860,7 @@ pub(crate) const VALUE_CATALOG: &[&str] = &[
     "rtf.objects",
     "rtf.shape",
     "rtf.version",
+    "scpt.jxa_source",
     "scpt.limits",
     "scpt.version",
     "shell.literal_command_flows",
