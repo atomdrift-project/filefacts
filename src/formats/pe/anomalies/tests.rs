@@ -126,3 +126,50 @@ fn prose_sections_separate_from_code_and_padding() {
         b"the quick brown fox jumps over the lazy dog"
     ));
 }
+
+/// The early exit decides exactly as reading every byte did, on both sides
+/// of each threshold and with the unprintable bytes early, late or spread.
+#[test]
+fn prose_early_exit_matches_a_full_count() {
+    fn full_count(bytes: &[u8]) -> bool {
+        let trimmed = bytes
+            .iter()
+            .rposition(|&b| b != 0)
+            .and_then(|last| bytes.get(..=last))
+            .unwrap_or_default();
+        if trimmed.len() < 256 {
+            return false;
+        }
+        let (mut printable, mut spaces, mut letters) = (0_usize, 0_usize, 0_usize);
+        for &b in trimmed {
+            printable +=
+                usize::from((0x20..0x7f).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r'));
+            spaces += usize::from(b == b' ');
+            letters += usize::from(b.is_ascii_alphabetic());
+        }
+        let len = trimmed.len() as f64;
+        printable as f64 / len >= 0.95
+            && spaces as f64 / len >= 0.08
+            && letters as f64 / len >= 0.60
+    }
+    let words = b"the quick brown fox jumps over the lazy dog ".repeat(400);
+    for unprintable_per_mille in [0, 10, 49, 50, 51, 60, 300] {
+        for place in ["front", "back", "spread"] {
+            let mut bytes = words.clone();
+            let n = bytes.len() * unprintable_per_mille / 1000;
+            for i in 0..n {
+                let at = match place {
+                    "front" => i,
+                    "back" => bytes.len() - 1 - i,
+                    _ => i * bytes.len() / n.max(1),
+                };
+                bytes[at] = 0x01;
+            }
+            assert_eq!(
+                section_is_prose(&bytes),
+                full_count(&bytes),
+                "{unprintable_per_mille}/1000 unprintable, {place}"
+            );
+        }
+    }
+}

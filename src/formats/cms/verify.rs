@@ -190,9 +190,8 @@ pub(super) fn public_key_bits(cert: &Certificate) -> Option<u32> {
     let spki = &cert.tbs_certificate.subject_public_key_info;
     match key_scheme(cert)? {
         Scheme::Rsa => {
-            let key =
-                rsa::RsaPublicKey::from_pkcs1_der(spki.subject_public_key.raw_bytes()).ok()?;
-            u32::try_from(key.n().bits()).ok()
+            let key = rsa::PublicKey::from_pkcs1_der(spki.subject_public_key.raw_bytes()).ok()?;
+            Some(key.n().bit_width())
         }
         Scheme::Ecdsa => match spki.algorithm.parameters.as_ref()?.decode_as().ok()? {
             CURVE_P256 => Some(256),
@@ -421,7 +420,7 @@ pub(super) fn verify_rsa_prehashed(
     signature: &[u8],
 ) -> Verdict {
     use rsa::pkcs1::DecodeRsaPublicKey;
-    use rsa::{Pkcs1v15Sign, RsaPublicKey};
+    use rsa::{Pkcs1v15Sign, PublicKey};
     use sha2::{Sha384, Sha512};
 
     let scheme = match alg {
@@ -436,7 +435,7 @@ pub(super) fn verify_rsa_prehashed(
         .subject_public_key_info
         .subject_public_key
         .raw_bytes();
-    let Ok(public_key) = RsaPublicKey::from_pkcs1_der(spk_bits) else {
+    let Ok(public_key) = PublicKey::from_pkcs1_der(spk_bits) else {
         return Verdict::Unsupported;
     };
     if public_key.verify(scheme, digest, signature).is_ok() {
@@ -447,7 +446,7 @@ pub(super) fn verify_rsa_prehashed(
 }
 
 fn verify_rsa(cert: &Certificate, digest: DigestAlg, message: &[u8], signature: &[u8]) -> Verdict {
-    use rsa::RsaPublicKey;
+    use rsa::PublicKey;
     use rsa::pkcs1::DecodeRsaPublicKey;
     use rsa::pkcs1v15::{Signature, VerifyingKey};
     use rsa::signature::Verifier;
@@ -460,7 +459,7 @@ fn verify_rsa(cert: &Certificate, digest: DigestAlg, message: &[u8], signature: 
         .subject_public_key_info
         .subject_public_key
         .raw_bytes();
-    let Ok(public_key) = RsaPublicKey::from_pkcs1_der(spk_bits) else {
+    let Ok(public_key) = PublicKey::from_pkcs1_der(spk_bits) else {
         return Verdict::Unsupported;
     };
     let Ok(sig) = Signature::try_from(signature) else {

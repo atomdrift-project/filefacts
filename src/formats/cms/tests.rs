@@ -1413,9 +1413,9 @@ fn small_rsa_keys_are_flagged_weak() {
 
     let mut modulus = vec![0xC5_u8; 128];
     modulus[127] |= 1;
-    let small = rsa::RsaPublicKey::new(
-        rsa::BigUint::from_bytes_be(&modulus),
-        rsa::BigUint::from(65_537_u32),
+    let small = rsa::PublicKey::new(
+        rsa::BoxedUint::from_be_slice_vartime(&modulus),
+        rsa::BoxedUint::from_be_slice_vartime(&65_537_u32.to_be_bytes()),
     )
     .unwrap();
     let der = small.to_pkcs1_der().unwrap();

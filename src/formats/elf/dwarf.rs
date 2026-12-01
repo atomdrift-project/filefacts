@@ -247,32 +247,27 @@ fn emit_units(sections: &DwarfSections<'_>, values: &mut Values, metrics: &mut M
             continue;
         };
         let mut entries = header.entries(abbrevs);
-        let Ok(Some((_, root))) = entries.next_dfs() else {
+        let Ok(Some(root)) = entries.next_dfs() else {
             continue;
         };
         let mut cu_name: Option<String> = None;
         let mut cu_comp_dir: Option<String> = None;
 
-        let mut attrs = root.attrs();
-        let mut read = 0;
-        while read < MAX_ROOT_ATTRS
-            && let Ok(Some(attr)) = attrs.next()
-        {
-            read += 1;
+        for attr in root.attrs().iter().take(MAX_ROOT_ATTRS) {
             match attr.name() {
                 gimli::DW_AT_producer => {
-                    if let Some(s) = attr_string(&attr, sections) {
+                    if let Some(s) = attr_string(attr, sections) {
                         insert_capped(&mut producers, s);
                     }
                 }
                 gimli::DW_AT_comp_dir => {
-                    if let Some(s) = attr_string(&attr, sections) {
+                    if let Some(s) = attr_string(attr, sections) {
                         cu_comp_dir = Some(s.clone());
                         insert_capped(&mut comp_dirs, s);
                     }
                 }
                 gimli::DW_AT_name => {
-                    if let Some(s) = attr_string(&attr, sections) {
+                    if let Some(s) = attr_string(attr, sections) {
                         cu_name = Some(s);
                     }
                 }

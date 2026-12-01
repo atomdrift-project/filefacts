@@ -382,7 +382,7 @@ fn crx3_verified(header: &[u8], signed_data: &[u8], crx_id: &[u8], archive: &[u8
 /// `SubjectPublicKeyInfo`.
 fn verify_rsa(spki: &[u8], scheme: rsa::Pkcs1v15Sign, digest: &[u8], signature: &[u8]) -> bool {
     use rsa::pkcs8::DecodePublicKey;
-    rsa::RsaPublicKey::from_public_key_der(spki)
+    rsa::PublicKey::from_public_key_der(spki)
         .is_ok_and(|key| key.verify(scheme, digest, signature).is_ok())
 }
 

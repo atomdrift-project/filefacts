@@ -204,9 +204,11 @@ const ANONYMOUS_RUN_MIN: u64 = 16;
 /// sibling, scanning the siblings after it until one is, so a run of `n`
 /// anonymous tokens costs about `n²/2` sibling checks per query. Error
 /// recovery over unclosed brackets leaves such runs (100k `(` took 5–8 s per
-/// query, in every grammar), and the Perl grammar hangs every nested
-/// parenthesis of an expression off one visible node (10k nested took 2.6 s
-/// per query, 41 nests 2,400 deep 3.9 s).
+/// query, in every grammar), as do long lists of anonymous punctuation such
+/// as a JavaScript array of holes. The Perl grammar before 2.0 also hung every
+/// nested parenthesis of an expression off one visible node (10k nested took
+/// 2.6 s per query, 41 nests 2,400 deep 3.9 s); 2.0 nests them, and the AST
+/// walk's depth cap bounds those.
 ///
 /// The most any of about 49k real source files reached was 164k (simdjson's
 /// single header; the longest run anywhere was 135 tokens), a hundredth of
