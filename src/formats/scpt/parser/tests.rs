@@ -498,8 +498,9 @@ fn bytes_keep_tags_and_payload_offsets() {
 
 #[test]
 fn real_sample() {
-    let bytes = zstd::decode_all(&include_bytes!("../../../../tests/fixtures/stage4.scpt.zst")[..])
-        .expect("fixture decompresses");
+    let Some(bytes) = crate::test_corpus::sample("scpt/stage4.scpt.zst") else {
+        return;
+    };
     let p = parse(&bytes).unwrap();
     assert_eq!(p.version, "1.10");
     valid_offsets(&p, &bytes);

@@ -97,7 +97,9 @@ fn conditional_attribute_suffix_keeps_only_unconditional_fields() {
 
 #[test]
 fn datasource_shell_has_conditional_command_controls() {
-    let source = specimens::datasource_shell();
+    let Some(source) = specimens::datasource_shell() else {
+        return;
+    };
     let names = controls(source);
     for name in ["cmd", "opts", "timeout"] {
         assert!(
@@ -355,7 +357,9 @@ fn markup_limits_and_every_prefix_are_bounded() {
 
 #[test]
 fn decoded_shell_has_real_command_control() {
-    let source = specimens::encrypted_shell_decoded();
+    let Some(source) = specimens::encrypted_shell_decoded() else {
+        return;
+    };
     assert!(controls(source).contains(&("html:input".into(), "command".into())));
     let p = super::super::parse(source);
     assert!(p.symbols.iter().any(|s| matches!(s, Symbol::Call {target, offset: Some(offset), ..} if target.as_deref() == Some("html:input") && source[*offset as usize..].starts_with(b"<input type=\"text\" name=\"command\""))));

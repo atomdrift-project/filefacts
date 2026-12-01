@@ -124,7 +124,9 @@ fn budgets_and_every_prefix_are_bounded() {
 #[test]
 fn specimen_tag_counts_and_command_offsets() {
     use sha2::{Digest, Sha256};
-    let decoded = specimens::encrypted_shell_decoded();
+    let Some(decoded) = specimens::encrypted_shell_decoded() else {
+        return;
+    };
     assert_eq!(
         crate::formats::common::hex_encode(&Sha256::digest(decoded)),
         "110db2340e0aecb5c59d73b15617b28999d941f974ae04acf4d53ddcf945e9dc"
@@ -146,7 +148,9 @@ fn specimen_tag_counts_and_command_offsets() {
         .collect();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].span.start, 12558);
-    let direct = specimens::datasource_shell();
+    let Some(direct) = specimens::datasource_shell() else {
+        return;
+    };
     assert_eq!(
         crate::formats::common::hex_encode(&Sha256::digest(direct)),
         "987de3c74aaa5371c98365b281fdc3c4b680558aae5b4c9895ec6b8c9fc083d2"
@@ -207,7 +211,9 @@ fn attributes_reject_duplicates_partial_and_excessive_lists() {
 }
 #[test]
 fn encrypted_templates_need_decoding_before_syntax() {
-    let original = specimens::encrypted_shell_original();
+    let Some(original) = specimens::encrypted_shell_original() else {
+        return;
+    };
     let s = scan(original);
     assert_eq!(s.limitation, Some(Limit::Encrypted));
     assert!(s.tags.is_empty());

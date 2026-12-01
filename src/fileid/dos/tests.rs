@@ -82,9 +82,10 @@ fn fat32_boot_sector() -> [u8; 512] {
 
 #[test]
 fn padded_dos_com_overwriter_is_recognized_without_loose_interrupt_matches() {
-    let anton =
-        &crate::fileid::testutil::unzstd(include_bytes!("../../../testdata/dos-com/anton-97.zst"));
-    assert!(looks_like_dos_com_overwriter(anton));
+    let Some(anton) = crate::test_corpus::sample("dos-com/anton-97.zst") else {
+        return;
+    };
+    assert!(looks_like_dos_com_overwriter(&anton));
 
     let mut one_interrupt = vec![0u8; 5120];
     one_interrupt[0..6].copy_from_slice(b"*.COM\0");

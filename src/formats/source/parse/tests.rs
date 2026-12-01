@@ -83,10 +83,9 @@ fn bash_53_normalizer_is_linear_on_unterminated_openers() {
 
 #[test]
 fn bash_53_obfuscated_shell_regression_parses_without_losing_original_offsets() {
-    let source = zstd::decode_all(
-        &include_bytes!("../../../../testdata/shell/bash53-case-inversion/4a5376aa6c33.sh.zst")[..],
-    )
-    .expect("specimen decompresses");
+    let Some(source) = crate::test_corpus::sample("shell/4a5376aa6c33.sh.zst") else {
+        return;
+    };
     let source = source.as_slice();
     let parsed = TreeCache::parse(source, FileType::Shell, None);
     let cache = parsed

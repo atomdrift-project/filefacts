@@ -1,20 +1,16 @@
-//! Real CFML webshell specimens from `testdata/cfml`, stored zstd-compressed
-//! so the plaintext never sits in the tree. Each is decoded once per test
-//! process.
+//! Real CFML webshell specimens from the hostile corpus's `filefacts/cfml/`. Each
+//! is read once per test process; `None` when the corpus does not hold it.
 
 use std::sync::LazyLock;
 
 macro_rules! specimen {
     ($(#[$doc:meta])* $name:ident, $file:literal) => {
         $(#[$doc])*
-        pub(super) fn $name() -> &'static [u8] {
-            static BYTES: LazyLock<Vec<u8>> = LazyLock::new(|| {
-                zstd::decode_all(
-                    &include_bytes!(concat!("../../../testdata/cfml/", $file, ".zst"))[..],
-                )
-                .expect("specimen is valid zstd")
+        pub(super) fn $name() -> Option<&'static [u8]> {
+            static BYTES: LazyLock<Option<Vec<u8>>> = LazyLock::new(|| {
+                crate::test_corpus::sample(concat!("cfml/", $file, ".zst"))
             });
-            &BYTES
+            BYTES.as_deref()
         }
     };
 }

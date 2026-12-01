@@ -10,25 +10,25 @@ mod common;
 use common::open;
 use filefacts::SectionFlag;
 use sha2::{Digest, Sha256};
-/// The specimen, stored zstd-compressed (see `testdata/README.md`).
-static FAT: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
-    zstd::decode_all(
-        &include_bytes!("../testdata/macho/lcg_xor_executable_constants.macho.zst")[..],
-    )
-    .expect("fixture decompresses")
-});
-fn thin() -> &'static [u8] {
-    &FAT[0x4000..0x4000 + 48560]
+/// The specimen, read once from the test corpus (see `testdata/README.md`);
+/// `None` when the corpus does not hold it.
+fn specimen() -> Option<&'static [u8]> {
+    static FAT: std::sync::LazyLock<Option<Vec<u8>>> =
+        std::sync::LazyLock::new(|| common::sample("macho/lcg_xor_executable_constants.macho.zst"));
+    FAT.as_deref()
+}
+fn thin(fat: &[u8]) -> &[u8] {
+    &fat[0x4000..0x4000 + 48560]
 }
 /// The slice a parse of the whole file describes at its top level, and where
 /// it starts: this machine's, so the x86-64 slice or the arm64 one.
-fn primary() -> (usize, &'static [u8]) {
-    let at = open(&FAT)
+fn primary(fat: &[u8]) -> (usize, &[u8]) {
+    let at = open(fat)
         .slice_symbols()
         .primary()
         .expect("a primary slice") as usize;
     let len = if at == 0x4000 { 48560 } else { 85776 };
-    (at, &FAT[at..at + len])
+    (at, &fat[at..at + len])
 }
 fn word(b: &[u8], p: usize) -> u32 {
     u32::from_le_bytes(b[p..p + 4].try_into().unwrap())
@@ -64,14 +64,17 @@ fn entropy(b: &[u8]) -> f64 {
 }
 #[test]
 fn code_entropy_excludes_executable_constants_and_uses_real_file_spans() {
+    let Some(specimen) = specimen() else {
+        return;
+    };
     assert_eq!(
-        Sha256::digest(&*FAT)
+        Sha256::digest(specimen)
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>(),
         "a4c3c55d1ca3e406fa8db67d6b8ec395ebb2d8ba76f835bae987733d71ee8fb1"
     );
-    for b in [FAT.as_slice(), thin(), &FAT[65536..65536 + 85776]] {
+    for b in [specimen, thin(specimen), &specimen[65536..65536 + 85776]] {
         let p = open(b);
         let secs = p.sections();
         let constants = secs.iter().find(|s| s.name == "__TEXT,__const").unwrap();
@@ -123,8 +126,11 @@ fn code_entropy_excludes_executable_constants_and_uses_real_file_spans() {
 }
 #[test]
 fn fat_sections_are_rebased_once_without_changing_entropy() {
-    let fat = open(&FAT);
-    let (at, slice) = primary();
+    let Some(specimen) = specimen() else {
+        return;
+    };
+    let (at, slice) = primary(specimen);
+    let fat = open(specimen);
     let t = open(slice);
     assert_eq!(fat.sections().len(), t.sections().len());
     for (f, s) in fat.sections().iter().zip(t.sections().iter()) {
@@ -140,20 +146,27 @@ fn fat_sections_are_rebased_once_without_changing_entropy() {
 /// primary is the slice this machine runs. A thin file has no other slices.
 #[test]
 fn one_parse_reads_every_slices_imports_and_exports() {
+    let Some(specimen) = specimen() else {
+        return;
+    };
     use filefacts::{Symbol, SymbolKind, Symbols};
     let linked = |symbols: &Symbols| -> Vec<Symbol> {
         let keep = |s: &&Symbol| matches!(s.kind(), SymbolKind::Import | SymbolKind::Export);
         symbols.iter().filter(keep).cloned().collect()
     };
-    let (x86_64, arm64) = ((0x4000, thin()), (65536, &FAT[65536..65536 + 85776]));
+    let (x86_64, arm64) = (
+        (0x4000, thin(specimen)),
+        (65536, &specimen[65536..65536 + 85776]),
+    );
     let (host, other) = if cfg!(target_arch = "aarch64") {
         (arm64, x86_64)
     } else {
         (x86_64, arm64)
     };
-    let fat = open(&FAT);
+    assert_eq!(primary(specimen).0 as u64, host.0);
+    let thin = open(thin(specimen));
+    let fat = open(specimen);
     assert_eq!(fat.slice_symbols().primary(), Some(host.0));
-    assert_eq!(primary().0 as u64, host.0);
     let alone = linked(open(host.1).symbols());
     assert!(alone.iter().any(|s| s.kind() == SymbolKind::Import));
     assert_eq!(linked(fat.symbols()), alone);
@@ -170,14 +183,16 @@ fn one_parse_reads_every_slices_imports_and_exports() {
     );
     assert_eq!(fat.parse_count(), 1);
 
-    let thin = open(thin());
     assert_eq!(thin.slice_symbols().primary(), None);
     assert_eq!(thin.slice_symbols().others().count(), 0);
 }
 #[test]
 fn instruction_attributes_and_stub_type_work_without_conventional_names() {
+    let Some(specimen) = specimen() else {
+        return;
+    };
     for flags in [0x80000000u32, 0x400, 8] {
-        let mut b = thin().to_vec();
+        let mut b = thin(specimen).to_vec();
         let (_, h) = header(&b, "__const");
         b[h..h + 16].fill(0);
         b[h..h + 9].copy_from_slice(b"__renamed");
@@ -193,7 +208,10 @@ fn instruction_attributes_and_stub_type_work_without_conventional_names() {
 }
 #[test]
 fn instruction_attributes_do_not_override_non_executable_segment_permissions() {
-    let mut b = thin().to_vec();
+    let Some(specimen) = specimen() else {
+        return;
+    };
+    let mut b = thin(specimen).to_vec();
     let (seg, _) = header(&b, "__text");
     b[seg + 60..seg + 64].copy_from_slice(&1u32.to_le_bytes());
     let p = open(&b);
@@ -208,10 +226,17 @@ fn instruction_attributes_do_not_override_non_executable_segment_permissions() {
 }
 #[test]
 fn zero_fill_sections_have_no_file_bytes_entropy_or_rebased_offset() {
+    let Some(specimen) = specimen() else {
+        return;
+    };
     for flags in [1u32, 0xc, 0x12] {
-        for fat in [false, true] {
-            let mut b = if fat { FAT.to_vec() } else { thin().to_vec() };
-            let base = if fat { primary().0 } else { 0 };
+        for universal in [false, true] {
+            let mut b = if universal {
+                specimen.to_vec()
+            } else {
+                thin(specimen).to_vec()
+            };
+            let base = if universal { primary(specimen).0 } else { 0 };
             let (_, h) = header(&b[base..], "__const");
             let h = h + base;
             b[h + 64..h + 68].copy_from_slice(&flags.to_le_bytes());
@@ -223,7 +248,7 @@ fn zero_fill_sections_have_no_file_bytes_entropy_or_rebased_offset() {
                 .find(|s| s.name == "__TEXT,__const")
                 .unwrap();
             assert!(s.vsize > 0);
-            assert_eq!(s.file_size, 0, "type {flags:x}, fat={fat}");
+            assert_eq!(s.file_size, 0, "type {flags:x}, universal={universal}");
             assert_eq!(s.file_offset, 0);
             assert_eq!(s.entropy, None);
             assert!(
@@ -239,7 +264,10 @@ fn zero_fill_sections_have_no_file_bytes_entropy_or_rebased_offset() {
 }
 #[test]
 fn pe_and_elf_execute_flags_keep_their_existing_meaning() {
-    let p = open(thin());
+    let Some(specimen) = specimen() else {
+        return;
+    };
+    let p = open(thin(specimen));
     let mut s = p.sections().iter().next().unwrap().clone();
     for flags in [
         vec![SectionFlag::Executable],

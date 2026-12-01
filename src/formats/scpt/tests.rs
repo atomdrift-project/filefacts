@@ -174,8 +174,9 @@ fn compiler_fixture_exposes_literals_calls_and_no_variable_imports() {
 
 #[test]
 fn obfuscated_stealer_exposes_commands_and_stored_targets() {
-    let bytes = zstd::decode_all(&include_bytes!("../../../tests/fixtures/stage4.scpt.zst")[..])
-        .expect("fixture decompresses");
+    let Some(bytes) = crate::test_corpus::sample("scpt/stage4.scpt.zst") else {
+        return;
+    };
     let parsed = crate::open(&bytes);
     let literals = parsed.literals();
     assert!(literals.iter().any(|s| s.value == "Cookies.binarycookies"));

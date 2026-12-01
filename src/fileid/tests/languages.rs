@@ -475,8 +475,9 @@ fn txt_php_webshell_overrides_text_extension() {
     // A saved webshell that also embeds `document.write` must not tie
     // JavaScript inside the sniff window. Stored compressed so endpoint
     // protection leaves the checkout intact.
-    let saved = zstd::decode_all(&include_bytes!("../testdata/php-backdoor.txt.zst")[..])
-        .expect("fixture decompresses");
+    let Some(saved) = crate::test_corpus::sample("php/php-backdoor.txt.zst") else {
+        return;
+    };
     assert_detect("Php_Backdoor.txt", &saved, FileType::Php);
 }
 
@@ -661,9 +662,10 @@ fn dos_com_without_a_telling_name_is_dos_com() {
 
 #[test]
 fn padded_anton_overwriter_is_recovered_as_dos_com() {
-    let anton =
-        &crate::fileid::testutil::unzstd(include_bytes!("../../../testdata/dos-com/anton-97.zst"));
-    let detection = detect(Path::new("Virus.DOS.Trivial.Anton.97"), anton)
+    let Some(anton) = crate::test_corpus::sample("dos-com/anton-97.zst") else {
+        return;
+    };
+    let detection = detect(Path::new("Virus.DOS.Trivial.Anton.97"), &anton)
         .expect("DOS overwriter execution shape should identify the opaque sample");
     assert_eq!(detection.file_type, FileType::DosCom);
     assert_eq!(detection.source, DetectionSource::Heuristic);
@@ -815,10 +817,10 @@ fn oversized_blob_with_int21_is_not_dos_com() {
 
 #[test]
 fn nostardamus_self_modifying_xor_entry_is_dos_com() {
-    let sample = &crate::fileid::testutil::unzstd(include_bytes!(
-        "../../../testdata/dos-com/nostardamus-1870.zst"
-    ));
-    assert_detect("nostardamus", sample, FileType::DosCom);
+    let Some(sample) = crate::test_corpus::sample("dos-com/nostardamus-1870.zst") else {
+        return;
+    };
+    assert_detect("nostardamus", &sample, FileType::DosCom);
 }
 
 #[test]

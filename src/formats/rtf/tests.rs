@@ -104,10 +104,9 @@ fn extracts_field_kind_and_target() {
 
 #[test]
 fn parses_obfuscated_rtf_object_structure_after_malformed_header() {
-    let sample = zstd::decode_all(
-        &include_bytes!("../../../tests/fixtures/rtf/obfuscated-object.sample.zst")[..],
-    )
-    .expect("fixture decompresses");
+    let Some(sample) = crate::test_corpus::sample("rtf/obfuscated-object.sample.zst") else {
+        return;
+    };
     let (values, metrics) = extract_rtf(&sample);
     let features = values
         .get("rtf.features")

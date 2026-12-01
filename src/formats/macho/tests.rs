@@ -83,16 +83,13 @@ fn load_command_name_strips_required_bit() {
 /// End-to-end coverage of the variant-suffix normalization through the
 /// full `open()` pipeline, on a real Mach-O whose `LC_SYMTAB` records
 /// libc calls under Darwin's `$`-variant spelling. The fixture is a real,
-/// already-public malicious dylib, stored zstd-compressed so it is small and
-/// not an executable on-access scanners quarantine.
+/// already-public malicious dylib, kept in the test corpus.
 #[test]
 fn open_normalizes_darwin_variant_import_names() {
-    let compressed = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/macho-darwin-variant-symbols.dylib.zst"
-    ))
-    .expect("fixture present");
-    let bytes = zstd::decode_all(compressed.as_slice()).expect("fixture decompresses");
+    let Some(bytes) = crate::test_corpus::sample("macho/macho-darwin-variant-symbols.dylib.zst")
+    else {
+        return;
+    };
 
     let parsed = crate::open(&bytes);
     let imports: Vec<&str> = parsed
