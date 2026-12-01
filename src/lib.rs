@@ -436,11 +436,15 @@ impl<'a> ParsedFile<'a> {
         let actions = (file_type == FileType::GithubActions).then(|| self.values());
         let rpm = (file_type == FileType::Rpm).then(|| self.values());
         let rpyc = (file_type == FileType::Rpyc).then(|| self.values());
+        let jxa = (file_type == FileType::AppleScript
+            && self.bytes.starts_with(formats::scpt::JXA_MAGIC))
+        .then(|| self.values());
         let page =
             matches!(file_type, FileType::Html | FileType::Svg).then_some((self.bytes, file_type));
         embedded_sources::github_actions(actions)
             .chain(embedded_sources::rpm(rpm))
             .chain(embedded_sources::rpyc(rpyc))
+            .chain(embedded_sources::jxa(jxa))
             .chain(
                 // The page scan runs on the host's thread, outside the
                 // extraction stages, so it gets its own panic guard.

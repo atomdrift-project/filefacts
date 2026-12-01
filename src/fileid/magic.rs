@@ -511,6 +511,7 @@ fn leading_signature(p: &Probe<'_, '_>) -> Option<Found> {
         source != DetectionSource::Magic
             || !p.text
             || has_text_header(ft)
+            || (ft == FileType::AppleScript && p.data.starts_with(crate::formats::scpt::JXA_MAGIC))
             || (ft == FileType::Pe && new_header(p.data).is_some_and(|h| h.starts_with(b"PE\0\0")))
     })
 }
@@ -742,6 +743,9 @@ fn first_byte_signature(p: &Probe<'_, '_>) -> Option<Found> {
             } else {
                 None
             }
+        }
+        b'J' if data.starts_with(crate::formats::scpt::JXA_MAGIC) => {
+            Some((FileType::AppleScript, DetectionSource::Magic))
         }
         b'F' => {
             // Compiled AppleScript: Fasd

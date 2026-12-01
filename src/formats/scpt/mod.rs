@@ -22,6 +22,33 @@ use parser::Value;
 use serde_json::json;
 
 const MAX_LITERAL_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const JXA_MAGIC: &[u8] = b"JsOsaDAS1.001.00";
+const JXA_FOOTER: &[u8] = b"jscr\0\x01\0\x0c\xfa\xde\xde\xad";
+const MAX_JXA_PLIST_BYTES: usize = 1024 * 1024;
+
+#[derive(serde::Deserialize)]
+struct JxaPlist {
+    script: String,
+}
+
+fn extract_jxa(
+    body: &[u8],
+    values: &mut crate::Values,
+    metrics: &mut crate::Metrics,
+) -> Result<(), Error> {
+    let body = body.strip_suffix(JXA_FOOTER).unwrap_or(body);
+    if !body.starts_with(b"bplist00") || body.len() > MAX_JXA_PLIST_BYTES {
+        return Err(Error::malformed(
+            "scpt",
+            "invalid or oversized compiled JXA plist",
+        ));
+    }
+    let source: JxaPlist =
+        plist::from_bytes(body).map_err(|err| Error::malformed_caused_by("scpt", err))?;
+    metrics.insert(metric!("file.binary"), 1.0);
+    values.insert_key(value_key!("scpt.jxa_source"), json!(source.script));
+    Ok(())
+}
 
 struct TextReader {
     seen: BTreeSet<usize>,
@@ -83,6 +110,9 @@ pub(super) fn extract(bytes: &[u8], ctx: ExtractCtx<'_>) -> Result<(), Error> {
         symbols,
         ..
     } = ctx;
+    if let Some(body) = bytes.strip_prefix(JXA_MAGIC) {
+        return extract_jxa(body, values, metrics);
+    }
     // Plaintext AppleScript retains the generic extraction path. A compiled
     // script may carry a `#!/usr/bin/osascript` line ahead of its magic; the
     // parser skips it, so only the gate needs to look past it.

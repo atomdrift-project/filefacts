@@ -219,5 +219,17 @@ pub(crate) fn rpyc(values: Option<&Values>) -> impl Iterator<Item = EmbeddedSour
         })
 }
 
+pub(crate) fn jxa(values: Option<&Values>) -> Option<EmbeddedSource<'_>> {
+    let source = values?
+        .lookup(crate::value_key!("scpt.jxa_source"))?
+        .as_str()?;
+    Some(EmbeddedSource {
+        pointer: "/scpt/jxa_source".into(),
+        source: Cow::Borrowed(source),
+        file_type: Some(FileType::JavaScript),
+        origin: Origin::Value,
+    })
+}
+
 #[cfg(test)]
 mod tests;
