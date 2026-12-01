@@ -1239,6 +1239,75 @@ fn an_unstripped_elf_keeps_its_symbol_table_functions() {
     assert!(parsed.metrics().get("binary.avg_complexity").is_some());
 }
 
+/// A `.dynsym` section with no `PT_DYNAMIC`, its `sh_entsize` zero as crafted
+/// files leave it: goblin sees no dynamic symbols, binform reads the section
+/// and reports the export, and the export's name must still be anchored at its
+/// bytes in `.dynstr` (an unanchored symbol match has no file offset).
+#[test]
+fn section_only_dynsym_anchors_export_names() {
+    use crate::output::Symbol;
+    let data = [0u8; 16];
+    let dynstr = b"\0_kDartIsolateSnapshotData\0";
+    let mut sym = [0u8; 24];
+    sym[0..4].copy_from_slice(&1u32.to_le_bytes()); // st_name
+    sym[4] = 0x11; // STB_GLOBAL, STT_OBJECT
+    sym[6..8].copy_from_slice(&1u16.to_le_bytes()); // st_shndx: `.isolate`
+    sym[8..16].copy_from_slice(&PAYLOAD.to_le_bytes()); // st_value
+    sym[16..24].copy_from_slice(&16u64.to_le_bytes()); // st_size
+    let mut payload = data.to_vec();
+    payload.extend_from_slice(&[0u8; 24]); // STN_UNDEF
+    payload.extend_from_slice(&sym);
+    payload.extend_from_slice(dynstr);
+    let dynsym_off = PAYLOAD + 16;
+    let dynstr_off = dynsym_off + 48;
+    let secs = [
+        Sec {
+            name: ".isolate",
+            ty: 1,
+            flags: 3,
+            off: PAYLOAD,
+            size: 16,
+            ..Sec::default()
+        },
+        Sec {
+            name: ".dynsym",
+            ty: 11,
+            flags: 2,
+            off: dynsym_off,
+            size: 48,
+            link: 3,
+            ..Sec::default()
+        },
+        Sec {
+            name: ".dynstr",
+            ty: 3,
+            flags: 2,
+            off: dynstr_off,
+            size: dynstr.len() as u64,
+            ..Sec::default()
+        },
+    ];
+    let bytes = elf_over_payload(&payload, &[(1, PAYLOAD, payload.len() as u64)], &secs);
+    assert!(
+        Elf::parse(&bytes).unwrap().dynsyms.is_empty(),
+        "goblin reads .dynsym only through PT_DYNAMIC"
+    );
+    let exports: Vec<(String, Option<u64>)> = run_symbols(&bytes)
+        .iter()
+        .filter_map(|s| match s {
+            Symbol::Export { name, offset, .. } => Some((name.clone(), *offset)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        exports,
+        [(
+            "_kDartIsolateSnapshotData".to_string(),
+            Some(dynstr_off + 1)
+        )]
+    );
+}
+
 #[test]
 fn static_function_fallback_leaves_dynamic_exports_as_exports() {
     use crate::output::Symbol;
@@ -1258,7 +1327,7 @@ fn static_function_fallback_leaves_dynamic_exports_as_exports() {
     symbols::emit(
         &elf,
         layout.as_ref(),
-        bytes.len(),
+        &bytes,
         &mut Values::default(),
         &mut Metrics::default(),
         &mut out,

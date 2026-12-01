@@ -87,14 +87,31 @@ fn section_is_prose(bytes: &[u8]) -> bool {
     if trimmed.len() < 256 {
         return false;
     }
-    let (mut printable, mut spaces, mut letters) = (0_usize, 0_usize, 0_usize);
-    for &b in trimmed {
-        printable += usize::from((0x20..0x7f).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r'));
-        spaces += usize::from(b == b' ');
-        letters += usize::from(b.is_ascii_alphabetic());
-    }
+    // Count the unprintable bytes a chunk at a time, and stop once even an
+    // all-printable remainder could not reach the 95%: code, about a third
+    // unprintable, ends a small way into each section instead of being read
+    // whole (74 ms of a 26 MB installer's parse, on the path its analysis
+    // waits on). Prose is read to the end.
     let len = trimmed.len() as f64;
-    printable as f64 / len >= 0.95 && spaces as f64 / len >= 0.08 && letters as f64 / len >= 0.60
+    let mut unprintable = 0_usize;
+    for chunk in trimmed.chunks(4096) {
+        unprintable += chunk.iter().filter(|&&b| !is_text_byte(b)).count();
+        if (trimmed.len() - unprintable) as f64 / len < 0.95 {
+            return false;
+        }
+    }
+    let (spaces, letters) = trimmed.iter().fold((0_usize, 0_usize), |(s, l), &b| {
+        (
+            s + usize::from(b == b' '),
+            l + usize::from(b.is_ascii_alphabetic()),
+        )
+    });
+    spaces as f64 / len >= 0.08 && letters as f64 / len >= 0.60
+}
+
+/// Printable ASCII, or a tab or line break.
+fn is_text_byte(b: u8) -> bool {
+    (0x20..0x7f).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r')
 }
 
 /// The data directory a standard section name is *reserved for*. Only names

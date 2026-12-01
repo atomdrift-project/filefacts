@@ -87,8 +87,8 @@ pub(in crate::formats) fn parse_yaml(bytes: &[u8]) -> Result<JsonValue, YamlErro
 /// serde-saphyr's default budget, with the depth cap above. The per-event
 /// counts grow with the input, which already bounds them (every event, node,
 /// anchor and alias spends input bytes), so a large lockfile still parses;
-/// alias expansion is bounded by [`Composer`]. Comments are counted too, as
-/// the check's parser reports them.
+/// alias expansion is bounded by [`Composer`]. The parser is built without
+/// comments, so it reports none.
 fn yaml_budget(input_len: usize) -> Budget {
     let mut budget = Budget::default();
     budget.max_depth = YAML_MAX_DEPTH;
@@ -98,8 +98,6 @@ fn yaml_budget(input_len: usize) -> Budget {
     budget.max_anchors = budget.max_anchors.max(input_len);
     budget.max_merge_keys = budget.max_merge_keys.max(input_len);
     budget.max_total_scalar_bytes = budget.max_total_scalar_bytes.max(input_len);
-    budget.max_total_comment_bytes = budget.max_total_comment_bytes.max(input_len);
-    budget.max_buffered_comment_events = budget.max_buffered_comment_events.max(input_len);
     // The replay budget bounds what aliases cost exactly; this heuristic would
     // also reject ordinary reuse of a few anchors.
     budget.enforce_alias_anchor_ratio = false;
@@ -176,7 +174,7 @@ fn first_document(text: &str) -> Result<Vec<(Event<'_>, Span)>, YamlError> {
                     .into());
                 }
             }
-            Event::StreamStart | Event::StreamEnd | Event::DocumentEnd | Event::Comment(..) => {}
+            Event::StreamStart | Event::StreamEnd | Event::DocumentEnd => {}
             event => events.push((event, span)),
         }
     }

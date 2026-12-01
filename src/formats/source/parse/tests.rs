@@ -651,17 +651,16 @@ fn c_is_exempt_from_the_error_recovery_cap() {
     );
 }
 
-/// Perl hangs nested parentheses off one visible node, so a deep nest is one
-/// long run of anonymous `(` tokens, quadratic for every query. Past the cap
-/// the tree is refused; a nest just under it is kept.
+/// A JavaScript array of holes is one long run of anonymous `,` tokens under
+/// one visible node, quadratic for every query. Past the cap the tree is
+/// refused; a run just under it is kept. (The Perl grammar before 2.0 built
+/// nested parentheses this way, which is how the guard was found.)
 #[test]
 fn long_anonymous_token_runs_refuse_the_tree() {
-    let nest = |depth: usize| format!("my $x = {}1{};\n", "(\n".repeat(depth), ")\n".repeat(depth));
-    let deep = nest(3_000);
-    let parsed = TreeCache::parse(deep.as_bytes(), FileType::Perl, None);
-    let diagnostic = parsed
-        .diagnostic()
-        .expect("3,000 nested parentheses are refused");
+    let holes = |count: usize| format!("let x = [{}];\n", ",".repeat(count));
+    let long = holes(5_000);
+    let parsed = TreeCache::parse(long.as_bytes(), FileType::JavaScript, None);
+    let diagnostic = parsed.diagnostic().expect("5,000 array holes are refused");
     assert_eq!(
         diagnostic.metric.as_str(),
         "source.ast_unavailable.tree_sitter_guard"
@@ -672,9 +671,9 @@ fn long_anonymous_token_runs_refuse_the_tree() {
         diagnostic.message
     );
     assert!(!diagnostic.is_transient());
-    let shallow = nest(2_000);
+    let short = holes(3_000);
     assert!(
-        TreeCache::parse(shallow.as_bytes(), FileType::Perl, None)
+        TreeCache::parse(short.as_bytes(), FileType::JavaScript, None)
             .cache()
             .is_some()
     );

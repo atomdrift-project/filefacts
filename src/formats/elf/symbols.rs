@@ -77,21 +77,21 @@ pub(super) fn static_function_fallback(elf: &Elf<'_>, file_len: usize, out: &mut
     }
 }
 
-pub(super) fn emit(
-    elf: &Elf<'_>,
+pub(super) fn emit<'a>(
+    elf: &Elf<'a>,
     layout: Option<&binform::Binary<'_>>,
-    file_len: usize,
+    bytes: &'a [u8],
     values: &mut Values,
     metrics: &mut Metrics,
     symbols_out: &mut crate::Symbols,
 ) {
     // Names copied into the typed symbol view and `elf.ifuncs`.
-    let mut names = NameBudget::new(file_len);
+    let mut names = NameBudget::new(bytes.len());
     // The typed imports and exports are binform's (see `push_tables`); the
     // dynamic-symbol table walk here locates their names and derives the
     // ELF-specific facts. STT_GNU_IFUNC entries stay in `values` as a
     // derived list.
-    let mut name_offsets: HashMap<&str, u64> = HashMap::new();
+    let mut name_offsets: HashMap<&'a str, u64> = HashMap::new();
     let mut ifuncs = Vec::new();
     let mut fortify_count: u64 = 0;
     let mut hidden_count: u64 = 0;
@@ -177,6 +177,13 @@ pub(super) fn emit(
             name_offsets.entry(name).or_insert(offset);
         }
     }
+    // goblin fills `elf.dynsyms` only through the dynamic segment, but binform,
+    // whose imports and exports `push_tables` anchors, also reads an
+    // `SHT_DYNSYM` section. A file with that section and no `PT_DYNAMIC` would
+    // otherwise leave every one of those names unanchored.
+    if elf.dynsyms.is_empty() {
+        section_dynsym_names(elf, bytes, &mut name_offsets);
+    }
     // An object's (or a static executable's) undefined and global symbols,
     // which binform lists when there is no dynamic table, anchor in `.strtab`.
     let strtab = if elf.dynsyms.is_empty() {
@@ -219,6 +226,65 @@ pub(super) fn emit(
         values.insert_key(value_key!("elf.ifuncs"), JsonValue::Array(ifuncs));
     }
     emit_symbol_kind_histograms(&sym_type_counts, &sym_bind_counts, &sym_vis_counts, values);
+}
+
+/// Record in `name_offsets` the file offset of each name in the `SHT_DYNSYM`
+/// section, read the way binform reads it: entries `sh_entsize` apart but
+/// never closer than one symbol (crafted files leave it zero), each name
+/// starting inside the linked string table and running to its NUL.
+fn section_dynsym_names<'a>(
+    elf: &Elf<'_>,
+    bytes: &'a [u8],
+    name_offsets: &mut HashMap<&'a str, u64>,
+) {
+    use goblin::elf::section_header::SHT_DYNSYM;
+    let Some(symtab) = elf
+        .section_headers
+        .iter()
+        .find(|sh| sh.sh_type == SHT_DYNSYM)
+    else {
+        return;
+    };
+    let Some(strtab) = elf
+        .section_headers
+        .get(crate::bytes::sat_usize(symtab.sh_link))
+    else {
+        return;
+    };
+    let least: u64 = if elf.is_64 { 24 } else { 16 };
+    let stride = symtab.sh_entsize.max(least);
+    let end = symtab.sh_offset.saturating_add(symtab.sh_size);
+    let mut at = symtab.sh_offset;
+    while at.saturating_add(least) <= end {
+        // `st_name` leads the entry in both classes.
+        let Some(raw) = usize::try_from(at)
+            .ok()
+            .and_then(|at| bytes.get(at..at.checked_add(4)?))
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        else {
+            return;
+        };
+        let st_name = if elf.little_endian {
+            u32::from_le_bytes(raw)
+        } else {
+            u32::from_be_bytes(raw)
+        };
+        at = at.saturating_add(stride);
+        if st_name == 0 || u64::from(st_name) >= strtab.sh_size {
+            continue;
+        }
+        let offset = strtab.sh_offset.saturating_add(u64::from(st_name));
+        let Some(name) = usize::try_from(offset)
+            .ok()
+            .and_then(|start| bytes.get(start..))
+            .and_then(|rest| rest.split(|&b| b == 0).next())
+            .and_then(|name| std::str::from_utf8(name).ok())
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        name_offsets.entry(name).or_insert(offset);
+    }
 }
 
 /// binform's imports (the undefined symbols the loader binds, or in an

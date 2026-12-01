@@ -126,7 +126,7 @@ fn specimen_tag_counts_and_command_offsets() {
     use sha2::{Digest, Sha256};
     let decoded = specimens::encrypted_shell_decoded();
     assert_eq!(
-        format!("{:x}", Sha256::digest(decoded)),
+        crate::formats::common::hex_encode(&Sha256::digest(decoded)),
         "110db2340e0aecb5c59d73b15617b28999d941f974ae04acf4d53ddcf945e9dc"
     );
     let s = scan(decoded);
@@ -148,7 +148,7 @@ fn specimen_tag_counts_and_command_offsets() {
     assert_eq!(calls[0].span.start, 12558);
     let direct = specimens::datasource_shell();
     assert_eq!(
-        format!("{:x}", Sha256::digest(direct)),
+        crate::formats::common::hex_encode(&Sha256::digest(direct)),
         "987de3c74aaa5371c98365b281fdc3c4b680558aae5b4c9895ec6b8c9fc083d2"
     );
     let s = scan(direct);

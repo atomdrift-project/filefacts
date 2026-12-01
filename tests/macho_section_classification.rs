@@ -65,7 +65,10 @@ fn entropy(b: &[u8]) -> f64 {
 #[test]
 fn code_entropy_excludes_executable_constants_and_uses_real_file_spans() {
     assert_eq!(
-        format!("{:x}", Sha256::digest(&*FAT)),
+        Sha256::digest(&*FAT)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
         "a4c3c55d1ca3e406fa8db67d6b8ec395ebb2d8ba76f835bae987733d71ee8fb1"
     );
     for b in [FAT.as_slice(), thin(), &FAT[65536..65536 + 85776]] {

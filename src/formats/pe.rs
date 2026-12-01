@@ -248,16 +248,42 @@ fn parsed(
     ctx: &mut super::ExtractCtx<'_>,
 ) {
     // One stng pass covers ASCII, section names and the UTF-16 resource and
-    // version-info runs, at absolute file offsets. It takes the parse as an
-    // Object, moved in and back out, so the binary is not parsed twice.
+    // version-info runs, at absolute file offsets. It reads the parse as an
+    // Object, so the binary is not parsed twice.
     let object = goblin::Object::PE(pe);
-    let shared = Vec::from_iter(layout.map(|binary| stng::Layout::new(0, binary)));
-    extract_binary_strings_from_object(&object, &shared, bytes, ctx.strings, XorScan::Yes);
-    // Constructed as `Object::PE` above.
-    let goblin::Object::PE(pe) = object else {
+    let goblin::Object::PE(pe) = &object else {
         return;
     };
-    let pe = &pe;
+    let shared = Vec::from_iter(layout.map(|binary| stng::Layout::new(0, binary)));
+    // Only the strings pass writes the strings, and only it: taken out, they
+    // are read beside the structure and put back, in the same order.
+    let mut strings = std::mem::take(ctx.strings);
+    let mut read_strings = || {
+        extract_binary_strings_from_object(&object, &shared, bytes, &mut strings, XorScan::Yes);
+    };
+    let mut read_structure = || structure(pe, bytes, layout, ctx);
+    // As for Mach-O: on a 26 MB installer the strings took 0.22 s and the
+    // structure, with function recovery, 0.28 s, one after the other on the
+    // one thread a single-file analysis waits on.
+    if bytes.len() >= SIDE_BY_SIDE_MIN_BYTES {
+        rayon::join(read_strings, read_structure);
+    } else {
+        read_strings();
+        read_structure();
+    }
+    *ctx.strings = strings;
+}
+
+/// The size from which a PE's strings and structure are read side by side.
+const SIDE_BY_SIDE_MIN_BYTES: usize = 1024 * 1024;
+
+/// Every fact of a full goblin parse but the strings.
+fn structure(
+    pe: &PE<'_>,
+    bytes: &[u8],
+    layout: Option<&binform::Binary<'_>>,
+    ctx: &mut super::ExtractCtx<'_>,
+) {
     headers::coff_header(&pe.header.coff_header, ctx.values, ctx.metrics);
     headers::dos_header(&pe.header, ctx.values);
     if let Some(ref opt) = pe.header.optional_header {

@@ -129,15 +129,15 @@ fn crx3(proofs: &[(u64, &[u8], &[u8])], signed_data: &[u8], archive: &[u8]) -> V
     bytes
 }
 
-fn test_rsa_key() -> rsa::RsaPrivateKey {
+fn test_rsa_key() -> rsa::PrivateKey {
     use rsa::pkcs8::DecodePrivateKey;
-    rsa::RsaPrivateKey::from_pkcs8_der(include_bytes!(
+    rsa::PrivateKey::from_pkcs8_der(include_bytes!(
         "../../../tests/fixtures/crx/test-rsa1024.pk8.der"
     ))
     .unwrap()
 }
 
-fn rsa_spki(key: &rsa::RsaPrivateKey) -> Vec<u8> {
+fn rsa_spki(key: &rsa::PrivateKey) -> Vec<u8> {
     use rsa::pkcs8::EncodePublicKey;
     key.to_public_key().to_public_key_der().unwrap().into_vec()
 }

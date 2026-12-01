@@ -236,7 +236,7 @@ pub(super) fn extract(bytes: &[u8], ctx: super::ExtractCtx<'_>) {
     dynamic::names(&elf, bytes.len(), values);
     sections(layout, bytes, sections_out);
     *image_end = Some(image_end_of(&elf));
-    symbols::emit(&elf, layout, bytes.len(), values, metrics, symbols_out);
+    symbols::emit(&elf, layout, bytes, values, metrics, symbols_out);
     notes::build_id(&elf, bytes, &segment_notes, values, metrics, errors_out);
     if let Some(interp) = elf.interpreter {
         put_str(values, value_key!("elf.interpreter"), interp);

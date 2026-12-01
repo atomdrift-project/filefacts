@@ -24,7 +24,7 @@ struct Slot {
 }
 
 fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    super::common::hex_encode(&Sha256::digest(bytes))
 }
 
 fn u32_at(bytes: &[u8], pos: usize) -> Result<u32, Error> {
