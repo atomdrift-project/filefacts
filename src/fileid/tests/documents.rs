@@ -36,12 +36,12 @@ fn rtf_magic() {
 
 #[test]
 fn recognizes_obfuscated_rtf_object_with_malformed_header() {
-    let sample = &crate::fileid::testutil::unzstd(include_bytes!(
-        "../../../tests/fixtures/rtf/obfuscated-object.sample.zst"
-    ));
-    assert_detect("document.unknown", sample, FileType::Rtf);
+    let Some(sample) = crate::test_corpus::sample("rtf/obfuscated-object.sample.zst") else {
+        return;
+    };
+    assert_detect("document.unknown", &sample, FileType::Rtf);
     assert_eq!(
-        detect_content(sample).map(|d| (d.file_type, d.source)),
+        detect_content(&sample).map(|d| (d.file_type, d.source)),
         Some((FileType::Rtf, DetectionSource::Heuristic))
     );
     assert_eq!(
@@ -519,10 +519,10 @@ fn makefile_content_does_not_override_a_valid_jpeg_signature() {
 
 #[test]
 fn javascript_comment_and_indented_code_do_not_look_like_makefile() {
-    let balala = &crate::fileid::testutil::unzstd(include_bytes!(
-        "../../../testdata/vbs/balala-wrapper.sample.zst"
-    ));
-    let detected = detect(Path::new("payload.sample"), balala)
+    let Some(balala) = crate::test_corpus::sample("vbs/balala-wrapper.sample.zst") else {
+        return;
+    };
+    let detected = detect(Path::new("payload.sample"), &balala)
         .expect("embedded JavaScript wrapper should be identified");
     assert_eq!(detected.file_type, FileType::JavaScript);
 

@@ -11,7 +11,7 @@ keywords = ["forensics", "binary-analysis", "metadata", "pe", "elf"]
 categories = ["parsing", "command-line-utilities"]
 readme = "README.md"
 # What `cargo package` ships: the library, CLI and build script, without
-# the test suite's fixtures (real malware specimens among them).
+# the test suite's fixtures.
 include = [
     "/build.rs",
     "/Cargo.toml",

@@ -62,10 +62,10 @@ fn assert_ext(path: &str, expected: FileType) {
 
 #[test]
 fn shimmer_fat_boot_sector_is_recovered_as_analyzable_data() {
-    let shimmer = &crate::fileid::testutil::unzstd(include_bytes!(
-        "../../testdata/dos-boot/shimmer-boot-sector.d.zst"
-    ));
-    let detection = detect(Path::new("Virus.Boot-DOS.Shimmer.d"), shimmer)
+    let Some(shimmer) = crate::test_corpus::sample("dos-boot/shimmer-boot-sector.d.zst") else {
+        return;
+    };
+    let detection = detect(Path::new("Virus.Boot-DOS.Shimmer.d"), &shimmer)
         .expect("validated FAT boot sector should be identified");
     assert_eq!(detection.file_type, FileType::FatBootSector);
     assert_eq!(detection.source, DetectionSource::Heuristic);

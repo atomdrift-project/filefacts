@@ -45,9 +45,3 @@ pub(super) fn zip_with(members: &[(&str, &[u8])], method: zip::CompressionMethod
 pub(super) fn zip(members: &[(&str, &[u8])]) -> Vec<u8> {
     zip_with(members, zip::CompressionMethod::Deflated)
 }
-
-/// A fixture stored zstd-compressed, so endpoint protection leaves a
-/// checkout holding real specimens intact.
-pub(super) fn unzstd(compressed: &[u8]) -> Vec<u8> {
-    zstd::decode_all(compressed).expect("fixture decompresses")
-}

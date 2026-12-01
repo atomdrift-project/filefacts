@@ -12,7 +12,8 @@
 pub(crate) mod iso;
 
 use std::hint::black_box;
-use std::path::Path;
+use std::io::{ErrorKind, Write as _};
+use std::path::{Path, PathBuf};
 
 use filefacts::{DiagnosticKind, OpenOptions, ParsedFile, Symbol, SymbolKind};
 
@@ -29,6 +30,40 @@ pub(crate) fn open(bytes: &[u8]) -> ParsedFile<'_> {
 /// `bytes` opened hermetically under the file name `name`.
 pub(crate) fn open_named<'a>(name: &str, bytes: &'a [u8]) -> ParsedFile<'a> {
     options().path(Path::new(name)).open(bytes)
+}
+
+/// The malware specimen at `rel` under `$HOSTILE_CORPUS/filefacts/` (default
+/// `../hostile-corpus` beside the crate), decompressed when stored as `.zst`. Real specimens
+/// live outside this repository (see `testdata/README.md`).
+///
+/// Returns `None` after printing a skip notice when the corpus does not hold
+/// it, so a test can `let Some(bytes) = sample(..) else { return };`.
+pub(crate) fn sample(rel: &str) -> Option<Vec<u8>> {
+    let root = std::env::var_os("HOSTILE_CORPUS").map_or_else(
+        || PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../hostile-corpus")),
+        PathBuf::from,
+    );
+    let path = root.join("filefacts").join(rel);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            // Straight to stderr, not `eprintln!`, which the test harness
+            // captures and hides for a passing test.
+            let _ = writeln!(
+                std::io::stderr(),
+                "skipping {}: {} not found (set HOSTILE_CORPUS)",
+                std::thread::current().name().unwrap_or("test"),
+                path.display()
+            );
+            return None;
+        }
+        Err(e) => panic!("read {}: {e}", path.display()),
+    };
+    if Path::new(rel).extension().is_some_and(|ext| ext == "zst") {
+        Some(zstd::decode_all(&bytes[..]).expect("specimen decompresses"))
+    } else {
+        Some(bytes)
+    }
 }
 
 /// Touch every view so each lazy extraction stage runs, the flow graph and

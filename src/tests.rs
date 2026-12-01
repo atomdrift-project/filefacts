@@ -281,9 +281,12 @@ fn parse_count_is_one_after_any_view_access() {
 
 #[test]
 fn chm_overlay_uses_archive_data_and_directory_extents() {
-    let overlay =
-        zstd::decode_all(&include_bytes!("../testdata/chm/overlay-persistence-sample.chm.zst")[..])
-            .expect("fixture decompresses");
+    let (Some(overlay), Some(directory_at_end)) = (
+        crate::test_corpus::sample("chm/overlay-persistence-sample.chm.zst"),
+        crate::test_corpus::sample("chm/directory-at-end.chm"),
+    ) else {
+        return;
+    };
     let parsed = open(&overlay);
     let metrics = parsed.metrics();
     assert_eq!(metrics.get("binary.has_overlay"), Some(1.0));
@@ -293,8 +296,7 @@ fn chm_overlay_uses_archive_data_and_directory_extents() {
     // This CHM stores its directory after the compressed data stream.
     // Its full physical length is archive content, despite looking like
     // a suffix when only section-0 entries are considered.
-    let directory_at_end = include_bytes!("../testdata/chm/directory-at-end.chm");
-    let parsed = open(directory_at_end);
+    let parsed = open(&directory_at_end);
     assert_eq!(parsed.metrics().get("binary.has_overlay"), None);
 }
 
@@ -341,10 +343,10 @@ fn extracted_round_trips_through_cache_json() {
 /// would report only the primary slice's imports on a second scan.
 #[test]
 fn slice_symbols_round_trip_through_cache_json() {
-    let bytes = zstd::decode_all(
-        &include_bytes!("../testdata/macho/lcg_xor_executable_constants.macho.zst")[..],
-    )
-    .expect("fixture decompresses");
+    let Some(bytes) = crate::test_corpus::sample("macho/lcg_xor_executable_constants.macho.zst")
+    else {
+        return;
+    };
     let parsed = open(&bytes);
     let original = parsed.extracted();
     assert_eq!(original.slice_symbols.others().count(), 1);

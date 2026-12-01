@@ -130,7 +130,10 @@ fn unquoted_attribute_offsets_and_all_prefixes_remain_valid() {
 }
 #[test]
 fn decoded_shell_directory_creation_has_request_path_origins() {
-    let p = parse(specimens::encrypted_shell_decoded());
+    let Some(source) = specimens::encrypted_shell_decoded() else {
+        return;
+    };
+    let p = parse(source);
     let call = p.flow.values.iter().find(|v| v.target.as_deref() == Some("cfdirectory") && p.flow.complete_values(v.inputs[0], Some("action"), 1000).values.iter().any(|id| matches!(&p.flow.values[id.value].literal, Some(Arg::String {value}) if value == "create"))).unwrap();
     let origins = p.flow.field_origins(call.inputs[0], "directory", &[], 1000);
     for expected in ["form.dir", "form.cr_dir"] {
@@ -270,7 +273,10 @@ fn comparison_excludes_quoted_compound_and_malformed_conditions() {
 }
 #[test]
 fn decoded_shell_has_password_binding_and_session_inequality() {
-    let p = parse(specimens::encrypted_shell_decoded());
+    let Some(source) = specimens::encrypted_shell_decoded() else {
+        return;
+    };
+    let p = parse(source);
     assert!(p.symbols.iter().any(
         |s| matches!(s, Symbol::Bind {target, shape: ArgShape::String, ..} if target == "mypwd")
     ));
@@ -315,7 +321,9 @@ fn elseif_calls_use_entry_bindings_not_sibling_assignments() {
 }
 #[test]
 fn decoded_shell_has_condition_call_with_session_literal() {
-    let bytes = specimens::encrypted_shell_decoded();
+    let Some(bytes) = specimens::encrypted_shell_decoded() else {
+        return;
+    };
     let p = parse(bytes);
     assert!(p.flow.values.iter().any(|v| v.target.as_deref() == Some("isdefined")
             && v.inputs.first().is_some_and(|id| matches!(&p.flow.values[*id].literal, Some(Arg::String { value }) if value == "session.in"))));
@@ -332,7 +340,9 @@ fn decoded_shell_has_condition_call_with_session_literal() {
 }
 #[test]
 fn datasource_shell_script_calls_and_password_origin_have_exact_offsets() {
-    let bytes = specimens::datasource_shell();
+    let Some(bytes) = specimens::datasource_shell() else {
+        return;
+    };
     let p = parse(bytes);
     for target in [
         "createobject",
@@ -747,7 +757,9 @@ fn expression_symbols_agree_with_flow_and_ignore_quoted_code() {
 
 #[test]
 fn decoded_shell_exposes_encrypt_argument_provenance() {
-    let bytes = specimens::encrypted_shell_decoded();
+    let Some(bytes) = specimens::encrypted_shell_decoded() else {
+        return;
+    };
     let parsed = crate::OpenOptions::new()
         .path(std::path::Path::new("decoded.cfm"))
         .file_type(crate::FileType::Cfml)
@@ -885,7 +897,10 @@ fn expressions_reject_malformed_and_bound_width_depth() {
 
 #[test]
 fn decoded_shell_has_request_chain_and_replace_write() {
-    let p = parse(specimens::encrypted_shell_decoded());
+    let Some(source) = specimens::encrypted_shell_decoded() else {
+        return;
+    };
+    let p = parse(source);
     let mut request_reads = 0;
     let mut replace_writes = 0;
     for sink in p
@@ -1016,10 +1031,13 @@ fn function_bodies_do_not_mutate_outer_bindings() {
 
 #[test]
 fn public_views_share_parse_and_specimen_calls() {
-    for bytes in [
+    let (Some(datasource), Some(decoded)) = (
         specimens::datasource_shell(),
         specimens::encrypted_shell_decoded(),
-    ] {
+    ) else {
+        return;
+    };
+    for bytes in [datasource, decoded] {
         let parsed = crate::OpenOptions::new()
             .path(std::path::Path::new("a.cfm"))
             .file_type(crate::FileType::Cfml)
@@ -1183,7 +1201,9 @@ fn implicit_lookup_setting_is_explicit_and_conservative() {
 }
 #[test]
 fn implicit_shell_has_guarded_argument_origin() {
-    let bytes = specimens::implicit_command_shell();
+    let Some(bytes) = specimens::implicit_command_shell() else {
+        return;
+    };
     let p = parse(bytes);
     let call = p
         .flow
@@ -1252,7 +1272,9 @@ fn file_result_flow_respects_source_order_and_branch_alternatives() {
 }
 #[test]
 fn decoded_shell_has_three_read_result_bindings() {
-    let source = specimens::encrypted_shell_decoded();
+    let Some(source) = specimens::encrypted_shell_decoded() else {
+        return;
+    };
     let p = parse(source);
     let binds: Vec<_> = p
         .symbols
@@ -1402,7 +1424,9 @@ fn read_outputs(source: &[u8]) -> Vec<usize> {
 }
 #[test]
 fn decoded_shell_read_responses_have_exact_offsets() {
-    let source = specimens::encrypted_shell_decoded();
+    let Some(source) = specimens::encrypted_shell_decoded() else {
+        return;
+    };
     let offsets = read_outputs(source);
     assert_eq!(offsets.len(), 2);
     for offset in offsets {
@@ -1529,7 +1553,9 @@ fn outputs(source: &[u8]) -> Vec<BTreeSet<String>> {
 }
 #[test]
 fn datasource_shell_output_has_decrypt_origin() {
-    let source = specimens::datasource_shell();
+    let Some(source) = specimens::datasource_shell() else {
+        return;
+    };
     let out = outputs(source);
     assert_eq!(out.iter().filter(|s| s.contains("decrypt")).count(), 1);
     let p = parse(source);

@@ -85,8 +85,10 @@ Fixtures live in `testdata/` and `tests/fixtures/`; the policy is in
 [testdata/README.md](testdata/README.md). In short:
 
 - Prefer synthetic fixtures built in the test or by a checked-in generator.
-- Use a real specimen only when it is the point of the test, store it
-  zstd-compressed (`<name>.zst`) and decompress it in memory in the test.
+- Use a real specimen only when it is the point of the test. Malware goes in
+  the `hostile-corpus` repository under `filefacts/`, zstd-compressed
+  (`<name>.zst`), and the test reads it with `test_corpus::sample` (or
+  `common::sample`), which skips the test when the corpus is absent.
 - Every real specimen has a README entry with the SHA-256 of the
   uncompressed file, its origin, its license, and what the test asserts.
 - Never execute a fixture.

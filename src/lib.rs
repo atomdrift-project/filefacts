@@ -1471,4 +1471,6 @@ fn canonical_source_language(name: &str) -> &str {
 }
 
 #[cfg(test)]
+mod test_corpus;
+#[cfg(test)]
 mod tests;
