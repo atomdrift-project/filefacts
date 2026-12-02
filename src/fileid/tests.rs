@@ -37,6 +37,24 @@ fn renamed_pep621_document_requires_structured_project_fields() {
     );
 }
 
+/// An unknown suffix makes text of a printable body, not of a binary one
+/// whose header happens to be printable (Core Data's `.omo`).
+#[test]
+fn unknown_suffix_binary_with_printable_head_is_not_text() {
+    let mut omo = b"momv2$srsraori55717101jhus-[6910aathnnhi86786714[-;uadmiraenv143".to_vec();
+    omo.extend_from_slice(&[0, 1, 0x38, 0x6c, 0, 0, 0xca, 0x28]);
+    omo.resize(4096, 0);
+    assert_ne!(
+        detect(Path::new("AppleConfigurator.momd/541.omo"), &omo).map(|d| d.file_type),
+        Some(FileType::Text)
+    );
+    assert_detect(
+        "notes.omo",
+        b"plain words on a line\nand another line\n",
+        FileType::Text,
+    );
+}
+
 /// The smallest MZ image the PE gate accepts: `e_lfanew` (0x3c) pointing
 /// just past the DOS header at a `PE\0\0` signature.
 fn pe_stub() -> Vec<u8> {
