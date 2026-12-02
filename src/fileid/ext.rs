@@ -572,7 +572,9 @@ fn detect_from_extension(path: &Path) -> Option<Claim> {
         "idl" => FileType::C,
         "lua" => FileType::Lua,
         "cs" => FileType::CSharp,
-        "swift" => FileType::Swift,
+        // A `.swiftinterface` is a module's public Swift, as text; typed by
+        // content it came out JavaScript or Python, grammar errors and all.
+        "swift" | "swiftinterface" => FileType::Swift,
         "m" | "mm" => FileType::ObjectiveC,
         "groovy" | "gradle" => FileType::Groovy,
         "scala" | "sc" => FileType::Scala,
@@ -599,7 +601,10 @@ fn detect_from_extension(path: &Path) -> Option<Claim> {
         // Generic YAML. The specific manifests that happen to be YAML
         // (pnpm-lock.yaml, action.yml, .github/workflows/*) are matched by
         // filename earlier in `claim`, so only the rest reach here.
-        "yaml" | "yml" => FileType::Yaml,
+        // A `.tbd` is a text-based dylib stub: a `--- !tapi-tbd` YAML document
+        // listing a library's symbols (as JSON from version 5, which YAML
+        // also reads). An SDK holds thousands of them.
+        "yaml" | "yml" | "tbd" => FileType::Yaml,
         "gyp" | "gypi" => FileType::Gyp,
         "plist" | "resx" => FileType::Plist,
         "nib" => FileType::Nib,

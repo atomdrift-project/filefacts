@@ -446,6 +446,18 @@ fn source_alias_extensions() {
         detect_from_path(Path::new("schema.xsd")),
         Some(FileType::Xml)
     );
+    assert_eq!(
+        detect_from_path(Path::new("arm64e-apple-macos.swiftinterface")),
+        Some(FileType::Swift)
+    );
+    assert_eq!(
+        detect_from_path(Path::new("arm64e-apple-macos.private.swiftinterface")),
+        Some(FileType::Swift)
+    );
+    assert_eq!(
+        detect_from_path(Path::new("libSystem.B.tbd")),
+        Some(FileType::Yaml)
+    );
 }
 
 #[test]

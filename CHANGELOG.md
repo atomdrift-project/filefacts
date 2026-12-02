@@ -3,6 +3,12 @@
 All notable changes to filefacts. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 The output schema is versioned separately by `filefacts::SCHEMA_VERSION`; a bump is noted with its new value.
 
+## Unreleased
+
+### Fixes
+
+- Type `.swiftinterface` files as Swift and `.tbd` library stubs as YAML. Typed by content they came out JavaScript, Python or plain text, and were parsed and ruled as such.
+
 ## 3.1.1 (2026-11-27)
 
 ### Features
