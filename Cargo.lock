@@ -41,9 +41,9 @@ dependencies = [
 
 [[package]]
 name = "anstyle"
-version = "1.0.14"
+version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
+checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
 
 [[package]]
 name = "arbitrary"
@@ -1590,7 +1590,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "stng"
 version = "3.0.2"
-source = "git+https://github.com/atomdrift-project/stng.git#3523947beab7299ab1212a391c203afa0885995b"
+source = "git+https://github.com/atomdrift-project/stng.git#8f579d7b3b38f76453e3f456232d43b4a2809a6e"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
