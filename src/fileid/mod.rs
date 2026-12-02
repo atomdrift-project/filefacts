@@ -1085,6 +1085,8 @@ fn filename(sniff: &Sniff<'_>) -> Option<Detection> {
 /// Text under an unknown suffix, or with a matching UTF-16 byte-order mark.
 /// A marked UTF-16 text stream can have no source-language tokens in the
 /// sampled head and tail, including after single-file decompression.
+/// A printable head is not enough: Core Data's `.omo` opens with 64 ASCII
+/// bytes and is mostly NULs after them, so the body must not be binary.
 fn named_text(sniff: &Sniff<'_>) -> Option<Detection> {
     let marked_utf16 = match sniff.data {
         [0xff, 0xfe, body @ ..] => {
@@ -1099,7 +1101,10 @@ fn named_text(sniff: &Sniff<'_>) -> Option<Detection> {
     };
     (sniff.claim().is_none()
         && !sniff.data.is_empty()
-        && (marked_utf16 || (has_named_extension(sniff.path) && text::head_is_text(sniff.data))))
+        && (marked_utf16
+            || (has_named_extension(sniff.path)
+                && text::head_is_text(sniff.data)
+                && !sniff.binary_not_source())))
     .then_some(Detection {
         file_type: FileType::Text,
         source: DetectionSource::Heuristic,
