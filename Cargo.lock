@@ -1590,7 +1590,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "stng"
 version = "3.0.2"
-source = "git+https://github.com/atomdrift-project/stng.git#fd3a7bad7fb78203b5eecbe6992f5ab7e63fd0a6"
+source = "git+https://github.com/atomdrift-project/stng.git#324ab796f9bcc440bdbddcd651f022badec1d71a"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
