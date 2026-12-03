@@ -540,6 +540,45 @@ pub(super) fn extract_from_zip<R: Read + Seek>(
     report.finish(values);
 }
 
+/// Decompress VBA macros a Word 2003 XML (WordprocessingML) or MHT
+/// document carries as a base64 ActiveMime part, `editdata.mso`.
+///
+/// The part inflates to a compound file holding the project's `VBA`
+/// storage, which then flows through the same walk as [`extract`] and
+/// [`extract_from_zip`] and populates `office.vba.*` identically. A
+/// document has one project: the first part that holds one wins. A part
+/// that does not inflate to a compound file is recorded in `errors` under
+/// [`Stage::Ole2Parse`], its message prefixed with `editdata.mso@<offset>`.
+pub(super) fn extract_from_activemime(
+    bytes: &[u8],
+    values: &mut Values,
+    metrics: &mut Metrics,
+    symbols_out: &mut crate::output::Symbols,
+    errors: &mut Errors,
+) {
+    for (offset, container) in super::activemime::parts(bytes) {
+        let origin = format!("editdata.mso@{offset}");
+        let mut report = Report::new(errors, Stage::Ole2Parse, Some(&origin));
+        match super::activemime::compound_file(&container, MAX_STREAM_SIZE) {
+            Some(ole) => match cfb::CompoundFile::open(Cursor::new(ole)) {
+                Ok(mut comp) => {
+                    extract_project(&mut comp, values, metrics, symbols_out, &mut report);
+                }
+                Err(e) => report.failure(format!("ActiveMime compound file does not open: {e}")),
+            },
+            None => report.failure(
+                "ActiveMime part holds no zlib stream that inflates to a compound file \
+                 within the cap"
+                    .to_string(),
+            ),
+        }
+        report.finish(values);
+        if values.lookup(value_key!("office.vba.modules")).is_some() {
+            break;
+        }
+    }
+}
+
 /// Whether `name` is an Excel 4.0 macro sheet part (`xl/macrosheets/...`).
 fn is_macrosheet_part(name: &str) -> bool {
     crate::formats::common::starts_with_ci(name, "xl/macrosheets/")
