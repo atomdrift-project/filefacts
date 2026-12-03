@@ -66,6 +66,8 @@ const MAX_RELATIONSHIPS: usize = 65_536;
 /// them has nothing for either, and is not parsed.
 const SCAN_MARKERS: [&str; 4] = ["fldSimple", "instrText", "ddeLink", "customUI"];
 
+pub(super) use text::extract as extract_text;
+
 pub(super) fn extract_from_archive<R: Read + Seek>(
     zip: &mut ::zip::ZipArchive<R>,
     values: &mut Values,
@@ -1096,6 +1098,7 @@ fn decode_xml_bytes(buf: Vec<u8>) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
+mod text;
 mod workbook;
 
 #[cfg(test)]

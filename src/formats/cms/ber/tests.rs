@@ -81,3 +81,37 @@ fn deep_nesting_copies_each_content_byte_once() {
     assert_eq!(der.len(), 4100 + 60 * 4);
     assert_eq!(COPIED.with(std::cell::Cell::get), 4096);
 }
+
+#[test]
+fn repeated_certificates_are_dropped() {
+    use super::dedupe_certificates;
+    // SignedData SEQUENCE { INTEGER 1, [0] { certA, certB, certA }, SET {} }
+    // with stand-in "certificates" (OCTET STRINGs keep the test small).
+    let cert_a = [0x04, 0x02, 0xAA, 0xBB];
+    let cert_b = [0x04, 0x01, 0xCC];
+    let mut certs = Vec::new();
+    certs.extend_from_slice(&cert_a);
+    certs.extend_from_slice(&cert_b);
+    certs.extend_from_slice(&cert_a);
+    let mut body = vec![0x02, 0x01, 0x01, 0xA0, u8::try_from(certs.len()).unwrap()];
+    body.extend_from_slice(&certs);
+    body.extend_from_slice(&[0x31, 0x00]);
+    let mut signed_data = vec![0x30, u8::try_from(body.len()).unwrap()];
+    signed_data.extend_from_slice(&body);
+
+    let deduped = dedupe_certificates(&signed_data).unwrap();
+    let expected = [
+        0x30, 0x0E, 0x02, 0x01, 0x01, 0xA0, 0x07, 0x04, 0x02, 0xAA, 0xBB, 0x04, 0x01, 0xCC, 0x31,
+        0x00,
+    ];
+    assert_eq!(deduped, expected);
+}
+
+#[test]
+fn certificates_without_repeats_are_left_alone() {
+    use super::dedupe_certificates;
+    let signed_data = [
+        0x30, 0x09, 0x02, 0x01, 0x01, 0xA0, 0x02, 0x05, 0x00, 0x31, 0x00,
+    ];
+    assert!(dedupe_certificates(&signed_data).is_none());
+}

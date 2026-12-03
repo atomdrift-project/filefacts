@@ -26,6 +26,8 @@
 //!   AcroForm widget entries.
 //! - `pdf.shape.{object_count, eof_count, page_count, annotation_count,
 //!   flags, …}` — structural counts and flags.
+//! - `pdf.text` — page text, decoded through each font's `/ToUnicode`
+//!   CMap ([`text`]); each content stream's text is also a literal.
 //! - `pdf.limits[]` — coverage the caps cut short.
 //!
 //! Metric counts live flat under `pdf.*` and parallel the kv view.
@@ -47,6 +49,7 @@ mod forms;
 mod lex;
 mod objects;
 mod streams;
+mod text;
 mod tokens;
 
 use actions::{Action, ActionKind, JsScan};
@@ -156,6 +159,14 @@ pub(super) fn extract(
     javascript(bytes, regions, &object_index, &mut limits, values, metrics);
     let embedded = embedded_files(bytes, regions, &object_index, values, metrics);
     stream_inventory(bytes, regions, &mut limits, values, metrics);
+    text::extract(
+        bytes,
+        regions,
+        &object_streams,
+        &mut limits,
+        values,
+        strings,
+    );
 
     // Per-page ratios — number of annotations / URI actions per
     // page. Surfacing these as derived metrics keeps trait rules

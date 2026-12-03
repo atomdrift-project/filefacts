@@ -174,6 +174,9 @@ pub(super) fn extract<R: Read + Seek>(
 
     let kind = detect_kind(&streams);
     put_str(values, value_key!("office.kind"), kind);
+    // The MSI database's own tables; returns at once when there is no
+    // string pool, so every other compound file pays one name lookup.
+    msi::extract(comp, values, errors);
 
     if kind == "msg" {
         let attachments = msg_attachments(comp, &streams);
@@ -1168,6 +1171,7 @@ fn detect_kind(streams: &[String]) -> &'static str {
 }
 
 mod embedded;
+mod msi;
 
 #[cfg(test)]
 mod tests;

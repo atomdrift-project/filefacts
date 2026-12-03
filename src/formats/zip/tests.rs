@@ -8,7 +8,9 @@ use zip::write::{SimpleFileOptions, ZipWriter};
 fn open_archive(bytes: &[u8]) -> Result<Archive<'_>, Error> {
     match open(bytes)? {
         Opened::Archive { archive, .. } => Ok(archive),
-        Opened::RawOnly { error, .. } => Err(Error::malformed_caused_by("zip", error)),
+        Opened::RawOnly { error, .. } | Opened::LocalHeaders { error, .. } => {
+            Err(Error::malformed_caused_by("zip", error))
+        }
     }
 }
 
@@ -1139,4 +1141,245 @@ fn signature_counts_survive_unreadable_archive_chain() {
     let (_, m) = run(&chain);
     assert_eq!(m.get("archive.local_header_signature_count"), Some(30.0));
     assert_eq!(m.get("archive.eocd_signature_count"), Some(30.0));
+}
+
+/// Walk `bytes` and return the listed members.
+fn walked_members(bytes: &[u8]) -> (Vec<ArchiveMember>, Values, Metrics, Errors) {
+    let mut v = Values::new();
+    let mut m = Metrics::new();
+    let mut members = Vec::new();
+    let mut errors = Errors::new();
+    open_and_walk(bytes, &mut v, &mut m, &mut members, &mut errors).unwrap();
+    (members, v, m, errors)
+}
+
+/// The bytes `member` addresses, decoded the way an extractor reading its
+/// listed extent would: stored is a copy, deflate inflates to the end of the
+/// available input.
+fn listed_payload(bytes: &[u8], member: &ArchiveMember) -> Vec<u8> {
+    let start = member.offsets.data.unwrap() as usize;
+    let len = member.compression.compressed_size.unwrap() as usize;
+    let raw = &bytes[start..start + len];
+    match member.compression.method.as_deref() {
+        Some("stored") => raw.to_vec(),
+        Some("deflate") => {
+            let mut out = Vec::new();
+            let _ = flate2::read::DeflateDecoder::new(raw).read_to_end(&mut out);
+            out
+        }
+        other => panic!("unexpected method {other:?}"),
+    }
+}
+
+/// A split or truncated archive (the first volume of a `.zip.001`, a
+/// download cut short) has no central directory, but every complete local
+/// header still names and locates its member. Those members are listed with
+/// readable extents.
+#[test]
+fn archive_without_central_directory_lists_members_from_local_headers() {
+    let z = build_zip(&[
+        (
+            "AndroidManifest.xml",
+            b"manifest body",
+            CompressionMethod::Stored,
+        ),
+        ("classes.dex", &[b'd'; 4096], CompressionMethod::Deflated),
+    ]);
+    let cd = memchr::memmem::find(&z, b"PK\x01\x02").unwrap();
+    let cut = &z[..cd];
+    assert!(ZipArchive::new(Cursor::new(cut)).is_err());
+
+    let (members, v, m, errors) = walked_members(cut);
+    let paths: Vec<&str> = members.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, ["AndroidManifest.xml", "classes.dex"]);
+    assert_eq!(listed_payload(cut, &members[0]), b"manifest body");
+    assert_eq!(listed_payload(cut, &members[1]), vec![b'd'; 4096]);
+    assert_eq!(members[1].size_bytes, 4096);
+    assert_eq!(m.get("archive.local_header_recovered_count"), Some(2.0));
+    assert_eq!(v.get("archive.format.kind").unwrap(), "zip");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}
+
+/// The last member of a truncated archive is listed with the bytes that
+/// survive, and its declared size is kept as evidence of the cut.
+#[test]
+fn truncated_last_member_keeps_its_surviving_bytes() {
+    let body: Vec<u8> = (0..2000u32).map(|i| (i % 251) as u8).collect();
+    let z = build_zip(&[
+        ("a.txt", b"first", CompressionMethod::Stored),
+        ("resources.arsc", &body, CompressionMethod::Stored),
+    ]);
+    let second = local_header_offsets(&z)[1];
+    let cut = &z[..second + 30 + "resources.arsc".len() + 500];
+
+    let (members, v, _, _) = walked_members(cut);
+    assert_eq!(members.len(), 2);
+    assert_eq!(listed_payload(cut, &members[1]), &body[..500]);
+    assert_eq!(members[1].size_bytes, 500);
+    let truncated = v.get("zip.truncated_member").unwrap();
+    assert_eq!(truncated["path"], "resources.arsc");
+    assert_eq!(truncated["declared_size"], 2000);
+
+    // A deflated member cut short lists what inflates from what survives.
+    let text = b"line of repetitive text\n".repeat(400);
+    let z = build_zip(&[("b.txt", &text, CompressionMethod::Deflated)]);
+    let cd = memchr::memmem::find(&z, b"PK\x01\x02").unwrap();
+    let cut = &z[..cd - 20];
+    let (members, _, _, _) = walked_members(cut);
+    assert_eq!(members.len(), 1);
+    let partial = listed_payload(cut, &members[0]);
+    assert!(!partial.is_empty() && text.starts_with(&partial));
+    assert_eq!(members[0].size_bytes, partial.len() as u64);
+}
+
+/// Streamed members (general-purpose flag bit 3) defer their sizes to a data
+/// descriptor after the data; the walk finds it and moves past it, whether
+/// or not the local header repeats the sizes.
+#[test]
+fn local_header_walk_crosses_data_descriptors() {
+    let mut out = Vec::new();
+    {
+        let mut w = ZipWriter::new_stream(&mut out);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        w.start_file("classes3.dex", opts).unwrap();
+        w.write_all(&[b'x'; 3000]).unwrap();
+        w.start_file("assets/payload.bin", opts).unwrap();
+        w.write_all(b"second member").unwrap();
+        w.finish().unwrap();
+    }
+    let cd = memchr::memmem::find(&out, b"PK\x01\x02").unwrap();
+    let cut = &out[..cd];
+    let (members, _, _, _) = walked_members(cut);
+    let paths: Vec<&str> = members.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, ["classes3.dex", "assets/payload.bin"]);
+    assert_eq!(listed_payload(cut, &members[0]), vec![b'x'; 3000]);
+    assert_eq!(members[0].size_bytes, 3000);
+    assert_eq!(listed_payload(cut, &members[1]), b"second member");
+}
+
+/// A zip appended to a program behind other data (a PAR::Packer perl app
+/// stores its libraries first, then the zip, then a trailer) is located by
+/// its end record and its first local header.
+#[test]
+fn embedded_zip_extent_is_found_behind_leading_and_trailing_data() {
+    let z = build_zip(&[("script/main.pl", b"print 1", CompressionMethod::Stored)]);
+    let mut blob = b"FILE\x00\x00\x00\x10lib/Some/Module.pm".to_vec();
+    blob.extend_from_slice(&[0u8; 300]);
+    let start = blob.len();
+    blob.extend_from_slice(&z);
+    let end = blob.len();
+    blob.extend_from_slice(b"\x00\x00\x00\x00cache-name\x00CACHE\x00\x00\x00\x00\nPAR.pm\n");
+    assert_eq!(embedded_zip_extent(&blob), Some((start, end)));
+    // The zip at the very start is found too; data with no zip is not.
+    assert_eq!(embedded_zip_extent(&z), Some((0, z.len())));
+    assert_eq!(embedded_zip_extent(&[0u8; 400]), None);
+}
+
+/// Java reads a member at its central-directory offset plus the distance
+/// between where the directory is and where the end record says it is, even
+/// when that distance is negative. An archive whose offsets count from bytes
+/// that are no longer there (a stripped stub, a re-cut jar) opens for the JVM
+/// but not for the `zip` crate; its members are listed with readable extents.
+#[test]
+fn offsets_counting_from_a_removed_prefix_still_locate_members() {
+    let z = build_zip(&[
+        (
+            "META-INF/MANIFEST.MF",
+            b"Main-Class: a.B\n",
+            CompressionMethod::Deflated,
+        ),
+        (
+            "a/B.class",
+            b"\xCA\xFE\xBA\xBEclass",
+            CompressionMethod::Stored,
+        ),
+    ]);
+    // Make every offset 1000 bytes too large, as if a 1000-byte stub had
+    // been in front of the archive when the offsets were written.
+    let mut shifted = z.clone();
+    let eocd = find_eocd(&shifted).unwrap();
+    let cd_offset = crate::bytes::u32_le(&shifted, eocd + 16).unwrap();
+    shifted[eocd + 16..eocd + 20].copy_from_slice(&(cd_offset + 1000).to_le_bytes());
+    for cdh in memchr::memmem::find_iter(&z, b"PK\x01\x02") {
+        let header = crate::bytes::u32_le(&shifted, cdh + 42).unwrap();
+        shifted[cdh + 42..cdh + 46].copy_from_slice(&(header + 1000).to_le_bytes());
+    }
+    assert!(ZipArchive::new(Cursor::new(&shifted[..])).is_err());
+
+    let (members, _, _, _) = walked_members(&shifted);
+    let paths: Vec<&str> = members.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, ["META-INF/MANIFEST.MF", "a/B.class"]);
+    assert_eq!(listed_payload(&shifted, &members[0]), b"Main-Class: a.B\n");
+    assert_eq!(
+        listed_payload(&shifted, &members[1]),
+        b"\xCA\xFE\xBA\xBEclass"
+    );
+}
+
+/// A ZIP reader that needs a central directory (to decrypt with a password,
+/// say) can open a directory-less archive once one is rebuilt from the
+/// local headers; streamed members keep their descriptor sizes.
+#[test]
+fn rebuilt_directory_lets_a_zip_reader_open_a_directoryless_archive() {
+    let mut out = Vec::new();
+    {
+        let mut w = ZipWriter::new_stream(&mut out);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        w.start_file("a/first.txt", opts).unwrap();
+        w.write_all(&[b'a'; 2000]).unwrap();
+        w.start_file(
+            "second.bin",
+            opts.compression_method(CompressionMethod::Stored),
+        )
+        .unwrap();
+        w.write_all(b"second").unwrap();
+        w.finish().unwrap();
+    }
+    let cd = memchr::memmem::find(&out, b"PK\x01\x02").unwrap();
+    let cut = &out[..cd];
+    assert!(ZipArchive::new(Cursor::new(cut)).is_err());
+
+    let rebuilt = with_rebuilt_directory(cut).expect("rebuilt");
+    let mut archive = ZipArchive::new(Cursor::new(&rebuilt[..])).unwrap();
+    assert_eq!(archive.len(), 2);
+    let mut body = Vec::new();
+    archive
+        .by_name("a/first.txt")
+        .unwrap()
+        .read_to_end(&mut body)
+        .unwrap();
+    assert_eq!(body, vec![b'a'; 2000]);
+    body.clear();
+    archive
+        .by_name("second.bin")
+        .unwrap()
+        .read_to_end(&mut body)
+        .unwrap();
+    assert_eq!(body, b"second");
+    // An archive with its directory intact, or no zip at all, is not rebuilt.
+    assert!(with_rebuilt_directory(&out).is_none());
+    assert!(with_rebuilt_directory(b"not a zip").is_none());
+}
+
+/// A directory whose offsets mix conventions — some shifted by a removed
+/// prefix, some recorded as they are — still has every member located.
+#[test]
+fn mixed_offset_conventions_locate_every_member() {
+    let z = build_zip(&[
+        ("a.txt", b"alpha", CompressionMethod::Stored),
+        ("b.txt", b"bravo", CompressionMethod::Stored),
+    ]);
+    let mut mixed = z.clone();
+    let eocd = find_eocd(&mixed).unwrap();
+    let cd_offset = crate::bytes::u32_le(&mixed, eocd + 16).unwrap();
+    mixed[eocd + 16..eocd + 20].copy_from_slice(&(cd_offset + 1000).to_le_bytes());
+    // Only the second record carries the shift.
+    let second = memchr::memmem::find_iter(&z, b"PK\x01\x02").nth(1).unwrap();
+    let header = crate::bytes::u32_le(&mixed, second + 42).unwrap();
+    mixed[second + 42..second + 46].copy_from_slice(&(header + 1000).to_le_bytes());
+
+    let (members, _, _, _) = walked_members(&mixed);
+    assert_eq!(members.len(), 2);
+    assert_eq!(listed_payload(&mixed, &members[0]), b"alpha");
+    assert_eq!(listed_payload(&mixed, &members[1]), b"bravo");
 }

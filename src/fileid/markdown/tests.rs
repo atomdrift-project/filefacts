@@ -172,3 +172,13 @@ fn document_probe_is_bounded_and_handles_all_truncations() {
         let _ = document_structure(&sample[..end]);
     }
 }
+
+#[test]
+fn spdx_comment_header_before_heading_is_markdown() {
+    let doc = b"<!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->\n<!-- SPDX-FileCopyrightText: Example -->\n\n# Deserialization Prevention\n\n## Attack Vectors\n\n```php\n<?php\n$obj = unserialize($payload);\n```\n";
+    assert!(document_structure(doc));
+    let id = FileId::from_path_and_bytes(Path::new("deserialization-prevention.md"), doc);
+    assert_eq!(id.file_type(), FileType::Markdown);
+    // A comment line alone does not make source a document.
+    assert!(!document_structure(b"<!-- x -->\n<?php\necho 1;\n"));
+}

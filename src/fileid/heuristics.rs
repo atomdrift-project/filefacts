@@ -309,6 +309,9 @@ const PATTERNS: &[(&[u8], Lang, u8)] = &[
     (b"let ", Lang::JavaScript, 5),
     (b"const ", Lang::JavaScript, 5),
     // ── C/C++/ASM ──
+    // A pointer-to-char declaration: JavaScript has no `char *`, so it
+    // outweighs the `const ` JS weight in headerless generated C tables.
+    (b"const char *", Lang::C, 10),
     (b"#include <", Lang::C, 10),
     (b"#include \"", Lang::C, 10),
     (b"section .text", Lang::C, 10),

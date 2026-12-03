@@ -576,3 +576,17 @@ fn text_content_types() {
         assert!(!binary.is_text_content(), "{binary:?}");
     }
 }
+
+#[test]
+fn vhdx_identifier_and_header_make_opaque_data() {
+    let mut image = vec![0u8; 0x20000];
+    image[..8].copy_from_slice(b"vhdxfile");
+    image[0x10000..0x10004].copy_from_slice(b"head");
+    assert_detect("Concept_Note.vhdx", &image, FileType::Data);
+    assert_detect("opaque", &image, FileType::Data);
+    image[0x10000] = b'x';
+    assert!(
+        detect(Path::new("opaque"), &image)
+            .is_none_or(|d| d.file_type != FileType::Data || d.source != DetectionSource::Magic)
+    );
+}

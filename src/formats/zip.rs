@@ -147,6 +147,12 @@ enum Opened<'a> {
         error: ZipError,
         directory: RawDirectory,
     },
+    /// No central directory at all (a split volume, a cut-off download):
+    /// the members come from walking the local file headers.
+    LocalHeaders {
+        error: ZipError,
+        headers: LocalHeaders,
+    },
 }
 
 /// Open `bytes` as a ZIP. `Err` only when there is no central directory to
@@ -182,7 +188,11 @@ fn open(bytes: &[u8]) -> Result<Opened<'_>, Error> {
         Err(error) => error,
     };
     let Some(directory) = directory else {
-        return Err(Error::malformed_caused_by("zip", error));
+        let headers = scan_local_headers(bytes, MAX_ARCHIVE_MEMBERS);
+        if headers.entries.is_empty() {
+            return Err(Error::malformed_caused_by("zip", error));
+        }
+        return Ok(Opened::LocalHeaders { error, headers });
     };
     if let Some((repaired_bytes, repaired)) = repair_local_headers(bytes, &directory)
         && let Ok(archive) = open_crate(Cow::Owned(repaired_bytes))
@@ -309,6 +319,21 @@ pub(super) fn open_and_walk<'a>(
                 archive_members,
                 MAX_ARCHIVE_MEMBERS,
             );
+            Ok(None)
+        }
+        Opened::LocalHeaders { error, headers } => {
+            metrics.insert(
+                metric!("archive.local_header_recovered_count"),
+                headers.entries.len() as f64,
+            );
+            errors.record_fallback(
+                Stage::ZipParse,
+                format!(
+                    "{error}; no central directory, {} member(s) recovered from local file headers",
+                    headers.entries.len()
+                ),
+            );
+            walk_local(&headers, bytes, values, metrics, archive_members);
             Ok(None)
         }
     }
@@ -472,9 +497,7 @@ fn walk_raw(
         .iter()
         .take(max_members)
         .map(|e| {
-            let header = e
-                .header_offset
-                .saturating_add(directory.archive_offset as u64);
+            let header = directory.find_local_header(bytes, e);
             let member = ArchiveMember {
                 mtime_unix: e.parsed_mtime,
                 crc32: Some(e.crc32),
@@ -488,8 +511,12 @@ fn walk_raw(
                     .map(ArchiveOwnership::mode)
                     .unwrap_or_default(),
                 offsets: ArchiveOffsets {
-                    header: Some(header),
-                    data: None,
+                    header: header.map(|at| at as u64),
+                    // Where the local header says the data starts, so a
+                    // caller can read a member the `zip` crate would not.
+                    data: header
+                        .and_then(|at| local_data_start(bytes, at))
+                        .map(|at| at as u64),
                     central_header: Some(e.central_header_offset as u64),
                 },
                 ..ArchiveMember::new(
@@ -1023,16 +1050,46 @@ struct RawDirectory {
     start: usize,
     /// Bytes prepended to the archive (a self-extractor stub): every offset
     /// the directory records is relative to the archive, not the file.
-    archive_offset: usize,
+    /// Negative when the offsets count from bytes no longer in front of it
+    /// (Java applies the same signed correction).
+    archive_offset: i64,
     eocd: usize,
 }
 
 impl RawDirectory {
     /// Absolute offset of the local header `entry` points at.
     fn local_header(&self, entry: &RawCdhEntry) -> Option<usize> {
-        usize::try_from(entry.header_offset)
+        let at = i64::try_from(entry.header_offset)
             .ok()?
-            .checked_add(self.archive_offset)
+            .checked_add(self.archive_offset)?;
+        usize::try_from(at).ok()
+    }
+
+    /// The local header of `entry`, for reading its data: where the
+    /// directory points (with the archive offset applied) or, failing that,
+    /// at the offset as recorded, whichever holds a local header carrying
+    /// the entry's name. A directory mixing both conventions (some offsets
+    /// shifted, some not) still has every member located.
+    fn find_local_header(&self, bytes: &[u8], entry: &RawCdhEntry) -> Option<usize> {
+        let names_entry = |at: usize| {
+            let Some(header) = bytes
+                .get(at..)
+                .and_then(|r| r.first_chunk::<LFH_FIXED_LEN>())
+            else {
+                return false;
+            };
+            let name_len = crate::bytes::u16_le(header, 26).map_or(0, usize::from);
+            header.starts_with(b"PK\x03\x04")
+                && bytes.get(at + LFH_FIXED_LEN..at + LFH_FIXED_LEN + name_len)
+                    == Some(entry.name.as_bytes())
+        };
+        let recorded = usize::try_from(entry.header_offset).ok();
+        let pointed = self.local_header(entry);
+        [pointed, recorded]
+            .into_iter()
+            .flatten()
+            .find(|&at| names_entry(at))
+            .or(pointed)
     }
 
     fn comment<'b>(&self, bytes: &'b [u8]) -> &'b [u8] {
@@ -1058,12 +1115,21 @@ fn read_raw_directory(bytes: &[u8]) -> Option<RawDirectory> {
     // to its size, minus where it says it starts, is the archive's offset
     // into the file.
     let cd_start = eocd.checked_sub(cd_size as usize)?;
-    let (cd_start, archive_offset) = match cd_start.checked_sub(cd_offset as usize) {
-        Some(archive_offset) => (cd_start, archive_offset),
-        None => (cd_offset as usize, 0),
-    };
-    let entries = scan_central_directory(bytes, cd_start);
-    (!entries.is_empty()).then_some(RawDirectory {
+    // A directory that sits before where the end record places it has
+    // offsets counting from bytes that are gone; the JVM still reads it,
+    // shifting every offset back. Failing that, trust the recorded offset.
+    let candidates = [
+        (
+            cd_start,
+            i64::try_from(cd_start).ok()? - i64::from(cd_offset),
+        ),
+        (cd_offset as usize, 0),
+    ];
+    let (cd_start, archive_offset, entries) = candidates
+        .into_iter()
+        .map(|(start, offset)| (start, offset, scan_central_directory(bytes, start)))
+        .find(|(_, _, entries)| !entries.is_empty())?;
+    Some(RawDirectory {
         entries,
         start: cd_start,
         archive_offset,
@@ -1206,6 +1272,365 @@ fn method_name_from_id(id: u16) -> &'static str {
         99 => "aes",
         _ => "other",
     }
+}
+
+/// Where a zip embedded in `bytes` starts and ends: its first local header
+/// and the end of its end record. For a zip appended behind other data — a
+/// PAR::Packer program stores its libraries, then the zip, then a trailer —
+/// where nothing starts with a zip magic. `None` when the end of `bytes`
+/// holds no end record, or the directory it names points at no local header.
+#[must_use]
+pub(crate) fn embedded_zip_extent(bytes: &[u8]) -> Option<(usize, usize)> {
+    let directory = read_raw_directory(bytes)?;
+    let start = directory
+        .entries
+        .iter()
+        .filter_map(|entry| directory.local_header(entry))
+        .min()?;
+    if !bytes.get(start..)?.starts_with(b"PK\x03\x04") {
+        return None;
+    }
+    let comment_len = crate::bytes::u16_le(bytes, directory.eocd + 20).map_or(0, usize::from);
+    let end = (directory.eocd + 22 + comment_len).min(bytes.len());
+    Some((start, end))
+}
+
+/// The members a local-header walk recovered, in file order.
+struct LocalHeaders {
+    /// One record per member, shaped like a central-directory record (no
+    /// host, mode or comment: local headers do not carry them).
+    entries: Vec<RawCdhEntry>,
+    /// Absolute offset of each member's data.
+    data: Vec<usize>,
+    /// The last member runs past the end of the input: its index and the
+    /// size its header declared. Its listed sizes are what survives.
+    truncated: Option<(usize, u64)>,
+}
+
+/// Most bytes inflated to measure a cut-off deflate member.
+const MAX_TRUNCATED_INFLATE: u64 = 512 * 1024 * 1024;
+
+/// Where the data of the member whose local header is at `at` starts.
+fn local_data_start(bytes: &[u8], at: usize) -> Option<usize> {
+    let header = bytes.get(at..)?.first_chunk::<LFH_FIXED_LEN>()?;
+    if !header.starts_with(b"PK\x03\x04") {
+        return None;
+    }
+    let name_len = usize::from(crate::bytes::u16_le(header, 26)?);
+    let extra_len = usize::from(crate::bytes::u16_le(header, 28)?);
+    let data = at + LFH_FIXED_LEN + name_len + extra_len;
+    (data <= bytes.len()).then_some(data)
+}
+
+/// The Zip64 extended-information sizes in a local header's extra field:
+/// uncompressed then compressed, each present when the header field holds
+/// the `0xFFFFFFFF` sentinel.
+fn zip64_sizes(extra: &[u8], uncompressed: u64, compressed: u64) -> (u64, u64) {
+    let mut i = 0usize;
+    while let Some(&[t0, t1, s0, s1]) = extra.get(i..).and_then(|rest| rest.first_chunk::<4>()) {
+        let size = usize::from(u16::from_le_bytes([s0, s1]));
+        if u16::from_le_bytes([t0, t1]) == 0x0001 {
+            let field = extra.get(i + 4..i + 4 + size).unwrap_or_default();
+            let mut at = 0;
+            let mut next = |current: u64| {
+                if current != 0xFFFF_FFFF {
+                    return current;
+                }
+                let value = crate::bytes::u64_le(field, at).unwrap_or(current);
+                at += 8;
+                value
+            };
+            let uncompressed = next(uncompressed);
+            let compressed = next(compressed);
+            return (uncompressed, compressed);
+        }
+        i += 4 + size;
+    }
+    (uncompressed, compressed)
+}
+
+/// A data descriptor found after a streamed member's data.
+struct Descriptor {
+    crc32: u32,
+    compressed: u64,
+    uncompressed: u64,
+    len: usize,
+}
+
+/// Find the signed data descriptor that closes the streamed member whose
+/// data starts at `data`: the first `PK\x07\x08` whose compressed size is
+/// its own distance from `data`. A signature inside the data cannot also
+/// carry that distance.
+fn find_data_descriptor(bytes: &[u8], data: usize) -> Option<Descriptor> {
+    let rest = bytes.get(data..)?;
+    memchr::memmem::find_iter(rest, b"PK\x07\x08").find_map(|p| {
+        let at = data + p;
+        let crc32 = crate::bytes::u32_le(bytes, at + 4)?;
+        if crate::bytes::u32_le(bytes, at + 8).map(u64::from) == Some(p as u64) {
+            let uncompressed = u64::from(crate::bytes::u32_le(bytes, at + 12)?);
+            return Some(Descriptor {
+                crc32,
+                compressed: p as u64,
+                uncompressed,
+                len: 16,
+            });
+        }
+        if crate::bytes::u64_le(bytes, at + 8) == Some(p as u64) {
+            let uncompressed = crate::bytes::u64_le(bytes, at + 16)?;
+            return Some(Descriptor {
+                crc32,
+                compressed: p as u64,
+                uncompressed,
+                len: 24,
+            });
+        }
+        None
+    })
+}
+
+/// Length of the data descriptor at `end`, after a streamed member whose
+/// header already gave its `compressed` size: signed (16 or Zip64's 24
+/// bytes, whichever a header follows) or unsigned (12), 0 when none is there.
+fn descriptor_len_at(bytes: &[u8], end: usize, compressed: u64) -> usize {
+    let rest = bytes.get(end..).unwrap_or_default();
+    if rest.starts_with(b"PK\x07\x08") {
+        let next_is_header = |len: usize| rest.get(len..).is_some_and(|r| r.starts_with(b"PK"));
+        return if !next_is_header(16) && next_is_header(24) {
+            24
+        } else {
+            16
+        };
+    }
+    if crate::bytes::u32_le(rest, 4).map(u64::from) == Some(compressed) {
+        return 12;
+    }
+    0
+}
+
+/// How many bytes the deflate stream `raw` inflates to before it ends or
+/// breaks off, read through [`MAX_TRUNCATED_INFLATE`] without keeping them.
+fn inflated_len(raw: &[u8]) -> u64 {
+    let mut decoder = flate2::read::DeflateDecoder::new(raw).take(MAX_TRUNCATED_INFLATE);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    while let Ok(n) = decoder.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+    }
+    total
+}
+
+/// Walk the local file headers from the first one in `bytes`, for an
+/// archive with no central directory. Each member's extent comes from its
+/// header, or from its data descriptor when the header defers its sizes.
+/// Something other than a header between members is skipped to the next
+/// header signature. A member that runs past the end of the input is listed
+/// with what survives and ends the walk.
+fn scan_local_headers(bytes: &[u8], max_members: usize) -> LocalHeaders {
+    let mut found = LocalHeaders {
+        entries: Vec::new(),
+        data: Vec::new(),
+        truncated: None,
+    };
+    let Some(mut at) = memchr::memmem::find(bytes, b"PK\x03\x04") else {
+        return found;
+    };
+    while found.entries.len() < max_members {
+        let Some(header) = bytes
+            .get(at..)
+            .and_then(|r| r.first_chunk::<LFH_FIXED_LEN>())
+        else {
+            break;
+        };
+        if !header.starts_with(b"PK\x03\x04") {
+            match bytes
+                .get(at + 1..)
+                .and_then(|rest| memchr::memmem::find(rest, b"PK\x03\x04"))
+            {
+                Some(next) => {
+                    at += 1 + next;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        let u16_at = |off| crate::bytes::u16_le(header, off).unwrap_or(0);
+        let u32_at = |off| crate::bytes::u32_le(header, off).unwrap_or(0);
+        let flags = u16_at(6);
+        let method = u16_at(8);
+        let name_end = at + LFH_FIXED_LEN + usize::from(u16_at(26));
+        let data = name_end + usize::from(u16_at(28));
+        let Some(name) = bytes.get(at + LFH_FIXED_LEN..name_end) else {
+            break;
+        };
+        if data > bytes.len() {
+            break;
+        }
+        let extra = bytes.get(name_end..data).unwrap_or_default();
+        let (mut uncompressed, mut compressed) =
+            zip64_sizes(extra, u64::from(u32_at(22)), u64::from(u32_at(18)));
+        let mut crc32 = u32_at(14);
+        let streamed = flags & 0x0008 != 0;
+        let available = (bytes.len() - data) as u64;
+        // `Some(next)` for a member whose data ends inside the input.
+        let mut next = None;
+        if streamed && compressed == 0 {
+            if let Some(d) = find_data_descriptor(bytes, data) {
+                crc32 = d.crc32;
+                compressed = d.compressed;
+                uncompressed = d.uncompressed;
+                next = Some(data + crate::bytes::sat_usize(d.compressed) + d.len);
+            }
+        } else if compressed <= available {
+            let end = data + crate::bytes::sat_usize(compressed);
+            next = Some(if streamed {
+                end + descriptor_len_at(bytes, end, compressed)
+            } else {
+                end
+            });
+        }
+        if next.is_none() {
+            let declared = uncompressed;
+            compressed = available;
+            let raw = bytes.get(data..).unwrap_or_default();
+            uncompressed = match method {
+                0 => available,
+                8 => inflated_len(raw),
+                _ => declared,
+            };
+            found.truncated = Some((found.entries.len(), declared));
+        }
+        found.entries.push(RawCdhEntry {
+            name: String::from_utf8_lossy(name).into_owned(),
+            crc32,
+            uncompressed_size: uncompressed,
+            compressed_size: compressed,
+            parsed_mtime: crate::time::dos_datetime_to_unix(u16_at(12), u16_at(10)),
+            method,
+            flags,
+            host: 0,
+            external_attributes: 0,
+            header_offset: at as u64,
+            central_header_offset: at,
+            extra: (name_end, data),
+            comment_len: 0,
+        });
+        found.data.push(data);
+        match next {
+            Some(next) if next > at => at = next,
+            _ => break,
+        }
+    }
+    found
+}
+
+/// The member listing from a local-header walk, for an archive with no
+/// central directory.
+fn walk_local(
+    headers: &LocalHeaders,
+    bytes: &[u8],
+    values: &mut Values,
+    metrics: &mut Metrics,
+    archive_members: &mut Vec<ArchiveMember>,
+) {
+    let facts = headers
+        .entries
+        .iter()
+        .zip(&headers.data)
+        .map(|(e, &data)| {
+            let member = ArchiveMember {
+                mtime_unix: e.parsed_mtime,
+                crc32: Some(e.crc32),
+                encrypted: e.flags & 0x0001 != 0,
+                compression: ArchiveCompression::new(
+                    Some(e.compressed_size),
+                    Some(method_name_from_id(e.method).into()),
+                ),
+                offsets: ArchiveOffsets {
+                    header: Some(e.header_offset),
+                    data: Some(data as u64),
+                    central_header: None,
+                },
+                ..ArchiveMember::new(
+                    e.name.clone(),
+                    e.uncompressed_size,
+                    entry_type(e.name.ends_with('/'), None),
+                )
+            };
+            EntryFacts::new(member, None, e.extra(bytes), 0)
+        })
+        .collect();
+    let names: Vec<&str> = headers.entries.iter().map(|e| e.name.as_str()).collect();
+    emit_walk(
+        WalkInput {
+            bytes,
+            comment: &[],
+            member_count: headers.entries.len(),
+            facts,
+            raw_entries: &headers.entries,
+            names: &names,
+            eocd: None,
+        },
+        values,
+        metrics,
+        archive_members,
+    );
+    if let Some((index, declared)) = headers.truncated
+        && let Some(entry) = headers.entries.get(index)
+    {
+        values.insert_key(
+            value_key!("zip.truncated_member"),
+            serde_json::json!({ "path": entry.name, "declared_size": declared }),
+        );
+    }
+}
+
+/// `bytes` followed by a central directory rebuilt from its local headers,
+/// for a ZIP with none (a split volume, a cut-off download): a reader that
+/// needs the directory — to decrypt a member with a password, say — then
+/// opens it. Each record takes its sizes and CRC from the local header or
+/// the member's data descriptor; a member cut off by the end of the input is
+/// recorded with what survives. `None` when `bytes` has a readable central
+/// directory, holds no local header, or needs Zip64 to describe.
+#[must_use]
+pub fn with_rebuilt_directory(bytes: &[u8]) -> Option<Vec<u8>> {
+    if read_raw_directory(bytes).is_some() {
+        return None;
+    }
+    let headers = scan_local_headers(bytes, usize::from(u16::MAX));
+    if headers.entries.is_empty() {
+        return None;
+    }
+    let cd_offset = u32::try_from(bytes.len()).ok()?;
+    let mut out = bytes.to_vec();
+    for entry in &headers.entries {
+        let at = usize::try_from(entry.header_offset).ok()?;
+        let header = bytes.get(at..)?.first_chunk::<LFH_FIXED_LEN>()?;
+        let name = entry.name.as_bytes();
+        let raw_name = bytes.get(at + LFH_FIXED_LEN..at + LFH_FIXED_LEN + name.len());
+        let name = raw_name.unwrap_or(name);
+        out.extend_from_slice(b"PK\x01\x02");
+        out.extend_from_slice(&header[4..6]); // version made by: as needed
+        out.extend_from_slice(&header[4..14]); // needed, flags, method, time, date
+        out.extend_from_slice(&entry.crc32.to_le_bytes());
+        out.extend_from_slice(&u32::try_from(entry.compressed_size).ok()?.to_le_bytes());
+        out.extend_from_slice(&u32::try_from(entry.uncompressed_size).ok()?.to_le_bytes());
+        out.extend_from_slice(&u16::try_from(name.len()).ok()?.to_le_bytes());
+        out.extend_from_slice(&[0; 12]); // extra, comment, disk, attributes
+        out.extend_from_slice(&u32::try_from(at).ok()?.to_le_bytes());
+        out.extend_from_slice(name);
+    }
+    let count = u16::try_from(headers.entries.len()).ok()?.to_le_bytes();
+    let cd_size = u32::try_from(out.len() - bytes.len()).ok()?;
+    out.extend_from_slice(b"PK\x05\x06\0\0\0\0");
+    out.extend_from_slice(&count);
+    out.extend_from_slice(&count);
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    Some(out)
 }
 
 #[cfg(test)]

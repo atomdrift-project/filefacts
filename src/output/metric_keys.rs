@@ -164,6 +164,7 @@ pub(crate) const CATALOG: &[&str] = &[
     "archive.homoglyph_filename_count",
     "archive.leading_bytes",
     "archive.local_header_mismatch_count",
+    "archive.local_header_recovered_count",
     "archive.local_header_signature_count",
     "archive.max_filename_length",
     "archive.member_count",
