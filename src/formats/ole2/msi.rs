@@ -1,0 +1,622 @@
+//! MSI database tables (`msi.*`).
+//!
+//! A Windows Installer package is a compound file holding a small
+//! relational database. Each table is one stream whose name is mangled
+//! (pairs of name characters packed into one CJK-range code unit, the
+//! table streams prefixed with U+4840); cell strings are indices into a
+//! shared string pool (`_StringPool` + `_StringData`); rows are stored
+//! column by column. `_Tables` names the tables and `_Columns` gives each
+//! one's column names and types.
+//!
+//! The tables surfaced are the ones that say what an installer *runs* and
+//! *drops*:
+//!
+//! - `msi.custom_actions[].{action, type, kind, flags, source,
+//!   source_name, target}` — `CustomAction`, with the base type decoded
+//!   (`exe-installed-file`, `vbscript-inline`, …) and `source_name` the
+//!   real file name a `File` key or `Binary` row stands for.
+//! - `msi.files[].{key, name, short_name, component, size, version}` —
+//!   `File`, with the long name out of `SHORT~1.EXE|long name.exe`; the
+//!   CAB members an installer carries are named by `key`.
+//! - `msi.properties` — `Property` as a name → value object.
+//! - `msi.binaries[]` — `Binary` row names (the `Binary.<name>` streams).
+//! - `msi.install_execute_sequence[].{action, condition, sequence}`.
+//! - `msi.registry[].{root, key, name, value}` — `Registry`.
+//! - `msi.tables[]`, `msi.streams[]` — table names and the demangled names
+//!   of the non-table streams (embedded cabinets, `Binary.*`).
+//! - `msi.limits[]` — coverage the caps cut short.
+//!
+//! The layout follows Wine's `dlls/msi` reader, the reference for the
+//! undocumented on-disk format.
+
+use std::collections::HashMap;
+use std::io::{Read, Seek};
+
+use serde_json::{Map, Value as JsonValue, json};
+
+use super::read_stream_data;
+use crate::formats::bounded::Limits;
+use crate::output::{Errors, Values};
+use crate::value_key;
+
+/// Read cap for one table or string-pool stream.
+const MAX_TABLE_BYTES: u64 = 16 << 20;
+/// Rows kept per surfaced table.
+const MAX_ROWS: usize = 4096;
+/// Bytes kept of one cell string.
+const MAX_CELL: usize = 4096;
+/// Strings read from the pool. Real packages hold a few tens of thousands.
+const MAX_STRINGS: usize = 1 << 20;
+/// Columns per table: `_Columns` numbers them in an `i16`.
+const MAX_COLUMNS: usize = 64;
+/// Streams listed in `msi.streams`.
+const MAX_STREAMS: usize = 1024;
+
+const COL_SIZE_MASK: i32 = 0xFF;
+const COL_STRING: i32 = 0x0800;
+const COL_NULLABLE: i32 = 0x1000;
+const COL_VALID: i32 = 0x0100;
+
+fn mime_char(v: u32) -> char {
+    const ALPHABET: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._";
+    match ALPHABET.get(v as usize) {
+        Some(&b) => char::from(b),
+        None => '_',
+    }
+}
+
+/// The plain name of a mangled MSI stream: a table stream comes back
+/// prefixed with `!`, as `msiinfo` and Wine print them.
+pub(super) fn demangle(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for (i, ch) in name.chars().enumerate() {
+        let c = ch as u32;
+        match c {
+            0x3800..=0x47FF => {
+                let v = c - 0x3800;
+                out.push(mime_char(v & 0x3F));
+                out.push(mime_char((v >> 6) & 0x3F));
+            }
+            0x4800..=0x483F => out.push(mime_char(c - 0x4800)),
+            // U+4840 marks a table stream.
+            0x4840 if i == 0 => out.push('!'),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// One cell, decoded.
+#[derive(Debug, Clone, PartialEq)]
+enum Cell {
+    Null,
+    Int(i64),
+    Str(String),
+}
+
+impl Cell {
+    fn str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    fn int(&self) -> Option<i64> {
+        match self {
+            Self::Int(v) => Some(*v),
+            _ => None,
+        }
+    }
+    fn json(&self) -> JsonValue {
+        match self {
+            Self::Null => JsonValue::Null,
+            Self::Int(v) => json!(v),
+            Self::Str(s) => JsonValue::String(s.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ColumnKind {
+    Str,
+    Int2,
+    Int4,
+    /// A `Binary`-style column: a 2-byte stream marker, no value here.
+    Stream,
+}
+
+impl ColumnKind {
+    fn from_type(ty: i32) -> Self {
+        if ty & !COL_NULLABLE == COL_STRING | COL_VALID {
+            Self::Stream
+        } else if ty & COL_STRING != 0 {
+            Self::Str
+        } else if ty & COL_SIZE_MASK == 4 {
+            Self::Int4
+        } else {
+            Self::Int2
+        }
+    }
+}
+
+struct Database<'p> {
+    strings: &'p [String],
+    long_refs: bool,
+}
+
+impl Database<'_> {
+    fn width(&self, kind: ColumnKind) -> usize {
+        match kind {
+            ColumnKind::Str if self.long_refs => 3,
+            ColumnKind::Int4 => 4,
+            _ => 2,
+        }
+    }
+
+    fn string(&self, id: u32) -> Cell {
+        match id.checked_sub(1).and_then(|i| self.strings.get(i as usize)) {
+            Some(s) => Cell::Str(s.clone()),
+            None => Cell::Null,
+        }
+    }
+
+    /// Decode a column-major table body into rows of cells.
+    fn rows(&self, body: &[u8], kinds: &[ColumnKind]) -> (Vec<Vec<Cell>>, usize) {
+        let row_size: usize = kinds.iter().map(|&k| self.width(k)).sum();
+        if row_size == 0 {
+            return (Vec::new(), 0);
+        }
+        let total = body.len() / row_size;
+        let n = total.min(MAX_ROWS);
+        let mut rows = vec![Vec::with_capacity(kinds.len()); n];
+        let mut col_start = 0usize;
+        for &kind in kinds {
+            let w = self.width(kind);
+            for (r, row) in rows.iter_mut().enumerate() {
+                let at = col_start + r * w;
+                let raw = body.get(at..at + w).unwrap_or_default();
+                let mut v = 0u32;
+                for (i, &b) in raw.iter().enumerate() {
+                    v |= u32::from(b) << (8 * i);
+                }
+                row.push(match kind {
+                    ColumnKind::Str => self.string(v),
+                    ColumnKind::Stream => Cell::Null,
+                    ColumnKind::Int2 if v == 0 => Cell::Null,
+                    ColumnKind::Int2 => Cell::Int(i64::from(v) - 0x8000),
+                    ColumnKind::Int4 if v == 0 => Cell::Null,
+                    ColumnKind::Int4 => Cell::Int(i64::from((v ^ 0x8000_0000).cast_signed())),
+                });
+            }
+            col_start += w * total;
+        }
+        (rows, total)
+    }
+}
+
+/// Decode the string pool: `_StringPool` holds the codepage and a
+/// (length, refcount) pair per string, `_StringData` the bytes end to end.
+/// A zero length with a nonzero refcount says the next pair carries a
+/// length over 64 KiB.
+fn string_pool(pool: &[u8], data: &[u8]) -> Option<(Vec<String>, bool)> {
+    let header = u32::from_le_bytes(pool.get(..4)?.try_into().ok()?);
+    let long_refs = header & 0x8000_0000 != 0;
+    let utf8 = header & 0xFFFF == 65001;
+    let mut strings = Vec::new();
+    let mut at = 4usize;
+    let mut offset = 0usize;
+    let u16_at = |i: usize| -> Option<u32> {
+        pool.get(i..)
+            .and_then(<[u8]>::first_chunk::<2>)
+            .map(|b| u32::from(u16::from_le_bytes(*b)))
+    };
+    while strings.len() < MAX_STRINGS {
+        let (Some(mut len), Some(refs)) = (u16_at(at), u16_at(at + 2)) else {
+            break;
+        };
+        at += 4;
+        if len == 0 && refs != 0 {
+            let Some(low) = u16_at(at) else { break };
+            len = (refs << 16) | low;
+            at += 4;
+        }
+        let len = len as usize;
+        let raw = data
+            .get(offset..offset.saturating_add(len))
+            .unwrap_or_default();
+        offset = offset.saturating_add(len);
+        strings.push(decode_ansi(raw.get(..MAX_CELL).unwrap_or(raw), utf8));
+    }
+    Some((strings, long_refs))
+}
+
+/// MSI strings are in the database codepage. UTF-8 passes through; other
+/// codepages are read as Windows-1252, falling back to UTF-8 when the bytes
+/// are valid UTF-8 (many generators write UTF-8 under a 1252 label).
+fn decode_ansi(raw: &[u8], utf8: bool) -> String {
+    if utf8 || raw.is_ascii() {
+        return String::from_utf8_lossy(raw).into_owned();
+    }
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return s.to_owned();
+    }
+    raw.iter().map(|&b| cp1252_char(b)).collect()
+}
+
+/// One Windows-1252 byte as a char: Latin-1 except for 0x80..=0x9F.
+fn cp1252_char(b: u8) -> char {
+    const HIGH: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
+        '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
+        'ž', 'Ÿ',
+    ];
+    match b {
+        0x80..=0x9F => HIGH
+            .get(usize::from(b - 0x80))
+            .copied()
+            .unwrap_or(char::REPLACEMENT_CHARACTER),
+        _ => char::from(b),
+    }
+}
+
+/// The decoded base type of a CustomAction (`Type & 0x3F`).
+fn custom_action_kind(ty: i64) -> &'static str {
+    match ty & 0x3F {
+        1 => "dll-binary",
+        2 => "exe-binary",
+        5 => "jscript-binary",
+        6 => "vbscript-binary",
+        17 => "dll-installed-file",
+        18 => "exe-installed-file",
+        19 => "error",
+        21 => "jscript-installed-file",
+        22 => "vbscript-installed-file",
+        34 => "exe-directory",
+        35 => "set-directory",
+        37 => "jscript-inline",
+        38 => "vbscript-inline",
+        50 => "exe-property",
+        51 => "set-property",
+        53 => "jscript-property",
+        54 => "vbscript-property",
+        7 | 23 | 39 => "nested-install",
+        _ => "other",
+    }
+}
+
+fn custom_action_flags(ty: i64) -> Vec<&'static str> {
+    let mut flags = Vec::new();
+    let deferred = ty & 0x400 != 0;
+    if deferred {
+        flags.push("deferred");
+        if ty & 0x100 != 0 {
+            flags.push("rollback");
+        }
+        if ty & 0x200 != 0 {
+            flags.push("commit");
+        }
+        if ty & 0x800 != 0 {
+            flags.push("no_impersonate");
+        }
+    }
+    if ty & 0x40 != 0 {
+        flags.push("ignore_exit_code");
+    }
+    if ty & 0x80 != 0 {
+        flags.push("async");
+    }
+    if ty & 0x2000 != 0 {
+        flags.push("hide_target");
+    }
+    flags
+}
+
+/// `SHORT~1.EXE|long name.exe` → (short, long); a name with no `|` is both.
+fn split_file_name(name: &str) -> (&str, &str) {
+    name.split_once('|').unwrap_or((name, name))
+}
+
+/// A table read whole: column names and decoded rows.
+struct TableData {
+    columns: Vec<String>,
+    rows: Vec<Vec<Cell>>,
+}
+
+impl TableData {
+    fn col(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|c| c == name)
+    }
+    /// Each row's cells for the named columns, in order; a missing column
+    /// reads as null.
+    fn select<'a, const N: usize>(
+        &'a self,
+        names: [&str; N],
+    ) -> impl Iterator<Item = [&'a Cell; N]> + 'a {
+        let idx = names.map(|n| self.col(n));
+        self.rows
+            .iter()
+            .map(move |row| idx.map(|i| i.and_then(|i| row.get(i)).unwrap_or(&Cell::Null)))
+    }
+}
+
+pub(super) fn extract<R: Read + Seek>(
+    comp: &mut cfb::CompoundFile<R>,
+    values: &mut Values,
+    errors: &mut Errors,
+) {
+    // Root-level stream names, raw → demangled. MSI keeps everything at
+    // the root.
+    let raw_names: Vec<String> = comp
+        .read_root_storage()
+        .filter(cfb::Entry::is_stream)
+        .map(|e| e.name().to_string())
+        .take(super::MAX_STREAMS)
+        .collect();
+    let by_name: HashMap<String, String> = raw_names
+        .iter()
+        .map(|raw| (demangle(raw), format!("/{raw}")))
+        .collect();
+    let (Some(pool_path), Some(data_path)) =
+        (by_name.get("!_StringPool"), by_name.get("!_StringData"))
+    else {
+        return;
+    };
+    let mut limits = Limits::default();
+    let mut read = |comp: &mut cfb::CompoundFile<R>, path: &str, limits: &mut Limits| {
+        read_stream_data(comp, path, MAX_TABLE_BYTES, limits, errors)
+    };
+    let pool = read(comp, pool_path, &mut limits).unwrap_or_default();
+    let data = read(comp, data_path, &mut limits).unwrap_or_default();
+    let Some((strings, long_refs)) = string_pool(&pool, &data) else {
+        return;
+    };
+    if strings.len() >= MAX_STRINGS {
+        limits.push(
+            "string-pool-cap",
+            format!("strings past the first {MAX_STRINGS} not read"),
+        );
+    }
+    let db = Database {
+        strings: &strings,
+        long_refs,
+    };
+
+    // `_Tables`: one string column naming each table.
+    let tables: Vec<String> = by_name
+        .get("!_Tables")
+        .and_then(|p| read(comp, p, &mut limits))
+        .map(|body| db.rows(&body, &[ColumnKind::Str]).0)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|row| row.into_iter().next()?.str().map(str::to_owned))
+        .collect();
+
+    // `_Columns`: Table, Number, Name, Type.
+    let mut schema: HashMap<String, Vec<(i64, String, i32)>> = HashMap::new();
+    if let Some(body) = by_name
+        .get("!_Columns")
+        .and_then(|p| read(comp, p, &mut limits))
+    {
+        let kinds = [
+            ColumnKind::Str,
+            ColumnKind::Int2,
+            ColumnKind::Str,
+            ColumnKind::Int2,
+        ];
+        let row_size: usize = kinds.iter().map(|&k| db.width(k)).sum();
+        // `_Columns` itself is not row-capped: every table's schema is in it.
+        let total = body.len() / row_size;
+        let mut col_start = 0usize;
+        let mut cols: Vec<Vec<Cell>> = Vec::new();
+        for kind in kinds {
+            let w = db.width(kind);
+            let column = (0..total)
+                .map(|r| {
+                    let at = col_start + r * w;
+                    let raw = body.get(at..at + w).unwrap_or_default();
+                    let v = raw
+                        .iter()
+                        .enumerate()
+                        .fold(0u32, |acc, (i, &b)| acc | u32::from(b) << (8 * i));
+                    match kind {
+                        ColumnKind::Str => db.string(v),
+                        _ if v == 0 => Cell::Null,
+                        _ => Cell::Int(i64::from(v) - 0x8000),
+                    }
+                })
+                .collect();
+            cols.push(column);
+            col_start += w * total;
+        }
+        for r in 0..total {
+            let cell = |c: usize| cols.get(c).and_then(|col| col.get(r));
+            if let (
+                Some(Cell::Str(table)),
+                Some(Cell::Int(n)),
+                Some(Cell::Str(name)),
+                Some(Cell::Int(ty)),
+            ) = (cell(0), cell(1), cell(2), cell(3))
+            {
+                let entry = schema.entry(table.clone()).or_default();
+                if entry.len() < MAX_COLUMNS {
+                    entry.push((*n, name.clone(), i32::try_from(*ty).unwrap_or(0)));
+                }
+            }
+        }
+        for cols in schema.values_mut() {
+            cols.sort_by_key(|c| c.0);
+        }
+    }
+
+    let mut load = |comp: &mut cfb::CompoundFile<R>, name: &str| -> Option<TableData> {
+        let cols = schema.get(name)?;
+        let body = read(comp, by_name.get(&format!("!{name}"))?, &mut limits)?;
+        let kinds: Vec<ColumnKind> = cols.iter().map(|c| ColumnKind::from_type(c.2)).collect();
+        let (rows, total) = db.rows(&body, &kinds);
+        if total > rows.len() {
+            limits.push(
+                "row-cap",
+                format!("table {name}: rows past the first {MAX_ROWS} of {total} not read"),
+            );
+        }
+        Some(TableData {
+            columns: cols.iter().map(|c| c.1.clone()).collect(),
+            rows,
+        })
+    };
+
+    let files = load(comp, "File");
+    let binaries = load(comp, "Binary");
+    let custom = load(comp, "CustomAction");
+    let properties = load(comp, "Property");
+    let sequence = load(comp, "InstallExecuteSequence");
+    let registry = load(comp, "Registry");
+    drop(load);
+
+    let mut file_names: HashMap<&str, &str> = HashMap::new();
+    if let Some(files) = &files {
+        let mut out = Vec::new();
+        for row in files.select(["File", "FileName", "Component_", "FileSize", "Version"]) {
+            let Some(key) = row[0].str() else { continue };
+            let mut obj = Map::new();
+            obj.insert("key".into(), json!(key));
+            if let Some(name) = row[1].str() {
+                let (short, long) = split_file_name(name);
+                file_names.insert(key, long);
+                obj.insert("name".into(), json!(long));
+                obj.insert("short_name".into(), json!(short));
+            }
+            if let Some(c) = row[2].str() {
+                obj.insert("component".into(), json!(c));
+            }
+            if let Some(size) = row[3].int() {
+                obj.insert("size".into(), json!(size));
+            }
+            if let Some(v) = row[4].str() {
+                obj.insert("version".into(), json!(v));
+            }
+            out.push(JsonValue::Object(obj));
+        }
+        if !out.is_empty() {
+            values.insert_key(value_key!("msi.files"), JsonValue::Array(out));
+        }
+    }
+
+    let binary_names: Vec<&str> = binaries
+        .as_ref()
+        .map(|b| b.select(["Name"]).filter_map(|r| r[0].str()).collect())
+        .unwrap_or_default();
+    if !binary_names.is_empty() {
+        values.insert_key(value_key!("msi.binaries"), json!(binary_names));
+    }
+
+    if let Some(custom) = &custom {
+        let mut out = Vec::new();
+        for row in custom.select(["Action", "Type", "Source", "Target"]) {
+            let Some(action) = row[0].str() else { continue };
+            let ty = row[1].int().unwrap_or(0);
+            let mut obj = Map::new();
+            obj.insert("action".into(), json!(action));
+            obj.insert("type".into(), json!(ty));
+            obj.insert("kind".into(), json!(custom_action_kind(ty)));
+            obj.insert("flags".into(), json!(custom_action_flags(ty)));
+            if let Some(source) = row[2].str() {
+                obj.insert("source".into(), json!(source));
+                // Base types 17/18/21/22 run an installed File; 1/2/5/6 a
+                // Binary row: name what the action really executes.
+                let name = match ty & 0x3F {
+                    17 | 18 | 21 | 22 => file_names.get(source).copied(),
+                    1 | 2 | 5 | 6 => binary_names.contains(&source).then_some(source),
+                    _ => None,
+                };
+                if let Some(name) = name {
+                    obj.insert("source_name".into(), json!(name));
+                }
+            }
+            if let Some(target) = row[3].str() {
+                obj.insert("target".into(), json!(target));
+            }
+            out.push(JsonValue::Object(obj));
+        }
+        if !out.is_empty() {
+            values.insert_key(value_key!("msi.custom_actions"), JsonValue::Array(out));
+        }
+    }
+
+    if let Some(properties) = &properties {
+        let obj: Map<String, JsonValue> = properties
+            .select(["Property", "Value"])
+            .filter_map(|r| Some((r[0].str()?.to_owned(), r[1].json())))
+            .collect();
+        if !obj.is_empty() {
+            values.insert_key(value_key!("msi.properties"), JsonValue::Object(obj));
+        }
+    }
+
+    if let Some(sequence) = &sequence {
+        let out: Vec<JsonValue> = sequence
+            .select(["Action", "Condition", "Sequence"])
+            .filter_map(|r| {
+                let mut obj = Map::new();
+                obj.insert("action".into(), json!(r[0].str()?));
+                if let Some(c) = r[1].str() {
+                    obj.insert("condition".into(), json!(c));
+                }
+                obj.insert("sequence".into(), r[2].json());
+                Some(JsonValue::Object(obj))
+            })
+            .collect();
+        if !out.is_empty() {
+            values.insert_key(
+                value_key!("msi.install_execute_sequence"),
+                JsonValue::Array(out),
+            );
+        }
+    }
+
+    if let Some(registry) = &registry {
+        let out: Vec<JsonValue> = registry
+            .select(["Root", "Key", "Name", "Value"])
+            .filter_map(|r| {
+                let root = match r[0].int()? {
+                    -1 => "HKMU",
+                    0 => "HKCR",
+                    1 => "HKCU",
+                    2 => "HKLM",
+                    3 => "HKU",
+                    _ => "?",
+                };
+                let mut obj = Map::new();
+                obj.insert("root".into(), json!(root));
+                obj.insert("key".into(), json!(r[1].str()?));
+                for (field, cell) in [("name", r[2]), ("value", r[3])] {
+                    if let Some(s) = cell.str() {
+                        obj.insert(field.into(), json!(s));
+                    }
+                }
+                Some(JsonValue::Object(obj))
+            })
+            .collect();
+        if !out.is_empty() {
+            values.insert_key(value_key!("msi.registry"), JsonValue::Array(out));
+        }
+    }
+
+    if !tables.is_empty() {
+        values.insert_key(value_key!("msi.tables"), json!(tables));
+    }
+    let mut streams: Vec<String> = by_name
+        .keys()
+        .filter(|n| !n.starts_with('!') && !n.starts_with(['\u{1}', '\u{5}']))
+        .cloned()
+        .collect();
+    streams.sort();
+    streams.truncate(MAX_STREAMS);
+    if !streams.is_empty() {
+        values.insert_key(value_key!("msi.streams"), json!(streams));
+    }
+    limits.emit(values, value_key!("msi.limits"));
+}
+
+#[cfg(test)]
+mod tests;

@@ -584,7 +584,7 @@ file_types! {
         /// (`info/index.json`) routes to its own model.
         Conda => "conda", Archives, Named => Zip;
         /// Python egg (.egg) — ZIP with an `EGG-INFO/` directory (`PKG-INFO`).
-        Egg => "egg", Archives, Named => Zip;
+        Egg => "egg", Archives, Container => Zip;
         /// NuGet package (.nupkg) — ZIP carrying a `*.nuspec` manifest.
         Nupkg => "nupkg", Archives, Named => Zip;
         /// iOS application archive (.ipa) — ZIP with `Payload/*.app/Info.plist`.

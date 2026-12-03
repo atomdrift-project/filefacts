@@ -562,6 +562,33 @@ fn decode_content_info(der_bytes: &[u8]) -> Option<ContentInfo> {
         .ok()
 }
 
+/// Decode a SignedData, retrying with repeated certificates dropped when the
+/// strict decode refuses the set (see [`ber::dedupe_certificates`]).
+fn decode_signed_data(content: &der::Any) -> Option<SignedData> {
+    let strict = match content.decode_as::<SignedData>() {
+        Ok(signed_data) => return Some(signed_data),
+        Err(e) => e,
+    };
+    let deduped = content
+        .to_der()
+        .ok()
+        .and_then(|der| ber::dedupe_certificates(&der))
+        .map(|der| SignedData::from_der(&der));
+    match deduped {
+        Some(Ok(signed_data)) => Some(signed_data),
+        retry => {
+            tracing::debug!(
+                target: "filefacts::cms",
+                stage = "signed-data",
+                error = %strict,
+                retry_error = ?retry.and_then(Result::err),
+                "SignedData decode failed"
+            );
+            None
+        }
+    }
+}
+
 fn parse_content_info(
     ci: &ContentInfo,
     signs: Signs<'_>,
@@ -577,18 +604,7 @@ fn parse_content_info(
         );
         return None;
     }
-    let signed_data: SignedData = ci
-        .content
-        .decode_as()
-        .inspect_err(|e| {
-            tracing::debug!(
-                target: "filefacts::cms",
-                stage = "signed-data",
-                error = %e,
-                "SignedData decode failed"
-            );
-        })
-        .ok()?;
+    let signed_data = decode_signed_data(&ci.content)?;
 
     let signers = signed_data.signer_infos.0.as_slice();
     let signer = signers.first()?;

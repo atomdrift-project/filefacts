@@ -1,0 +1,300 @@
+use super::*;
+use crate::output::{Errors, Values};
+
+/// MSI stream-name mangling: pairs of name characters packed into one
+/// code unit in U+3800..U+47FF, a lone one in U+4800..U+483F, and a table
+/// stream prefixed with U+4840.
+fn mangle(name: &str, table: bool) -> String {
+    fn six(c: char) -> Option<u32> {
+        Some(match c {
+            '0'..='9' => c as u32 - '0' as u32,
+            'A'..='Z' => c as u32 - 'A' as u32 + 10,
+            'a'..='z' => c as u32 - 'a' as u32 + 36,
+            '.' => 62,
+            '_' => 63,
+            _ => return None,
+        })
+    }
+    let mut out = String::new();
+    if table {
+        out.push('\u{4840}');
+    }
+    let chars: Vec<char> = name.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match (six(chars[i]), chars.get(i + 1).copied().and_then(six)) {
+            (Some(a), Some(b)) => {
+                out.push(char::from_u32(0x3800 + a + (b << 6)).unwrap());
+                i += 2;
+            }
+            (Some(a), None) => {
+                out.push(char::from_u32(0x4800 + a).unwrap());
+                i += 1;
+            }
+            (None, _) => {
+                out.push(chars[i]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct Pool(Vec<String>);
+
+impl Pool {
+    fn id(&mut self, s: &str) -> u16 {
+        if let Some(i) = self.0.iter().position(|x| x == s) {
+            return i as u16 + 1;
+        }
+        self.0.push(s.to_string());
+        self.0.len() as u16
+    }
+    fn streams(&self) -> (Vec<u8>, Vec<u8>) {
+        let mut pool = 1252u32.to_le_bytes().to_vec();
+        let mut data = Vec::new();
+        for s in &self.0 {
+            pool.extend((s.len() as u16).to_le_bytes());
+            pool.extend(1u16.to_le_bytes());
+            data.extend(s.as_bytes());
+        }
+        (pool, data)
+    }
+}
+
+enum Cell<'a> {
+    S(&'a str),
+    I2(i16),
+    I4(i32),
+    Null2,
+}
+
+const STR: i16 = 0x0D48;
+const STR_NULL: i16 = 0x1DFF;
+const I2: i16 = 0x0502;
+const I4: i16 = 0x0104;
+const BIN: i16 = 0x1900;
+
+struct Table<'a> {
+    name: &'a str,
+    columns: &'a [(&'a str, i16)],
+    rows: Vec<Vec<Cell<'a>>>,
+}
+
+fn build_msi(tables: &[Table<'_>], extra_streams: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut pool = Pool::default();
+    let mut streams: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut tables_stream = Vec::new();
+    let mut col_table = Vec::new();
+    let mut col_number = Vec::new();
+    let mut col_name = Vec::new();
+    let mut col_type = Vec::new();
+    for table in tables {
+        tables_stream.extend(pool.id(table.name).to_le_bytes());
+        for (n, (name, ty)) in table.columns.iter().enumerate() {
+            col_table.extend(pool.id(table.name).to_le_bytes());
+            col_number.extend(((n as i32 + 1 + 0x8000) as u16).to_le_bytes());
+            col_name.extend(pool.id(name).to_le_bytes());
+            col_type.extend(((i32::from(*ty) + 0x8000) as u16).to_le_bytes());
+        }
+        let mut body = Vec::new();
+        for c in 0..table.columns.len() {
+            for row in &table.rows {
+                match &row[c] {
+                    Cell::S(s) => body.extend(pool.id(s).to_le_bytes()),
+                    Cell::I2(v) => body.extend(((i32::from(*v) + 0x8000) as u16).to_le_bytes()),
+                    Cell::I4(v) => body.extend(((*v as u32) ^ 0x8000_0000).to_le_bytes()),
+                    Cell::Null2 => body.extend(0u16.to_le_bytes()),
+                }
+            }
+        }
+        streams.push((mangle(table.name, true), body));
+    }
+    let mut columns = col_table;
+    columns.extend(col_number);
+    columns.extend(col_name);
+    columns.extend(col_type);
+    let (sp, sd) = pool.streams();
+    streams.push((mangle("_StringPool", true), sp));
+    streams.push((mangle("_StringData", true), sd));
+    streams.push((mangle("_Tables", true), tables_stream));
+    streams.push((mangle("_Columns", true), columns));
+    for (name, body) in extra_streams {
+        streams.push((mangle(name, false), body.to_vec()));
+    }
+
+    use std::io::{Cursor, Write};
+    let mut buf = Cursor::new(Vec::<u8>::new());
+    {
+        let mut cfb = cfb::CompoundFile::create(&mut buf).unwrap();
+        for (name, body) in &streams {
+            let mut s = cfb.create_stream(format!("/{name}")).unwrap();
+            s.write_all(body).unwrap();
+        }
+    }
+    buf.into_inner()
+}
+
+fn sample() -> Vec<u8> {
+    build_msi(
+        &[
+            Table {
+                name: "CustomAction",
+                columns: &[
+                    ("Action", STR),
+                    ("Type", I2),
+                    ("Source", STR_NULL),
+                    ("Target", STR_NULL),
+                ],
+                rows: vec![
+                    vec![
+                        Cell::S("RunSfx"),
+                        Cell::I2(3090),
+                        Cell::S("filA1B2C3"),
+                        Cell::S("-pSecret -s"),
+                    ],
+                    vec![
+                        Cell::S("AI_Script"),
+                        Cell::I2(6),
+                        Cell::S("aicustact"),
+                        Cell::S("Main"),
+                    ],
+                ],
+            },
+            Table {
+                name: "File",
+                columns: &[
+                    ("File", STR),
+                    ("Component_", STR),
+                    ("FileName", STR),
+                    ("FileSize", I4),
+                    ("Version", STR_NULL),
+                    ("Language", STR_NULL),
+                    ("Attributes", I2),
+                    ("Sequence", I2),
+                ],
+                rows: vec![vec![
+                    Cell::S("filA1B2C3"),
+                    Cell::S("MainComp"),
+                    Cell::S("SETUP~1.EXE|setup_rar.exe"),
+                    Cell::I4(123_456),
+                    Cell::Null2,
+                    Cell::Null2,
+                    Cell::I2(512),
+                    Cell::I2(1),
+                ]],
+            },
+            Table {
+                name: "Property",
+                columns: &[("Property", STR), ("Value", STR)],
+                rows: vec![vec![Cell::S("ProductName"), Cell::S("Totally Legit")]],
+            },
+            Table {
+                name: "Binary",
+                columns: &[("Name", STR), ("Data", BIN)],
+                rows: vec![vec![Cell::S("aicustact"), Cell::Null2]],
+            },
+            Table {
+                name: "InstallExecuteSequence",
+                columns: &[("Action", STR), ("Condition", STR_NULL), ("Sequence", I2)],
+                rows: vec![vec![
+                    Cell::S("RunSfx"),
+                    Cell::S("NOT Installed"),
+                    Cell::I2(6600),
+                ]],
+            },
+        ],
+        &[("Binary.aicustact", b"MZ\x90\0")],
+    )
+}
+
+fn run(bytes: &[u8]) -> Values {
+    let mut comp = cfb::CompoundFile::open(std::io::Cursor::new(bytes)).unwrap();
+    let mut values = Values::new();
+    extract(&mut comp, &mut values, &mut Errors::new());
+    values
+}
+
+#[test]
+fn stream_names_demangle() {
+    assert_eq!(demangle(&mangle("_StringPool", true)), "!_StringPool");
+    assert_eq!(
+        demangle(&mangle("Binary.aicustact", false)),
+        "Binary.aicustact"
+    );
+    assert_eq!(
+        demangle("\u{5}SummaryInformation"),
+        "\u{5}SummaryInformation"
+    );
+}
+
+#[test]
+fn tables_become_structured_values() {
+    let v = run(&sample());
+    let ca = v.get("msi.custom_actions").expect("custom actions");
+    assert_eq!(ca[0]["action"], "RunSfx");
+    assert_eq!(ca[0]["type"], 3090);
+    assert_eq!(ca[0]["kind"], "exe-installed-file");
+    assert_eq!(ca[0]["source"], "filA1B2C3");
+    assert_eq!(ca[0]["source_name"], "setup_rar.exe");
+    assert_eq!(ca[0]["target"], "-pSecret -s");
+    assert_eq!(
+        ca[0]["flags"],
+        serde_json::json!(["deferred", "no_impersonate"])
+    );
+    assert_eq!(ca[1]["kind"], "vbscript-binary");
+
+    let files = v.get("msi.files").expect("files");
+    assert_eq!(files[0]["key"], "filA1B2C3");
+    assert_eq!(files[0]["name"], "setup_rar.exe");
+    assert_eq!(files[0]["short_name"], "SETUP~1.EXE");
+    assert_eq!(files[0]["size"], 123_456);
+    assert_eq!(files[0]["component"], "MainComp");
+
+    assert_eq!(
+        v.get("msi.properties").unwrap()["ProductName"],
+        "Totally Legit"
+    );
+    assert_eq!(
+        v.get("msi.binaries").unwrap(),
+        &serde_json::json!(["aicustact"])
+    );
+    let seq = v.get("msi.install_execute_sequence").unwrap();
+    assert_eq!(seq[0]["action"], "RunSfx");
+    assert_eq!(seq[0]["condition"], "NOT Installed");
+    assert_eq!(seq[0]["sequence"], 6600);
+    let tables = v.get("msi.tables").unwrap().as_array().unwrap();
+    assert!(tables.iter().any(|t| t == "CustomAction"));
+    let streams = v.get("msi.streams").unwrap().as_array().unwrap();
+    assert!(
+        streams.iter().any(|s| s == "Binary.aicustact"),
+        "{streams:?}"
+    );
+}
+
+/// The full open path reaches the MSI layer.
+#[test]
+fn open_emits_msi_values() {
+    let bytes = sample();
+    let parsed = crate::OpenOptions::new()
+        .path(std::path::Path::new("x.msi"))
+        .open(&bytes);
+    assert!(parsed.values().get("msi.custom_actions").is_some());
+}
+
+#[test]
+fn truncated_tables_do_not_panic() {
+    let bytes = sample();
+    let mut comp = cfb::CompoundFile::open(std::io::Cursor::new(bytes)).unwrap();
+    // A string pool claiming a long string with no data behind it.
+    let pool = mangle("_StringPool", true);
+    {
+        use std::io::Write;
+        let mut s = comp.create_stream(format!("/{pool}")).unwrap();
+        s.write_all(&[0xE4, 0x04, 0, 0x80, 0, 0, 0xFF, 0xFF])
+            .unwrap();
+    }
+    let mut values = Values::new();
+    extract(&mut comp, &mut values, &mut Errors::new());
+}

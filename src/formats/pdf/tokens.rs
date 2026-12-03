@@ -18,7 +18,8 @@ enum Boundary {
     /// Every occurrence counts.
     Any,
     /// No name character on either side, so `obj` matches neither `objstm`
-    /// nor the tail of `endobj`.
+    /// nor the tail of `endobj`. A pattern led by `/` is delimited by its
+    /// own slash, so only its end is checked: `0 R/Encrypt` is a key.
     Token,
     /// A delimiter or whitespace before, and a delimiter, whitespace or digit
     /// after. `/AA` is two letters: checking only the trailing byte lets them
@@ -35,7 +36,10 @@ impl Boundary {
         let after = bytes.get(end).copied();
         match self {
             Self::Any => true,
-            Self::Token => !is_name_char(before) && !after.is_some_and(is_name_char),
+            Self::Token => {
+                let slash_led = bytes.get(start) == Some(&b'/');
+                (slash_led || !is_name_char(before)) && !after.is_some_and(is_name_char)
+            }
             Self::Keyword => {
                 let after = after.unwrap_or(b' ');
                 is_delim(before) && (is_delim(after) || after.is_ascii_digit())

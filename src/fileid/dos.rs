@@ -61,7 +61,7 @@ pub(super) fn looks_like_fat_boot_sector(data: &[u8]) -> bool {
 /// only one that fits a COM image is worth reading.
 pub(super) fn looks_like_dos_com(sniff: &Sniff<'_>) -> bool {
     let data = sniff.data;
-    if data.len() > DOS_COM_MAX_SIZE {
+    if data.len() > DOS_COM_MAX_SIZE || is_omf_record_stream(data) {
         return false;
     }
     let not_text = || sniff.binary_not_source() || std::str::from_utf8(data).is_err();
@@ -74,6 +74,42 @@ pub(super) fn looks_like_dos_com(sniff: &Sniff<'_>) -> bool {
     };
     (not_text() && (adjacent_service_call() || has_entry_dos_service_call(data)))
         || looks_like_dos_com_overwriter(data)
+}
+
+/// An OMF object (`80h` THEADR / `82h` LHEADR naming its module) or OMF
+/// library (`F0h` header padded to a power-of-two page, then a THEADR).
+/// Their LEDATA records carry 16-bit code with DOS service calls, but the
+/// record framing says linker input, not a loadable COM image.
+fn is_omf_record_stream(data: &[u8]) -> bool {
+    let u16_at = |i: usize| {
+        data.get(i..i + 2)
+            .and_then(|b| b.try_into().ok())
+            .map(u16::from_le_bytes)
+    };
+    // A module header record: length covers the counted name and checksum.
+    let module_header_at = |i: usize| {
+        let (Some(&kind), Some(len), Some(&name_len)) =
+            (data.get(i), u16_at(i + 1), data.get(i + 3))
+        else {
+            return false;
+        };
+        let name_len = usize::from(name_len);
+        matches!(kind, 0x80 | 0x82)
+            && name_len > 0
+            && usize::from(len) == name_len + 2
+            && data
+                .get(i + 4..i + 4 + name_len)
+                .is_some_and(|name| name.iter().all(|b| b.is_ascii_graphic()))
+    };
+    match data.first() {
+        Some(0xF0) => u16_at(1)
+            .map(|len| usize::from(len) + 3)
+            .is_some_and(|page| {
+                page.is_power_of_two() && (16..=32768).contains(&page) && module_header_at(page)
+            }),
+        Some(0x80 | 0x82) => module_header_at(0),
+        _ => false,
+    }
 }
 
 /// A short DOS overwriter may be mostly zero-padded, so the general binary

@@ -579,6 +579,16 @@ fn token_and_type_searches_respect_boundaries() {
     assert_eq!(TokenScan::run(b"no marker").get(Tok::Eof).last, None);
 }
 
+/// `/` delimits a name by itself, so a key written straight after a
+/// reference or number (`0 R/Encrypt`, `/Size 25/Encrypt`) is still a key.
+#[test]
+fn slash_led_tokens_need_no_delimiter_before() {
+    assert!(TokenScan::run(b"<</Root 27 0 R/Encrypt 26 0 R>>").has(Tok::Encrypt));
+    assert!(TokenScan::run(b"<</Size 25/Encrypt 26 0 R>>").has(Tok::Encrypt));
+    assert!(TokenScan::run(b"<</Pages 3 0 R/OpenAction 5 0 R>>").has(Tok::OpenAction));
+    assert!(!TokenScan::run(b"/Encrypted").has(Tok::Encrypt));
+}
+
 /// Pattern ids are positions in `Tok::ALL`, and `Tok` casts to them.
 #[test]
 fn token_ids_follow_declaration_order() {
@@ -615,16 +625,18 @@ fn one_pass_matches_the_per_token_passes_on_overlapping_tokens() {
     for (tok, want) in [(Tok::Obj, 10), (Tok::EndObj, 10), (Tok::Stream, 1)] {
         assert_eq!(s.get(tok).accepted, want, "{tok:?}");
     }
-    // Feature keys: `/AcroForm` only appears glued to a name character.
+    // Feature keys: each one in object 7 follows another name with no
+    // space, which a `/` already delimits, so all count; the `/AcroForms`
+    // and `/OpenActions` spellings beside them do not.
     for (tok, want) in [
-        (Tok::AcroForm, false),
+        (Tok::AcroForm, true),
         (Tok::Xfa, true),
-        (Tok::OpenAction, false),
+        (Tok::OpenAction, true),
         (Tok::AdditionalActions, true),
         (Tok::JavaScript, true),
-        (Tok::RichMedia, false),
-        (Tok::Encrypt, false),
-        (Tok::Linearized, false),
+        (Tok::RichMedia, true),
+        (Tok::Encrypt, true),
+        (Tok::Linearized, true),
     ] {
         assert_eq!(s.has(tok), want, "{tok:?}");
     }
@@ -688,9 +700,12 @@ fn one_pass_matches_the_per_token_passes_on_overlapping_tokens() {
     assert_eq!(
         v.get("pdf.catalog.features"),
         Some(&json!([
+            "acroform",
             "xfa",
+            "openaction",
             "additional_actions",
             "names_javascript",
+            "richmedia",
             "3d"
         ]))
     );

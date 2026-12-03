@@ -189,6 +189,12 @@ pub mod recover {
         };
     }
 
+    /// A ZIP with no central directory (a split volume, a cut-off download),
+    /// with one rebuilt from its local headers so a ZIP reader opens it.
+    pub mod zip {
+        pub use crate::formats::zip::with_rebuilt_directory;
+    }
+
     /// Structurally framed JVM classes embedded in a JPHP compiled module.
     pub use crate::formats::jphp::class_frames as jphp_class_frames;
 }
@@ -967,17 +973,30 @@ fn run_extraction(
                 derived_metrics::emit_binary_overlay(&sections, bytes, image_end, &mut metrics);
             // The archive an ELF or Mach-O overlay starts with (a PE's comes
             // from its own extent, which leaves out the Authenticode table).
+            // A zip found behind other overlay data (PAR::Packer) also gets
+            // its extent, absolute in the file.
             if values
                 .lookup(value_key!("binary.overlay_archive"))
                 .is_none()
-                && let Some(kind) = overlay
-                    .and_then(|start| bytes.get(crate::bytes::sat_usize(start)..))
-                    .and_then(formats::archive_magic::archive_magic)
+                && let Some(overlay_start) = overlay.map(crate::bytes::sat_usize)
+                && let Some((kind, start, end)) = bytes
+                    .get(overlay_start..)
+                    .and_then(formats::archive_magic::overlay_archive)
             {
                 values.insert_key(
                     value_key!("binary.overlay_archive"),
                     serde_json::Value::String(kind.into()),
                 );
+                if let Some(end) = end {
+                    values.insert_key(
+                        value_key!("binary.overlay_archive_offset"),
+                        serde_json::Value::from(overlay_start + start),
+                    );
+                    values.insert_key(
+                        value_key!("binary.overlay_archive_size"),
+                        serde_json::Value::from(end - start),
+                    );
+                }
             }
         }
 

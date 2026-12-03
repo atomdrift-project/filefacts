@@ -815,6 +815,48 @@ fn oversized_blob_with_int21_is_not_dos_com() {
     assert!(det.is_none_or(|d| d.file_type != FileType::DosCom));
 }
 
+/// An OMF library (Watcom/Borland `.lib`) opens with an F0h header record
+/// padded to its page size, then THEADR records of 16-bit object modules
+/// whose code bytes hold `mov ah, n; int 21h`. The record framing claims the
+/// bytes before any COM heuristic: a library is linker input, not a program.
+#[test]
+fn omf_library_with_int21_code_is_not_dos_com() {
+    let mut lib = vec![0u8; 64];
+    lib[0] = 0xF0;
+    lib[1..3].copy_from_slice(&13u16.to_le_bytes()); // page size 16
+    lib[3..7].copy_from_slice(&0x40u32.to_le_bytes());
+    let name = b"dummy.asm";
+    lib[16] = 0x80; // THEADR
+    lib[17..19].copy_from_slice(&((name.len() + 2) as u16).to_le_bytes());
+    lib[19] = name.len() as u8;
+    lib[20..20 + name.len()].copy_from_slice(name);
+    // LEDATA-style code body issuing a DOS service call.
+    lib[40..44].copy_from_slice(&[0xB4, 0x09, 0xCD, 0x21]);
+    for path in ["system.lib", "system"] {
+        let det = detect(Path::new(path), &lib);
+        assert!(
+            det.is_none_or(|d| d.file_type != FileType::DosCom),
+            "{path}"
+        );
+    }
+}
+
+/// A standalone OMF object starts with its THEADR record naming the source.
+#[test]
+fn omf_object_with_int21_code_is_not_dos_com() {
+    let name = b"int21win.asm";
+    let mut obj = vec![0x80u8];
+    obj.extend_from_slice(&((name.len() + 2) as u16).to_le_bytes());
+    obj.push(name.len() as u8);
+    obj.extend_from_slice(name);
+    obj.push(0x00); // checksum
+    obj.extend_from_slice(&[0x96, 0x02, 0x00, 0x00, 0x00]); // LNAMES
+    obj.extend_from_slice(&[0xB4, 0x4C, 0xCD, 0x21]);
+    obj.resize(96, 0x90);
+    let det = detect(Path::new("int21win"), &obj);
+    assert!(det.is_none_or(|d| d.file_type != FileType::DosCom));
+}
+
 #[test]
 fn nostardamus_self_modifying_xor_entry_is_dos_com() {
     let Some(sample) = crate::test_corpus::sample("dos-com/nostardamus-1870.zst") else {

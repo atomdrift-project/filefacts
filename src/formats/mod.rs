@@ -24,6 +24,7 @@ use crate::value_key;
 mod ani;
 mod apk_alpine;
 mod apk_android;
+mod ar;
 pub(crate) mod archive_magic;
 mod archive_stats;
 mod asar;
@@ -126,7 +127,7 @@ mod whl;
 mod xar;
 mod xml;
 mod xpi;
-mod zip;
+pub(crate) mod zip;
 
 /// Mutable output collectors that every format extractor writes into.
 /// Bundled to keep the [`extract`] dispatch signature manageable and
@@ -357,6 +358,10 @@ pub(crate) fn extract(
         FileType::Asar => asar::extract(bytes, ctx.values, ctx.metrics, ctx.archive_members),
         FileType::Phar => phar::extract(bytes, ctx.values, ctx.metrics, ctx.archive_members),
         FileType::Cpio => cpio::extract(bytes, ctx.values, ctx.metrics, ctx.archive_members),
+        FileType::StaticLib => {
+            ar::extract(bytes, ctx.values, ctx.metrics, ctx.archive_members);
+            Ok(())
+        }
         FileType::Rpa => rpa::extract(bytes, ctx.values, ctx.metrics, ctx.archive_members),
         FileType::Rpyc => rpyc::extract(bytes, ctx.values, ctx.metrics),
         // The OOXML-specific `office.*` layer, then macros decompressed from
@@ -366,6 +371,7 @@ pub(crate) fn extract(
         // `errors`.
         FileType::Ooxml => zip_package(bytes, ctx.reborrow(), |archive, ctx| {
             ooxml::extract_from_archive(archive, ctx.values, ctx.metrics, ctx.errors);
+            ooxml::extract_text(archive, ctx.values, ctx.strings);
             vba::extract_from_zip(archive, ctx.values, ctx.metrics, ctx.symbols, ctx.errors);
         }),
         FileType::OleDoc | FileType::Msi => {
@@ -775,7 +781,6 @@ pub(crate) fn extract(
         | FileType::YarnLock
         | FileType::GoMod
         | FileType::GoSum
-        | FileType::StaticLib
         | FileType::Vhd
         | FileType::SquashFs
         | FileType::Snap

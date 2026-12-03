@@ -22,6 +22,14 @@ pub(super) fn document_structure(data: &[u8]) -> bool {
     let Some(mut first) = lines.find(|line| !line.trim_ascii().is_empty()) else {
         return false;
     };
+    // REUSE/SPDX license headers precede the title as one-line HTML
+    // comments; they are not part of the document's first block.
+    while is_html_comment_line(first) {
+        let Some(next) = lines.find(|line| !line.trim_ascii().is_empty()) else {
+            return false;
+        };
+        first = next;
+    }
     // YAML front matter precedes the document heading in agent policies and
     // static-site pages. Its quoted examples are data, not source-language
     // evidence. Require mapping-shaped fields and a complete closing marker.
@@ -312,3 +320,8 @@ fn list_item(line: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+fn is_html_comment_line(line: &[u8]) -> bool {
+    let line = line.trim_ascii();
+    line.starts_with(b"<!--") && line.ends_with(b"-->") && line.len() >= 7
+}

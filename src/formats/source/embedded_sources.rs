@@ -60,12 +60,18 @@ fn php_blocks(bytes: &[u8]) -> Vec<(usize, usize)> {
 }
 
 /// The offset of the first tag PHP opens a block at: `<?php` in any case
-/// followed by whitespace, or the echo tag `<?=`.
+/// followed by whitespace, or the echo tag `<?=` followed by the start of
+/// an expression. Regex grammars such as Prism.js's `/<<?=?|<?=>/` carry
+/// `<?=` before an operator byte, which would echo nothing.
 fn php_open_tag(bytes: &[u8]) -> Option<usize> {
     memchr::memmem::find_iter(bytes, b"<?").find(|&i| {
         let rest = bytes.get(i + 2..).unwrap_or_default();
         match rest {
-            [b'=', ..] => true,
+            [b'=', next, ..] => {
+                next.is_ascii_alphanumeric()
+                    || next.is_ascii_whitespace()
+                    || b"$_(\"'`\\@!".contains(next)
+            }
             [p, h, q, space, ..] => {
                 [*p, *h, *q].eq_ignore_ascii_case(b"php") && space.is_ascii_whitespace()
             }

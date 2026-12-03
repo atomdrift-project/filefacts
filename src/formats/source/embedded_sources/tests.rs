@@ -72,6 +72,28 @@ fn reads_tags_as_php_does() {
 }
 
 #[test]
+fn skips_echo_tags_that_open_no_expression() {
+    // Prism.js operator grammars (optuna-dashboard's bundle.js carries
+    // nine): `<?=` is a regex fragment, and the byte after it starts no PHP
+    // expression, so even PHP would read an empty, failing echo.
+    for js in [
+        "operator:/[-+*/^&|]=?|:|<<?=?|>{1,3}=?/",
+        "i=/<?=>|\\?\\?=?|\\.{3}|\\??->|[!=]=?=?|::/",
+        "operator:/<(?:->?|<?=?)|>>?=?/",
+    ] {
+        assert!(php_blocks(js.as_bytes()).is_empty(), "{js}");
+    }
+    // Echo tags that open an expression still count.
+    assert_eq!(blocks("x='<?=$_GET[1]?>'"), ["<?=$_GET[1]?>"]);
+    assert_eq!(
+        blocks("x='<?=htmlspecialchars($a)?>'"),
+        ["<?=htmlspecialchars($a)?>"]
+    );
+    assert_eq!(blocks("x='<?=`id`?>'"), ["<?=`id`?>"]);
+    assert_eq!(blocks("x='<?=\n$a ?>'"), ["<?=\n$a ?>"]);
+}
+
+#[test]
 fn stops_at_the_block_cap() {
     let many = "<?php x(); ?>".repeat(MAX_PHP_BLOCKS + 3);
     assert_eq!(php_blocks(many.as_bytes()).len(), MAX_PHP_BLOCKS);

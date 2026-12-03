@@ -17,7 +17,6 @@ pub fn archive_magic(bytes: &[u8]) -> Option<&'static str> {
         (b"\x28\xB5\x2F\xFD", "zst"),
         (b"BZh", "bz2"),
         (b"MSCF", "cab"),
-        (b"-lh", "lzh"),
         (b"070701", "cpio"),
         (b"070702", "cpio"),
         (b"hsqs", "squashfs"),
@@ -29,8 +28,31 @@ pub fn archive_magic(bytes: &[u8]) -> Option<&'static str> {
     if let Some((_, kind)) = STARTS.iter().find(|(magic, _)| bytes.starts_with(magic)) {
         return Some(kind);
     }
+    // LHA: a header-size byte (and a checksum byte, or a 16-bit size in
+    // level 2) precede the method ID, so "-lh5-" sits at offset 2.
+    if let Some(method) = bytes.get(2..7) {
+        if (method.starts_with(b"-lh") || method.starts_with(b"-lz"))
+            && method.get(4) == Some(&b'-')
+        {
+            return Some("lzh");
+        }
+    }
     // ISO 9660: the primary volume descriptor's identifier, 16 sectors in.
     (bytes.get(0x8001..0x8006) == Some(b"CD001")).then_some("iso")
+}
+
+/// The archive a program's overlay holds: its kind, where it starts in
+/// `overlay`, and where it ends when that is known short of the overlay's
+/// end. An overlay that starts with an [`archive_magic`] format names it at
+/// offset 0; failing that, a zip whose end record closes the overlay (behind
+/// a PAR::Packer program's libraries, say) is located by its directory.
+#[must_use]
+pub(crate) fn overlay_archive(overlay: &[u8]) -> Option<(&'static str, usize, Option<usize>)> {
+    if let Some(kind) = archive_magic(overlay) {
+        return Some((kind, 0, None));
+    }
+    let (start, end) = super::zip::embedded_zip_extent(overlay)?;
+    Some(("zip", start, Some(end)))
 }
 
 /// The format a decoded payload `bytes` begins with: an [`archive_magic`]
@@ -66,7 +88,8 @@ mod tests {
             (b"\x28\xB5\x2F\xFDrest", "zst"),
             (b"BZh9rest", "bz2"),
             (b"MSCFrest", "cab"),
-            (b"-lh5-rest", "lzh"),
+            (b"\x2a\x8c-lh7-rest", "lzh"),
+            (b"\x1f\x00-lh5-rest", "lzh"),
             (b"070701rest", "cpio"),
             (b"hsqsrest", "squashfs"),
             (b"sqshrest", "squashfs"),
@@ -89,6 +112,30 @@ mod tests {
         let mut iso = vec![0u8; 0x8010];
         iso[0x8001..0x8006].copy_from_slice(b"CD001");
         assert_eq!(archive_magic(&iso), Some("iso"));
+    }
+
+    /// An overlay that starts with an archive names it from offset 0; one
+    /// holding a zip behind other data (PAR::Packer: libraries, then the
+    /// zip, then a trailer) names the zip and where it lies.
+    #[test]
+    fn overlay_archive_finds_a_zip_behind_leading_data() {
+        assert_eq!(overlay_archive(b"hsqs....."), Some(("squashfs", 0, None)));
+        let mut zip = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut zip));
+            w.start_file("script/main.pl", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut w, b"print 1").unwrap();
+            w.finish().unwrap();
+        }
+        let mut overlay = b"FILE\x00\x00\x00\x10lib/Some/Module.pm".to_vec();
+        overlay.extend_from_slice(&[0u8; 64]);
+        let start = overlay.len();
+        overlay.extend_from_slice(&zip);
+        let end = overlay.len();
+        overlay.extend_from_slice(b"\x00\x00\x00\x00CACHE\x00\x00\x00\x00\nPAR.pm\n");
+        assert_eq!(overlay_archive(&overlay), Some(("zip", start, Some(end))));
+        assert_eq!(overlay_archive(&[1u8; 128]), None);
     }
 
     #[test]

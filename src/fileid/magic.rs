@@ -125,6 +125,7 @@ const RULES: &[fn(&Probe<'_, '_>) -> Option<Found>] = &[
     html_document,
     udif_dmg,
     vhd_image,
+    vhdx_image,
     iso_image,
     certificate_signature,
     cms_property_list,
@@ -272,6 +273,15 @@ fn certificate_signature(p: &Probe<'_, '_>) -> Option<Found> {
 /// A legacy VHD v1 image, by its footer.
 fn vhd_image(p: &Probe<'_, '_>) -> Option<Found> {
     vhd::looks_like_vhd(p.data).map(|()| (FileType::Vhd, DetectionSource::Magic))
+}
+
+/// A VHDX image: the `vhdxfile` identifier at offset 0 and the first header's
+/// `head` signature at 64 KiB. VHDX is not unpacked, so it stays opaque data
+/// whose raw bytes (resident NTFS records, shortcut bodies) remain scannable.
+/// <https://learn.microsoft.com/openspecs/windows_protocols/ms-vhdx>
+fn vhdx_image(p: &Probe<'_, '_>) -> Option<Found> {
+    (p.data.starts_with(b"vhdxfile") && p.data.get(0x10000..0x10004) == Some(b"head"))
+        .then_some((FileType::Data, DetectionSource::Magic))
 }
 
 /// An Image4 payload carrying a trust-cache table.

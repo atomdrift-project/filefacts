@@ -160,3 +160,11 @@ fn detect_content_sees_structural_signatures() {
         Some(FileType::DosCom)
     );
 }
+
+#[test]
+fn egg_name_without_zip_signature_is_typed_by_content() {
+    // An `.egg` is a zip; a script saved under the name is not one.
+    let body = b"[script]\nn0=on 1:JOIN:#:{ /dcc send $nick c:\\mirc\\worm.ini }\nn1=on 1:TEXT:*:#:{ /msg $chan hi }\n";
+    let det = detect(Path::new("IRC-Worm.IRC.Egg"), body).expect("text body is identified");
+    assert_ne!(det.file_type, FileType::Egg);
+}
