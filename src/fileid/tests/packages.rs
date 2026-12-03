@@ -116,6 +116,18 @@ fn pkg_info() {
 }
 
 #[test]
+fn core_metadata_description_cannot_override_header_with_language_prose() {
+    let data = b"Metadata-Version: 2.4\nName: runtime-vitals\nVersion: 0.3.0\n\nPython runtime and platform vitals.\non run telemetry\n";
+    assert_detect(
+        "runtime_vitals-0.3.0.dist-info/METADATA",
+        data,
+        FileType::PkgInfo,
+    );
+    assert_detect("PKG-INFO", data, FileType::PkgInfo);
+    assert_detect("METADATA", b"#!/bin/sh\necho hello\n", FileType::Shell);
+}
+
+#[test]
 fn arch_package_metadata_files_are_text() {
     assert_detect(".PKGINFO", b"pkgname = wasm-pkg-tools\n", FileType::Text);
     assert_detect(".BUILDINFO", b"format = 2\n", FileType::Text);

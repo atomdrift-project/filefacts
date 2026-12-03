@@ -723,6 +723,7 @@ type Rule = fn(&Sniff<'_>) -> Option<Detection>;
 /// Each is named for the decision log.
 const RULES: &[(&str, Rule)] = &[
     ("signature", signature),
+    ("python_core_metadata", python_core_metadata),
     ("github_actions_workflow", github_actions_workflow),
     ("chrome_manifest", chrome_manifest),
     ("jest_snapshot", jest_snapshot),
@@ -741,6 +742,46 @@ const RULES: &[(&str, Rule)] = &[
     ("binary_unit_file", binary_unit_file),
     ("extension", extension),
 ];
+
+/// A Core Metadata header describes the file even when its long description
+/// contains prose that resembles a programming language. Require the canonical
+/// name and all three mandatory fields; a script merely named METADATA must
+/// still reach content-based detection.
+fn python_core_metadata(sniff: &Sniff<'_>) -> Option<Detection> {
+    let name = sniff.path.file_name()?.to_str()?;
+    if !name.eq_ignore_ascii_case("METADATA") && !name.eq_ignore_ascii_case("PKG-INFO") {
+        return None;
+    }
+    let head = sniff.data.get(..sniff.data.len().min(8192))?;
+    let mut metadata_version = false;
+    let mut package_name = false;
+    let mut version = false;
+    for raw in head.split(|b| *b == b'\n') {
+        let line = std::str::from_utf8(raw).ok()?.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with([' ', '\t']) {
+            continue;
+        }
+        let (key, value) = line.split_once(':')?;
+        let value = value.trim();
+        if key.eq_ignore_ascii_case("metadata-version") {
+            metadata_version = value.split_once('.').is_some_and(|(major, minor)| {
+                !major.is_empty()
+                    && !minor.is_empty()
+                    && major.bytes().all(|b| b.is_ascii_digit())
+                    && minor.bytes().all(|b| b.is_ascii_digit())
+            });
+        } else if key.eq_ignore_ascii_case("name") {
+            package_name = !value.is_empty();
+        } else if key.eq_ignore_ascii_case("version") {
+            version = !value.is_empty();
+        }
+    }
+    (metadata_version && package_name && version)
+        .then(|| Detection::named(FileType::PkgInfo, DetectionSource::Filename))
+}
 
 /// Everything [`identify`] recognises without key recovery.
 fn detect_known(sniff: &Sniff<'_>) -> Option<Detection> {

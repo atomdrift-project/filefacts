@@ -21,6 +21,7 @@ use crate::output::{
 };
 use crate::value_key;
 
+mod activemime;
 mod ani;
 mod apk_alpine;
 mod apk_android;
@@ -755,6 +756,9 @@ pub(crate) fn extract(
         // A Windows document's element tree, or Android binary XML.
         FileType::Xml => {
             xml::extract(bytes, ctx.values, ctx.errors);
+            // A Word 2003 XML document keeps its VBA project in a base64
+            // ActiveMime part; decompress it as the OOXML and OLE2 arms do.
+            vba::extract_from_activemime(bytes, ctx.values, ctx.metrics, ctx.symbols, ctx.errors);
             if axml::looks_like_axml(bytes) {
                 axml::extract_values(bytes, ctx.values);
             }

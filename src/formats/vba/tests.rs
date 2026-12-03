@@ -355,9 +355,10 @@ fn a_declared_project_part_is_found_whatever_its_case() {
     assert_eq!(module_names(&values), ["Module1"]);
 }
 
-/// A one-module VBA project stored in a zip as `part`, with `declared` (if
-/// any) in `office.macros` as the package's own name for it.
-fn run_ooxml_project(part: &str, declared: Option<&str>) -> (Values, Metrics, Errors) {
+/// A `vbaProject.bin`: a standalone compound file whose `/VBA` storage
+/// holds one standard module, `Module1`, with an `AutoOpen` that shells
+/// out.
+fn one_module_project() -> Vec<u8> {
     use std::io::{Cursor, Write};
 
     // dir stream describing one standard module "Module1" whose
@@ -377,7 +378,6 @@ fn run_ooxml_project(part: &str, declared: Option<&str>) -> (Values, Metrics, Er
     let source =
         b"Attribute VB_Name = \"Module1\"\r\nSub AutoOpen()\r\n  Shell \"calc.exe\"\r\nEnd Sub\r\n";
 
-    // vbaProject.bin is a standalone CFBF with a /VBA storage.
     let mut buf = Cursor::new(Vec::<u8>::new());
     {
         let mut comp = cfb::CompoundFile::create(&mut buf).unwrap();
@@ -391,7 +391,117 @@ fn run_ooxml_project(part: &str, declared: Option<&str>) -> (Values, Metrics, Er
             s.write_all(&ovba_store(source)).unwrap();
         }
     }
-    let vba_bin = buf.into_inner();
+    buf.into_inner()
+}
+
+/// Word's ActiveMime header as a 2021 Word 2003 XML macro document wrote
+/// it: magic, then a u16 at 0x1E that puts the zlib stream at 0x32.
+const WORD_ACTIVEMIME_HEADER: [u8; 0x32] = [
+    0x41, 0x63, 0x74, 0x69, 0x76, 0x65, 0x4d, 0x69, 0x6d, 0x65, 0x00, 0x00, 0x01, 0xf0, 0x04, 0x00,
+    0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x07, 0xf0, 0x92, 0x13, 0x00, 0x00, 0x04, 0x00,
+    0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x3c,
+    0x00, 0x00,
+];
+
+/// `ole` as Word stores it in `editdata.mso`: ActiveMime header, zlib.
+pub(super) fn activemime(header: &[u8], ole: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(ole).unwrap();
+    let mut out = header.to_vec();
+    out.extend(z.finish().unwrap());
+    out
+}
+
+/// A Word 2003 XML document whose `editdata.mso` is `container`, base64
+/// wrapped at 76 columns with CRLF as Word writes it.
+fn word_xml(container: &[u8]) -> Vec<u8> {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(container);
+    let wrapped: Vec<&str> = encoded
+        .as_bytes()
+        .chunks(76)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect();
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n\
+         <?mso-application progid=\"Word.Document\"?>\r\n\
+         <w:wordDocument xmlns:w=\"http://schemas.microsoft.com/office/word/2003/wordml\" \
+         w:macrosPresent=\"yes\"><w:docSuppData><w:binData w:name=\"editdata.mso\" \
+         xml:space=\"preserve\">{}</w:binData></w:docSuppData><w:body/></w:wordDocument>",
+        wrapped.join("\r\n")
+    )
+    .into_bytes()
+}
+
+fn run_activemime(doc: &[u8]) -> (Values, Metrics, Errors) {
+    let mut values = Values::new();
+    let mut metrics = Metrics::new();
+    let mut symbols = crate::output::Symbols::new();
+    let mut errors = Errors::new();
+    extract_from_activemime(doc, &mut values, &mut metrics, &mut symbols, &mut errors);
+    (values, metrics, errors)
+}
+
+#[test]
+fn word_2003_xml_editdata_macros_are_decompressed() {
+    let doc = word_xml(&activemime(&WORD_ACTIVEMIME_HEADER, &one_module_project()));
+    let (values, metrics, errors) = run_activemime(&doc);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(module_names(&values), ["Module1"]);
+    let source = values
+        .get("office.vba.modules")
+        .and_then(|m| m[0].get("source"))
+        .and_then(|s| s.as_str())
+        .unwrap();
+    assert!(source.contains("Shell \"calc.exe\""), "{source}");
+    assert_eq!(metrics.get("office.vba.module_count"), Some(1.0));
+}
+
+#[test]
+fn activemime_stream_found_past_an_unhelpful_header() {
+    // Excel's offset (0x22A), a header whose u16 points nowhere useful.
+    let mut header = vec![0u8; 0x22a];
+    header[..10].copy_from_slice(b"ActiveMime");
+    header[0x1e] = 0xff;
+    let doc = word_xml(&activemime(&header, &one_module_project()));
+    let (values, _, errors) = run_activemime(&doc);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(module_names(&values), ["Module1"]);
+}
+
+#[test]
+fn broken_or_absent_activemime_parts() {
+    // No part: nothing recorded.
+    let (values, _, errors) = run_activemime(b"<w:wordDocument><w:body/></w:wordDocument>");
+    assert!(errors.is_empty());
+    assert!(values.get("office.vba.modules").is_none());
+    // A part whose stream is not zlib: one error, no modules.
+    let mut container = WORD_ACTIVEMIME_HEADER.to_vec();
+    container.extend_from_slice(&[0x55; 64]);
+    let (values, _, errors) = run_activemime(&word_xml(&container));
+    assert!(values.get("office.vba.modules").is_none());
+    assert!(!errors.is_empty());
+    // A zlib stream that inflates to something other than a compound file.
+    let doc = word_xml(&activemime(&WORD_ACTIVEMIME_HEADER, b"not a compound file"));
+    let (values, _, errors) = run_activemime(&doc);
+    assert!(values.get("office.vba.modules").is_none());
+    assert!(!errors.is_empty());
+    // A compound file without a VBA storage is a macro-free part.
+    let mut buf = std::io::Cursor::new(Vec::new());
+    cfb::CompoundFile::create(&mut buf).unwrap();
+    let doc = word_xml(&activemime(&WORD_ACTIVEMIME_HEADER, &buf.into_inner()));
+    let (values, _, errors) = run_activemime(&doc);
+    assert!(values.get("office.vba.modules").is_none());
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// A one-module VBA project stored in a zip as `part`, with `declared` (if
+/// any) in `office.macros` as the package's own name for it.
+fn run_ooxml_project(part: &str, declared: Option<&str>) -> (Values, Metrics, Errors) {
+    use std::io::{Cursor, Write};
+
+    let vba_bin = one_module_project();
 
     // Wrap it in an OOXML-style zip.
     let mut zw = zip::ZipWriter::new(Cursor::new(Vec::<u8>::new()));
