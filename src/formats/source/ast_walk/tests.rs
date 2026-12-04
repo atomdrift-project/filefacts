@@ -14,6 +14,33 @@ fn walk_state(path: &str, src: &str) -> State {
     collectors.ast.expect("ast collector")
 }
 
+#[test]
+fn shell_continued_quoted_assignment_is_not_a_command() {
+    let state = walk_state(
+        "sample.sh",
+        "subdir=$'\\254\\117'\\\n$'\\252\\272'\\\n$'\\256\\142'\nmkdir \"$subdir\"\n",
+    );
+    let targets: Vec<_> = state
+        .calls
+        .iter()
+        .filter_map(|call| match call {
+            Symbol::Call { target, .. } => target.as_deref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(targets, ["mkdir"]);
+
+    let state = walk_state("sample.sh", "true && \\\n$'\\145\\143\\150\\157' hi\n");
+    assert!(state.calls.iter().any(|call| matches!(call,
+        Symbol::Call { target: Some(target), .. } if target.contains("\\145"))));
+
+    let state = walk_state("sample.sh", "'ec'\\\n'ho' hello\n");
+    assert!(
+        !state.calls.is_empty(),
+        "continued command must be retained"
+    );
+}
+
 /// `function_count` is the denominator of the const/string-return ratios,
 /// so every kind the shape detectors accept must be counted, Rust `fn`
 /// items included.

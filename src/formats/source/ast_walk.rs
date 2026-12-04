@@ -952,7 +952,17 @@ impl State {
             // The outer trailing-lambda call records these arguments once.
             return;
         }
+        // A quoted word continued without a separator remains one shell word.
+        // tree-sitter-bash can report the next quoted fragment as a command
+        // when the word is an assignment value, creating a spurious call.
         let callee = config.callee(node).or_else(|| node.named_child(0));
+        if config.lang == Lang::Bash
+            && let Some(callee) = callee
+            && let Some(prefix) = source.as_bytes().get(..callee.start_byte())
+            && (prefix.ends_with(b"'\\\n") || prefix.ends_with(b"\"\\\n"))
+        {
+            return;
+        }
 
         // Ruby stores the receiver beside the method name, rather than inside
         // the callee field. Preserve it: logger.system is not Kernel.system,
