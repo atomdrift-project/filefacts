@@ -919,7 +919,22 @@ fn npm(values: &Values, out: &mut Refs<'_>) {
             return;
         }
     };
-    npm_manifest_deps(&manifest, out);
+    // Unity Package Manager uses package.json too, but its com.unity.*
+    // dependencies resolve through Unity's registry, not npm. Following the
+    // identically named npm coordinates can attribute unrelated malware to a
+    // legitimate Unity package.
+    let unity_manifest = manifest.get("unity").and_then(JsonValue::as_str).is_some()
+        && manifest
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|n| n.starts_with("com."))
+        && manifest
+            .get("dependencies")
+            .and_then(JsonValue::as_object)
+            .is_some_and(|deps| deps.keys().any(|n| n.starts_with("com.unity.")));
+    if !unity_manifest {
+        npm_manifest_deps(&manifest, out);
+    }
     npm_local_refs(&manifest, out);
     vscode_extension_deps(&manifest, out);
 }

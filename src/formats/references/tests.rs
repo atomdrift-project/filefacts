@@ -1247,3 +1247,21 @@ fn github_actions_uses_are_ci_scoped() {
 fn js_relative_import_pattern_compiles() {
     assert!(JS_RELATIVE_IMPORT.is_some());
 }
+
+#[test]
+fn unity_package_dependencies_are_not_npm_coordinates() {
+    let unity = br#"{"name":"com.coffee.ui-particle","unity":"2018.2","dependencies":{"com.unity.ugui":"1.0.0"}}"#;
+    let refs = derive(FileType::PackageJson, unity, &Values::new());
+    assert!(
+        !refs
+            .iter()
+            .any(|r| matches!(&r.locator, RefLocator::Purl(p) if p.starts_with("pkg:npm/")))
+    );
+    let npm = br#"{"name":"example","dependencies":{"com.unity.ugui":"1.0.0"}}"#;
+    let refs = derive(FileType::PackageJson, npm, &Values::new());
+    assert!(
+        refs.iter().any(
+            |r| matches!(&r.locator, RefLocator::Purl(p) if p == "pkg:npm/com.unity.ugui@1.0.0")
+        )
+    );
+}
