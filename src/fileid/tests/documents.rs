@@ -29,6 +29,34 @@ fn pdf_name_without_header_is_typed_by_content() {
     assert_detect("doc.pdf", b"\r\njunk%PDF-1.7\n1 0 obj", FileType::Pdf);
 }
 
+/// A `.json` body that cannot open a JSON value is typed by its bytes: a Lua
+/// payload shipped as a JSON sidecar is Lua. Values, JSONC comments, a BOM and
+/// blank bodies keep the name.
+#[test]
+fn json_name_on_a_non_json_body_is_typed_by_content() {
+    let lua = b"return(function(...)local X=function(X)local v=\"\"\n\
+        for q=1,#X/2,1 do v=v..X[q] end return v end end)(...)\n";
+    let det = detect(Path::new("rsp.json"), lua).expect("detected");
+    assert_eq!(det.file_type, FileType::Lua);
+    assert!(det.extension_mismatch());
+    for body in [
+        &b"{\"a\": 1}"[..],
+        b"[1, 2]",
+        b"\xef\xbb\xbf  {\"a\": 1}",
+        b"// settings\n{\"a\": 1}",
+        b"\"text\"",
+        b"-1",
+        b"true",
+        b"null\n",
+        b"\n\n",
+    ] {
+        assert_detect("data.json", body, FileType::Json);
+    }
+    // `function` starts with `f` but is no `false`.
+    let det = detect(Path::new("x.json"), b"function f() return 1 end\n").expect("detected");
+    assert_ne!(det.file_type, FileType::Json);
+}
+
 #[test]
 fn rtf_magic() {
     assert_detect("doc.rtf", b"{\\rtf1\\ansi content", FileType::Rtf);

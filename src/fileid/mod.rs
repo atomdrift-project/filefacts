@@ -590,6 +590,13 @@ const CONVENTIONS: &[(&str, Holds)] = &[
     ("ne_executable", |c| {
         c.ext == Some(FileType::Pe) && c.content == FileType::Ne && c.name_ends_ci(".exe")
     }),
+    // A 16-bit DOS MZ program is typed `Data` for generic byte analysis,
+    // but `.exe` (and `.com`, which DOS loads by its MZ header) is its name.
+    ("dos_mz_executable", |c| {
+        c.content == FileType::Data
+            && (c.name_ends_ci(".exe") || c.name_ends_ci(".com"))
+            && dos::looks_like_dos_mz(c.sniff.data)
+    }),
     // `.apk` names Android's zip and Alpine's gzip tar; the container
     // decides which, and `.pkg` names macOS, FreeBSD and Arch packages.
     ("shared_package_suffix", |c| {
@@ -1242,6 +1249,12 @@ fn extension(sniff: &Sniff<'_>) -> Option<Detection> {
     {
         return misnamed();
     }
+    // JSON has a grammar: a body that cannot open a JSON value is no JSON a
+    // parser reads, so under a `.json` name (a Lua or script sidecar) it is
+    // typed by its bytes.
+    if file_type == FileType::Json && !data.is_empty() && !opens_json_value(data) {
+        return misnamed();
+    }
     // Reaching this fallback means the body has no `<svg>` root, so the name
     // is not a reason to call it an image: `logo.svg` holding a script is the
     // script.
@@ -1335,6 +1348,27 @@ fn headerless_binary(data: &[u8]) -> Option<FileType> {
 
 /// What a body is once its name has been ruled out: binary, a page, a
 /// language the scorer recognises, or plain text.
+/// Whether `data` starts the way a JSON document can: a value, after a BOM
+/// and whitespace, or a comment, which JSONC files (`tsconfig.json`, editor
+/// settings) open with. An empty or blank body is left to the name.
+fn opens_json_value(data: &[u8]) -> bool {
+    if text::is_utf16_text(data) {
+        return true;
+    }
+    let body = text::strip_utf8_bom(data).trim_ascii_start();
+    let keyword = |word: &[u8]| {
+        body.strip_prefix(word).is_some_and(|rest| {
+            rest.first()
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+        })
+    };
+    match body.first() {
+        None => true,
+        Some(b'{' | b'[' | b'"' | b'-' | b'/' | b'0'..=b'9') => true,
+        Some(_) => keyword(b"true") || keyword(b"false") || keyword(b"null"),
+    }
+}
+
 fn unclaimed_body_type(sniff: &Sniff<'_>) -> FileType {
     if dos::looks_like_dos_com(sniff) {
         FileType::DosCom
