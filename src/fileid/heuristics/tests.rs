@@ -627,6 +627,37 @@ fn whitespace_padded_javascript() {
     assert_eq!(detect_from_content(&data), Some(FileType::JavaScript));
 }
 
+/// javascript-obfuscator output: a string-table function whose hex array
+/// fills both head windows, then the decoder program in the tail.
+fn obfuscator_string_table(table_bytes: usize) -> Vec<u8> {
+    let mut data = b"function a0_t(){var t=['".to_vec();
+    data.extend_from_slice(&b"b7e3a1".repeat(table_bytes / 6));
+    data.extend_from_slice(b"','length'];a0_t=function(){return t;};return a0_t();}");
+    data.extend_from_slice(
+        b"(function(g,r){var d=a0_t();if(typeof module==='object')g['m']=module;\
+          g['r']=r;var f=d['constructor'];return f('',d[0x1])();}(global,require));",
+    );
+    data
+}
+
+#[test]
+fn obfuscator_string_table_reads_the_tail() {
+    let data = obfuscator_string_table(20_000);
+    assert_eq!(detect_from_content(&data), Some(FileType::JavaScript));
+    // A font name with no font signature yields to the body.
+    assert_eq!(
+        scored_type(&Sniff::new(Path::new("fa-solid-700.ttf"), &data)),
+        Some(FileType::JavaScript)
+    );
+}
+
+#[test]
+fn tail_does_not_type_prose_with_a_code_footer() {
+    let mut data = b"The quick brown fox jumps over the lazy dog. ".repeat(300);
+    data.extend_from_slice(b"\nvar x = 1;\n");
+    assert_ne!(detect_from_content(&data), Some(FileType::JavaScript));
+}
+
 #[test]
 fn kotlin_heuristic() {
     let data = b"

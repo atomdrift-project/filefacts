@@ -781,6 +781,9 @@ pub(super) fn scored_type(sniff: &Sniff<'_>) -> Option<FileType> {
         .get(body.len().saturating_sub(TAIL_SIZE)..)
         .unwrap_or(body);
     let head_scores = *sniff.head_scores();
+    // Whether the scores came from the tail, so the structure and tag gates
+    // below read it too.
+    let mut read_tail = padded_head;
     let mut scores = if padded_head {
         // The head is padding: also scan the tail.
         let mut merged = head_scores;
@@ -795,18 +798,30 @@ pub(super) fn scored_type(sniff: &Sniff<'_>) -> Option<FileType> {
         // that never became conclusive; a head that already looks like a real
         // unit stays as it is.
         let head_best = head_scores.best();
+        let replaces_head = |best: u16| {
+            best >= THRESHOLD && best > head_best && (head_best == 0 || !too_close(head_best, best))
+        };
         let next = body
             .get(SCAN_LIMIT..body.len().min(SCAN_LIMIT * 2))
             .unwrap_or_default();
         let next_scores = scan_scores(next);
-        let next_best = next_scores.best();
-        if next_best >= THRESHOLD
-            && next_best > head_best
-            && (head_best == 0 || !too_close(head_best, next_best))
-        {
+        if replaces_head(next_scores.best()) {
             next_scores
         } else {
-            head_scores
+            // An obfuscator's string table can fill both windows: the
+            // javascript-obfuscator shape opens with a function returning one
+            // array of encoded strings, and the program that decodes and runs
+            // them follows it. The tail is that program, provided it is not
+            // itself the inside of an unterminated literal.
+            let tail_scores = code_from(body, body.len() - tail.len())
+                .filter(|code| code.len() >= MIN_CONTENT_BYTES)
+                .map(scan_scores);
+            if let Some(tail_scores) = tail_scores.filter(|t| replaces_head(t.best())) {
+                read_tail = true;
+                tail_scores
+            } else {
+                head_scores
+            }
         }
     } else {
         head_scores
@@ -843,7 +858,7 @@ pub(super) fn scored_type(sniff: &Sniff<'_>) -> Option<FileType> {
     // cannot be PHP -- and must not make a real language look ambiguous
     // either: jQuery's `$this` / `$select` score as PHP variables and pushed
     // a plain plugin under the ambiguity margin.
-    if !(has_php_tag(body) || (padded_head && has_php_tag(tail)))
+    if !(has_php_tag(body) || (read_tail && has_php_tag(tail)))
         && let Some(score) = scores.0.get_mut(Lang::Php.idx())
     {
         *score = 0;
@@ -903,7 +918,7 @@ pub(super) fn scored_type(sniff: &Sniff<'_>) -> Option<FileType> {
     if lang == Lang::JavaScript {
         let has_structure = |b: &[u8]| b.iter().any(|&c| matches!(c, b';' | b'{' | b'}'));
         let structured = has_structure(head)
-            || (padded_head && has_structure(tail))
+            || (read_tail && has_structure(tail))
             || after_assignment
                 .is_some_and(|rest| has_structure(rest.get(..SCAN_LIMIT).unwrap_or(rest)));
         if !structured {
@@ -928,7 +943,7 @@ pub(super) fn scored_type(sniff: &Sniff<'_>) -> Option<FileType> {
     // targets: a fragment cut from a larger file loses its opening tag but keeps
     // the closing one.
     if lang == Lang::Php {
-        let tagged = has_php_tag(body) || (padded_head && has_php_tag(tail));
+        let tagged = has_php_tag(body) || (read_tail && has_php_tag(tail));
         if !tagged {
             return None;
         }
@@ -989,6 +1004,33 @@ pub(super) fn has_powershell_char_code_array(data: &[u8]) -> bool {
             _ => return false,
         }
     }
+}
+
+/// The part of `body` from `start` on that lies outside quoted literals:
+/// `body[start..]` itself, or what follows the close of a `'`, `"` or
+/// backtick string still open at `start`. Literals are read with backslash
+/// escapes from the beginning of `body`. A quote inside a comment or regex
+/// can only misplace the cut or yield `None`, never invent source. Bodies
+/// longer than [`ASSIGNMENT_SCAN_LIMIT`] are not followed.
+fn code_from(body: &[u8], start: usize) -> Option<&[u8]> {
+    if body.len() > ASSIGNMENT_SCAN_LIMIT {
+        return None;
+    }
+    let mut open: Option<u8> = None;
+    let mut cursor = 0;
+    while let Some(&b) = body.get(cursor) {
+        if cursor >= start && open.is_none() {
+            return body.get(cursor..);
+        }
+        match open {
+            Some(_) if b == b'\\' => cursor += 1,
+            Some(delimiter) if b == delimiter => open = None,
+            None if matches!(b, b'\'' | b'"' | b'`') => open = Some(b),
+            _ => {}
+        }
+        cursor += 1;
+    }
+    None
 }
 
 /// Return the source following a long, leading quoted assignment. The prefix
