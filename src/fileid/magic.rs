@@ -586,6 +586,7 @@ fn first_byte_signature(p: &Probe<'_, '_>) -> Option<Found> {
                     FileType::Ne
                 } else if new_header(data).is_some_and(|h| h.starts_with(b"PE\0\0"))
                     || coherent_pe_with_damaged_signature(data)
+                    || overlapping_pe_header(data)
                 {
                     FileType::Pe
                 } else if super::dos::looks_like_dos_mz(data) && !has_extended_mz_header(data) {
@@ -1132,6 +1133,31 @@ fn has_extended_mz_header(data: &[u8]) -> bool {
 /// NE is a 16-bit executable format; it must not be routed to the PE parser.
 fn looks_like_ne_executable(data: &[u8]) -> bool {
     data.starts_with(b"MZ") && new_header(data).is_some_and(|header| header.starts_with(b"NE"))
+}
+
+/// A PE image whose NT headers start inside the DOS header, as packers such as
+/// FSG lay them out: the loader reads only `e_magic` and `e_lfanew` of the DOS
+/// header, so the rest may hold the new header. It must carry `PE\0\0`, a
+/// machine with its matching optional-header magic, room for that optional
+/// header and a sane section count. An image this small often enters inside
+/// its headers, so the entry point is not checked.
+fn overlapping_pe_header(data: &[u8]) -> bool {
+    let check = || -> Option<bool> {
+        let nt = usize::try_from(bytes::u32_le(data, 0x3c)?).ok()?;
+        if !(4..0x40).contains(&nt) || data.get(nt..nt.checked_add(4)?)? != b"PE\0\0" {
+            return Some(false);
+        }
+        let coff = nt + 4;
+        let count = bytes::u16_le(data, coff + 2)?;
+        let opt_size = bytes::u16_le(data, coff + 16)?;
+        let min_opt = match (bytes::u16_le(data, coff)?, bytes::u16_le(data, coff + 20)?) {
+            (0x014c, 0x010b) => 0xe0,
+            (0x8664 | 0xaa64, 0x020b) => 0xf0,
+            _ => return Some(false),
+        };
+        Some((1..=96).contains(&count) && opt_size >= min_opt)
+    };
+    check().unwrap_or(false)
 }
 
 /// A PE image whose `PE\0\0` signature was overwritten -- a reflective
