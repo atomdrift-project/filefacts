@@ -1036,3 +1036,16 @@ fn generated_c_table_with_const_char_pointer_is_not_javascript() {
         Some(FileType::JavaScript)
     );
 }
+
+#[test]
+fn quoted_use_strict_directive_is_javascript() {
+    // An extensionless JScript stage dropped from a jar resource: the
+    // directive, then a string table on one long line.
+    let data = b"'use strict';\r\n/** @type {!Array} */\r\nvar _6ivmo2 = [\"use strict\", \"push\", \"shift\"];\r\n";
+    assert_eq!(detect_from_content(data), Some(FileType::JavaScript));
+    let dq = b"\"use strict\";\nvar a = [1, 2];\n";
+    assert_eq!(detect_from_content(dq), Some(FileType::JavaScript));
+    // Perl's bare pragma is unaffected.
+    let pl = b"use strict;\nuse warnings;\nmy $x = 1;\n";
+    assert_eq!(detect_from_content(pl), Some(FileType::Perl));
+}
