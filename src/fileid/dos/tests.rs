@@ -190,10 +190,10 @@ fn mz_valid_header_and_nonzero_entry() {
 fn mz_identification_preserves_extended_formats() {
     let mut b = mz_example();
     let path = std::path::Path::new("legacy.exe");
-    assert_eq!(
-        crate::fileid::detect(path, &b).unwrap().file_type,
-        crate::FileType::Data
-    );
+    let det = crate::fileid::detect(path, &b).unwrap();
+    assert_eq!(det.file_type, crate::FileType::Data);
+    // `.exe` is the DOS program's own name, not a disguise.
+    assert!(!det.extension_mismatch());
     b[0x3c..0x40].copy_from_slice(&64u32.to_le_bytes());
     b[64..68].copy_from_slice(b"PE\0\0");
     assert_eq!(
@@ -236,4 +236,16 @@ fn entry_jump_into_the_tail_of_a_large_host_is_followed() {
     let at = inert.len() - tail.len();
     inert[at..].copy_from_slice(&[0xB0, 0x4C, 0x90, 0x90, 0xCD, 0x21]);
     assert!(!is_com(&inert));
+}
+
+/// The DOS-name convention covers only a validated MZ image: opaque bytes
+/// named `.exe` remain a mismatch.
+#[test]
+fn opaque_data_named_exe_is_still_a_mismatch() {
+    let mut b = mz_example();
+    b[4..6].copy_from_slice(&0u16.to_le_bytes());
+    let det = crate::fileid::detect(std::path::Path::new("payload.exe"), &b).unwrap();
+    assert!(!looks_like_dos_mz(&b));
+    assert_eq!(det.file_type, crate::FileType::Data);
+    assert!(det.extension_mismatch());
 }
