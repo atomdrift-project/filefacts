@@ -4,6 +4,15 @@ use super::*;
 use crate::fileid::detect;
 
 #[test]
+fn asp_directives_inside_source_strings_are_not_page_marks() {
+    let source = b"import requests\npayload = '''<%@ Page Language=\"C#\" %>\n<script runat=\"server\">\n</script>'''\nrequests.post(url, data=payload)\n";
+    assert!(!looks_like_asp_directive(source));
+    assert_eq!(detect(Path::new("exploit.py"), source).map(|d| d.file_type), Some(FileType::Python));
+    assert!(looks_like_asp_directive(b"\n  <%@ Page Language=\"C#\" %>\n"));
+    assert!(looks_like_asp_directive(b"<%@ Language=VBScript %>\n"));
+}
+
+#[test]
 fn classic_asp_server_object_identifies_renamed_page() {
     let page = b"\r\n<OBJECT scope = 'page' RUNAT=server id=printer></object>\r\n<% Response.Write(\"preview\") %>";
     assert_eq!(

@@ -6,7 +6,7 @@ use super::{
     magic::classic_asp_server_object,
     scripts,
     sniff::Sniff,
-    text::{Controls, contains, contains_ci, find_ci, is_binary, starts_ci},
+    text::{Controls, contains, contains_ci, is_binary, starts_ci},
 };
 
 /// How much of a body [`unmistakable`] reads for most marks.
@@ -229,10 +229,11 @@ fn looks_like_makefile(head: &[u8]) -> bool {
 fn looks_like_asp_directive(head: &[u8]) -> bool {
     // Classic ASP's own directives. `<%@codepage=936%>` opens a good share of
     // the Chinese-language webshells.
-    let mut rest = head;
-    while let Some(at) = find_ci(rest, b"<%@") {
-        let Some(after) = rest.get(at + 3..) else {
-            break;
+    let mut page = false;
+    for line in head.split(|&b| b == b'\n') {
+        let line = line.trim_ascii_start();
+        let Some(after) = line.strip_prefix(b"<%@") else {
+            continue;
         };
         let name = after.trim_ascii_start();
         let directive = [
@@ -250,9 +251,8 @@ fn looks_like_asp_directive(head: &[u8]) -> bool {
         if directive {
             return true;
         }
-        rest = after;
+        page |= starts_ci(name, b"page");
     }
-    let page = contains_ci(head, b"<%@page") || contains_ci(head, b"<%@ page");
     page && (contains_ci(head, b"language=\"c#\"")
         || contains_ci(head, b"language=\"vb\"")
         || contains_ci(head, b"language=\"jscript\"")

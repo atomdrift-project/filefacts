@@ -286,6 +286,11 @@ const PATTERNS: &[(&[u8], Lang, u8)] = &[
     (b")end ", Lang::Lua, 5),
     // ── JavaScript ──
     (b"module.exports", Lang::JavaScript, 10),
+    // The strict-mode directive is a quoted string statement; Perl's pragma
+    // is bare (`use strict;`), so the quoted forms are JavaScript's alone.
+    // Dropped JScript stages often open with it and then one huge line.
+    (b"'use strict';", Lang::JavaScript, 10),
+    (b"\"use strict\";", Lang::JavaScript, 10),
     (b"(function(", Lang::JavaScript, 5),
     (b"===", Lang::JavaScript, 5),
     // `console.log(` (the JS call), not bare `console.` — the latter matches
