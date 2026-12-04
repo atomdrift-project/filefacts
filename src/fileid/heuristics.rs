@@ -462,6 +462,16 @@ fn scan_scores(data: &[u8]) -> Scores {
         {
             continue;
         }
+        // An AppleScript `on run` handler is a pair of whole tokens, not
+        // the tail of prose such as "anacron runs" or "on running".
+        if m == b"on run"
+            && (prev.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+                || rest
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_'))
+        {
+            continue;
+        }
         // "itself." contains `self.`, "Applet " contains `let `, and
         // "eval " contains `val `. A declaration sits on a token boundary;
         // `let ` followed by a function word is prose.
