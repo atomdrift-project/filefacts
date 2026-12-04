@@ -1809,6 +1809,41 @@ fn e_lfanew_inside_the_dos_header_names_no_new_header() {
     assert_ne!(content_type("blob", &inside), Some(FileType::Pe));
 }
 
+/// FSG puts the NT headers at 0x0c, inside the DOS header: still a PE when
+/// they describe one, but not a bare signature there.
+#[test]
+fn nt_headers_overlapping_the_dos_header_are_pe() {
+    let image = |machine: u16, magic: u16, sections: u16| {
+        let mut b = vec![0u8; 0x200];
+        b[..2].copy_from_slice(b"MZ");
+        b[0x0c..0x10].copy_from_slice(b"PE\0\0");
+        b[0x10..0x12].copy_from_slice(&machine.to_le_bytes());
+        b[0x12..0x14].copy_from_slice(&sections.to_le_bytes());
+        b[0x20..0x22].copy_from_slice(&0xe0u16.to_le_bytes());
+        b[0x22..0x24].copy_from_slice(&0x010fu16.to_le_bytes());
+        b[0x24..0x26].copy_from_slice(&magic.to_le_bytes());
+        // `e_lfanew` shares its bytes with the optional header.
+        b[0x3c..0x40].copy_from_slice(&0x0cu32.to_le_bytes());
+        b
+    };
+    assert_eq!(
+        content_type("a.exe", &image(0x014c, 0x010b, 2)),
+        Some(FileType::Pe)
+    );
+    assert_ne!(
+        content_type("a.exe", &image(0, 0x010b, 2)),
+        Some(FileType::Pe)
+    );
+    assert_ne!(
+        content_type("a.exe", &image(0x014c, 0x020b, 2)),
+        Some(FileType::Pe)
+    );
+    assert_ne!(
+        content_type("a.exe", &image(0x014c, 0x010b, 0)),
+        Some(FileType::Pe)
+    );
+}
+
 #[test]
 fn script_host_unterminated_script_tags_are_read_once() {
     // A `<script` whose `>` is far off, or absent, must not have the rest

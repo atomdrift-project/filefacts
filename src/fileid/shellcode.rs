@@ -15,6 +15,14 @@
 //!   (`D9 74 24 F4`), then `pop reg`: the saved FPU instruction pointer
 //!   lands on the stack top.
 //!
+//! x86-64 code needs no GetPC: it addresses its own data RIP-relative. What it
+//! cannot avoid is finding the Windows loader without an import table, and the
+//! one encoding for that is a fourth anchor, searched in the first
+//! [`PEB_WINDOW`] bytes rather than at the head:
+//!
+//! - **PEB read** — `mov r64, gs:[0x60]` (`65 48|4C 8B /r 25 60 00 00 00`,
+//!   ModRM selecting an absolute disp32), the start of every PEB walk.
+//!
 //! False-positive budget, for uniformly random bytes of length `L` (the worst
 //! realistic case: ciphertext and compressed data are what reach this stage):
 //!
@@ -23,6 +31,8 @@
 //! - jmp/call/pop: `1/256 · 1/2 · 1/256 · ≤130/2³² · ~1/32` ≈ 10⁻¹⁵.
 //! - FPU: the four-byte anchor alone is `29 / 2³²` ≈ 7·10⁻⁹ before the x87
 //!   and `pop` requirements.
+//! - PEB read: nine bytes with 16 accepted spellings, `16 / 2⁷²` per offset,
+//!   ≈ 3·10⁻¹⁵ over the whole window.
 //!
 //! Requiring a trailing `jmp reg` (common in SGN output) would buy little
 //! against those odds and would miss every encoder that does not end that way,
@@ -45,12 +55,22 @@ const FPU_POP_REACH: usize = 8;
 /// `fnstenv [esp-0Ch]`.
 const FNSTENV_ESP_M12: [u8; 4] = [0xD9, 0x74, 0x24, 0xF4];
 
-/// The GetPC idiom a blob opens with.
+/// Leading bytes searched for the PEB read. The resolver of a compiled
+/// stager sits with its code, ahead of any appended payload.
+const PEB_WINDOW: usize = 1 << 20;
+
+/// SIB `[disp32]` and the PEB's offset in the x86-64 TEB, which end
+/// `mov r64, gs:[0x60]`.
+const PEB_DISP32: [u8; 5] = [0x25, 0x60, 0x00, 0x00, 0x00];
+
+/// How a blob locates itself or the loader: a GetPC idiom at its head, or an
+/// x86-64 PEB read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GetPc {
     CallPop,
     JmpCallPop,
     FpuEnv,
+    PebGs,
 }
 
 impl GetPc {
@@ -59,6 +79,7 @@ impl GetPc {
             Self::CallPop => "call_pop",
             Self::JmpCallPop => "jmp_call_pop",
             Self::FpuEnv => "fpu_env",
+            Self::PebGs => "peb_gs",
         }
     }
 }
@@ -84,12 +105,13 @@ impl Arch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Shellcode {
     pub(crate) getpc: GetPc,
-    /// Offset of the `pop` that receives the address.
-    pub(crate) pop_offset: usize,
+    /// Offset of the `pop` that receives the address, or of the PEB read.
+    pub(crate) offset: usize,
     pub(crate) arch: Arch,
 }
 
-/// Recognise headerless x86 / x86-64 code by its opening GetPC idiom.
+/// Recognise headerless x86 / x86-64 code by its opening GetPC idiom or an
+/// x86-64 PEB read.
 pub(crate) fn detect(data: &[u8]) -> Option<Shellcode> {
     if data.len() < MIN_SIZE {
         return None;
@@ -97,6 +119,7 @@ pub(crate) fn detect(data: &[u8]) -> Option<Shellcode> {
     call_pop(data)
         .or_else(|| jmp_call_pop(data))
         .or_else(|| fpu_env(data))
+        .or_else(|| peb_gs(data))
 }
 
 /// `E8 rel32` at 0 onto an in-file `pop reg` with code after it.
@@ -109,7 +132,7 @@ fn call_pop(data: &[u8]) -> Option<Shellcode> {
     let rex = pop_at(data, target)?;
     Some(Shellcode {
         getpc: GetPc::CallPop,
-        pop_offset: target,
+        offset: target,
         arch: arch(data, rex, &[5, target]),
     })
 }
@@ -132,7 +155,7 @@ fn jmp_call_pop(data: &[u8]) -> Option<Shellcode> {
     let rex = pop_at(data, target)?;
     Some(Shellcode {
         getpc: GetPc::JmpCallPop,
-        pop_offset: target,
+        offset: target,
         arch: arch(data, rex, &[target]),
     })
 }
@@ -160,8 +183,28 @@ fn fpu_env(data: &[u8]) -> Option<Shellcode> {
             .position(|b| (0x58..=0x5F).contains(b))?;
     Some(Shellcode {
         getpc: GetPc::FpuEnv,
-        pop_offset: pop,
+        offset: pop,
         arch: Arch::X86,
+    })
+}
+
+/// `mov r64, gs:[0x60]` in the first [`PEB_WINDOW`] bytes: segment override,
+/// REX.W (optionally REX.R), `mov r64, r/m64`, and a ModRM with mod 00 and
+/// r/m 100 so the SIB `25` selects a bare disp32.
+fn peb_gs(data: &[u8]) -> Option<Shellcode> {
+    let window = data.get(..PEB_WINDOW).unwrap_or(data);
+    let offset = memchr::memmem::find_iter(window, &PEB_DISP32).find_map(|at| {
+        let start = at.checked_sub(4)?;
+        matches!(
+            window.get(start..at)?,
+            &[0x65, 0x48 | 0x4C, 0x8B, modrm] if modrm & 0xC7 == 0x04
+        )
+        .then_some(start)
+    })?;
+    Some(Shellcode {
+        getpc: GetPc::PebGs,
+        offset,
+        arch: Arch::X86_64,
     })
 }
 

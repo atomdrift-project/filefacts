@@ -1,12 +1,13 @@
 //! Headerless x86 / x86-64 shellcode facts.
 //!
-//! Identification already found the GetPC idiom (see `fileid::shellcode`);
-//! this records what it found:
+//! Identification already found the anchor (see `fileid::shellcode`); this
+//! records what it found:
 //!
-//! - value `shellcode.getpc` — `call_pop`, `jmp_call_pop` or `fpu_env`.
+//! - value `shellcode.getpc` — `call_pop`, `jmp_call_pop`, `fpu_env`, or
+//!   `peb_gs` for an x86-64 PEB read.
 //! - value `shellcode.arch` — `x86` or `x86_64`, a guess from REX prefixes.
 //! - metric `shellcode.getpc_offset` — offset of the `pop` that receives the
-//!   code's own address.
+//!   code's own address, or of the PEB read.
 //!
 //! Strings, entropy and the rest come from the shared generic pass.
 
@@ -27,7 +28,7 @@ pub(super) fn extract(bytes: &[u8], values: &mut Values, metrics: &mut Metrics) 
         value_key!("shellcode.arch"),
         serde_json::json!(sc.arch.label()),
     );
-    metrics.insert(metric!("shellcode.getpc_offset"), sc.pop_offset as f64);
+    metrics.insert(metric!("shellcode.getpc_offset"), sc.offset as f64);
 }
 
 #[cfg(test)]
