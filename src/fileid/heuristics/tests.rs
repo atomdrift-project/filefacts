@@ -553,6 +553,14 @@ end tell\n";
 }
 
 #[test]
+fn applescript_run_marker_requires_token_boundaries() {
+    let prose = b"Anacron runs transparently. The system keeps anacron running when on battery.\n";
+    assert_ne!(detect_from_content(prose), Some(FileType::AppleScript));
+    let handler = b"on run argv\n  return argv\nend run\n";
+    assert_eq!(Lang::AppleScript.score(&scan_scores(handler)), 5);
+}
+
+#[test]
 fn pacman_install_scriptlet() {
     // AUR `.install` scriptlet (the AUR/ALVR supply-chain delivery vector):
     // the pacman hook-function definitions must classify as Shell even with
