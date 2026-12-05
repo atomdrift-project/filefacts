@@ -109,6 +109,7 @@ mod rtf;
 mod rust_crate;
 pub(crate) mod scpt;
 mod sevenz;
+mod shell_payload;
 mod shellcode;
 pub(crate) mod source;
 mod source_meta;
@@ -709,6 +710,9 @@ pub(crate) fn extract(
             // against a sibling .SRCINFO.
             if file_type == FileType::Shell && ctx.basename == Some("PKGBUILD") {
                 pkgmeta::extract_pkgbuild(bytes, ctx.values, ctx.errors);
+            }
+            if file_type == FileType::Shell {
+                shell_payload::extract(bytes, ctx.values);
             }
             Ok(())
         }
