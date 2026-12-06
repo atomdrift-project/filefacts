@@ -455,6 +455,10 @@ fn source_alias_extensions() {
         Some(FileType::Swift)
     );
     assert_eq!(
+        detect_from_path(Path::new("stuxnet-detect.nse")),
+        Some(FileType::Lua)
+    );
+    assert_eq!(
         detect_from_path(Path::new("libSystem.B.tbd")),
         Some(FileType::Yaml)
     );

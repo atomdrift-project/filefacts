@@ -282,6 +282,21 @@ const PATTERNS: &[(&[u8], Lang, u8)] = &[
     // it is the one counted.
     (b"(function(...)", Lang::Lua, 10),
     (b"local function ", Lang::Lua, 10),
+    // Not-equal is `~=` only in Lua (Perl binds `=~`, C-family `!=`). Scored
+    // as support: Matlab and Octave spell it the same way.
+    (b" ~= ", Lang::Lua, 5),
+    // The rule an Nmap NSE script assigns to say when it runs. The names are
+    // Nmap's own and a script has exactly one of them at the start of a line.
+    (b"\nportrule = ", Lang::Lua, 10),
+    (b"\nhostrule = ", Lang::Lua, 10),
+    (b"\nprerule = ", Lang::Lua, 10),
+    (b"\npostrule = ", Lang::Lua, 10),
+    // A `local` declaration. It opens its line, assigns with a spaced `=`
+    // and names a plain identifier; the checks are in `scan_scores`, which
+    // keeps shell's `local x=1`, Perl's `local $x` and prose out. The longer
+    // `local function ` above is matched first. Support only: one declaration
+    // in front of prose says nothing, a file of them does.
+    (b"local ", Lang::Lua, 5),
     (b"]end ", Lang::Lua, 5),
     (b")end ", Lang::Lua, 5),
     // ── JavaScript ──
@@ -416,6 +431,11 @@ static SCANNER: LazyLock<AhoCorasick> = LazyLock::new(|| {
 /// Single-pass scan using Aho-Corasick. Returns per-language scores.
 fn scan_scores(data: &[u8]) -> Scores {
     let mut scores = Scores::default();
+    // `self.` is how Lua objects and Python methods both reach their fields.
+    // Nineteen of them in an NSE brute-force script outscored Lua's own
+    // tokens as Python; real Python also has `def`, `import` and the like,
+    // so the first hits say all `self.` can say.
+    let mut self_hits = 0u8;
 
     for mat in SCANNER.find_iter(data) {
         // The match, the byte before it and everything after it. The
@@ -523,6 +543,42 @@ fn scan_scores(data: &[u8]) -> Scores {
             {
                 continue;
             }
+        }
+        if m == b"self." {
+            self_hits = self_hits.saturating_add(1);
+            if self_hits > 2 {
+                continue;
+            }
+        }
+        let line_before = before.rsplit(|&b| b == b'\n').next().unwrap_or_default();
+        let opens_line = line_before.iter().all(|b| matches!(b, b' ' | b'\t'));
+        let rest_of_line = rest
+            .split(|&b| b == b'\n' || b == b'\r')
+            .next()
+            .unwrap_or(rest);
+        if m == b"local " {
+            let plain_name = rest
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_');
+            let spaced_assignment = rest_of_line.windows(3).any(|w| w == b" = ");
+            if !(opens_line && plain_name && spaced_assignment) {
+                continue;
+            }
+        }
+        // A line that is only `require("name")` -- no `;`, no assignment, no
+        // call chained on it -- is how Lua loads a library for its side
+        // effect (Nmap's NSE scripts open this way). JavaScript writes a
+        // CommonJS require as an assignment or ends it with `;`. Several of
+        // these once outscored a Lua file's own tokens as JavaScript.
+        if matches!(m, b"require(\"" | b"require('")
+            && opens_line
+            && matches!(rest_of_line.trim_ascii_end(), [.., b'"' | b'\'', b')'])
+            && !rest_of_line.contains(&b';')
+        {
+            if let Some(score) = scores.0.get_mut(Lang::Lua.idx()) {
+                *score = score.saturating_add(5);
+            }
+            continue;
         }
         let Some(&(_, lang, weight)) = PATTERNS.get(mat.pattern().as_usize()) else {
             continue;

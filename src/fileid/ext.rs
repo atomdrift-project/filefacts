@@ -570,7 +570,10 @@ fn detect_from_extension(path: &Path) -> Option<Claim> {
         // Microsoft Interface Definition Language is C-like source; treating it as C
         // enables source facts even when content heuristics do not recognize MIDL syntax.
         "idl" => FileType::C,
-        "lua" => FileType::Lua,
+        // An Nmap Scripting Engine script is Lua. Typed by content, a file
+        // whose only imports are parenthesized `require("msrpc")` calls came
+        // out JavaScript, and scan followed them as npm packages.
+        "lua" | "nse" => FileType::Lua,
         "cs" => FileType::CSharp,
         // A `.swiftinterface` is a module's public Swift, as text; typed by
         // content it came out JavaScript or Python, grammar errors and all.

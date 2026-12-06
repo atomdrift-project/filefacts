@@ -91,7 +91,7 @@ fn languages_round_trip_through_file_types() {
 /// to call.
 #[test]
 fn saturated_scores_are_compared_without_overflow() {
-    let data = b"self.;cd /;".repeat(SCAN_LIMIT / 11);
+    let data = b"exec(;cd /;".repeat(SCAN_LIMIT / 11);
     let scores = scan_scores(&data);
     assert!(Lang::Python.score(&scores) > 655 && Lang::Shell.score(&scores) > 655);
     assert_eq!(detect_from_content(&data), None);
@@ -250,6 +250,34 @@ fn minified_obfuscated_lua() {
     assert_eq!(detect_from_content(data), Some(FileType::Lua));
     let data = b"local function f(a) return a end\nlocal function g(b) return f(b) end\n";
     assert_eq!(detect_from_content(data), Some(FileType::Lua));
+}
+
+/// An Nmap NSE script, named by nothing: bare parenthesized `require` lines
+/// then `local` declarations. The requires used to score it as JavaScript.
+#[test]
+fn bare_requires_and_locals_are_lua() {
+    let data = b"description = [[x]]\ncategories = {\"discovery\"}\n\nrequire(\"msrpc\")\nrequire(\"smb\")\nrequire(\"stdnse\")\n\nlocal PATHS = {\"a\", \"b\"}\nlocal VERSION = 0x01\n\naction = function(host)\n\tlocal status, result\n\tif result ~= nil then return nil end\nend\n";
+    assert_eq!(detect_from_content(data), Some(FileType::Lua));
+}
+
+#[test]
+fn nse_rule_assignment_is_lua() {
+    let data = b"description = [[\nPerforms brute force password auditing.\n]]\n\nauthor = \"x\"\n\nportrule = shortport.port_or_service(21, \"ftp\")\n";
+    assert_eq!(detect_from_content(data), Some(FileType::Lua));
+}
+
+#[test]
+fn commonjs_requires_are_not_lua() {
+    let data = b"const fs = require(\"fs\");\nrequire(\"dotenv\").config();\nrequire(\"./polyfill\");\nlet x = 1;\nmodule.exports = x;\n";
+    assert_eq!(detect_from_content(data), Some(FileType::JavaScript));
+}
+
+#[test]
+fn shell_and_perl_local_are_not_lua() {
+    let data = b"#!/bin/bash\nf() {\n  local x=1\n  local y=2\n  echo $x $y\n}\nf\n";
+    assert_ne!(detect_from_content(data), Some(FileType::Lua));
+    let data = b"use strict;\nuse warnings;\nlocal $_ = 1;\nlocal $x = 2;\nmy $y = 3;\n";
+    assert_eq!(detect_from_content(data), Some(FileType::Perl));
 }
 
 #[test]
