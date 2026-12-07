@@ -111,6 +111,25 @@ fn shell_heuristic() {
 }
 
 #[test]
+fn shebangless_command_list_is_shell() {
+    let data = b"rm -rf /etc/init.d/DbSecuritySpt\nrm -rf /usr/bin/.sshd\n\
+chattr -ia /etc/crontab\nsed -i '$d' /etc/crontab\npkill -f /tmp/linux\n";
+    assert_eq!(detect_from_content(data), Some(FileType::Shell));
+    // Long enough for the prose guard: command lines carry almost no code
+    // punctuation, but their option flags mark them as code.
+    let mut long = Vec::new();
+    for i in 0..40 {
+        long.extend(format!("rm -rf /etc/rc.d/rc{i}.d/S97DbSecuritySpt\n").bytes());
+    }
+    long.extend(b"pkill -f /usr/bin/.sshd\nchattr -ia /etc/crontab\n");
+    assert!(long.len() >= PROSE_GUARD_MIN_BYTES);
+    assert_eq!(detect_from_content(&long), Some(FileType::Shell));
+    // One quoted command in prose is not a script.
+    let prose = b"To reset the cache, run the command below.\nrm -rf /tmp/cache\nThen restart the service and check the logs again.\n";
+    assert_ne!(detect_from_content(prose), Some(FileType::Shell));
+}
+
+#[test]
 fn shell_eval_concatenates_quoted_fragments() {
     let prefix = b"a='prin';b='tf';c=' ';d='t';e='e';f='s';g='t';h='\\n'\n";
     for operand in [

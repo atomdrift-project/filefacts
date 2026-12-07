@@ -159,6 +159,13 @@ const PATTERNS: &[(&[u8], Lang, u8)] = &[
     (b"nohup ", Lang::Shell, 5),
     (b"| bash", Lang::Shell, 5),
     (b"| sh\n", Lang::Shell, 5),
+    // Shebang-less cleanup scripts are nothing but command lines: a run of
+    // `rm -rf /path`, `pkill -f` and `chattr -i` read top to bottom by `sh`.
+    // Anchored at a line start so prose and code strings quoting one command
+    // do not score; each needs a second hit to name the file.
+    (b"\nrm -rf /", Lang::Shell, 5),
+    (b"\npkill -", Lang::Shell, 5),
+    (b"\nchattr -", Lang::Shell, 5),
     // pacman/AUR `.install` scriptlet hook functions. These are shell function
     // definitions (`name() {`) with names reserved by pacman's install-scriptlet
     // convention, so the `() {` definition form keyed to a pacman hook name is

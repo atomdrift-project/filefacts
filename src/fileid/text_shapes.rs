@@ -600,7 +600,7 @@ pub(super) fn looks_like_prose(head: &[u8]) -> bool {
             continue;
         }
         lines += 1;
-        if line.iter().any(|&b| is_code_punct(b)) {
+        if line.iter().any(|&b| is_code_punct(b)) || is_command_line(line) {
             code_lines += 1;
         }
     }
@@ -608,6 +608,21 @@ pub(super) fn looks_like_prose(head: &[u8]) -> bool {
         return false;
     }
     punct * 100 < head.len() && code_lines * 100 < lines * 15
+}
+
+/// A line that opens with a lowercase command word and a short option:
+/// `rm -rf /tmp/x`, `pkill -f name`. A shebang-less script made of such
+/// lines carries almost no code punctuation, but prose never puts an option
+/// flag directly after its first word.
+fn is_command_line(line: &[u8]) -> bool {
+    let line = line.trim_ascii_start();
+    let word = line
+        .iter()
+        .take_while(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+        .count();
+    word > 0
+        && line.first().is_some_and(u8::is_ascii_lowercase)
+        && matches!(line.get(word..word + 3), Some([b' ', b'-', f]) if f.is_ascii_alphabetic())
 }
 
 /// A conservative sectioned key/value document, such as an extensionless
