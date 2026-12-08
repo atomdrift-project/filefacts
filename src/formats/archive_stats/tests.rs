@@ -305,6 +305,8 @@ fn managed_package_executables_have_expected_locations() {
         "docs/invoice.pdf.exe",
         "tools/invoice.pdf.exe",
         "lib/../../payload.dll",
+        "lib/../../payload.so",
+        "lib/invoice.pdf.so",
         "photos/PhotoViewer.dll",
         "adlib/Library.dll",
         "ribbon/Tool.exe",

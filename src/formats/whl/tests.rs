@@ -12,7 +12,7 @@ fn run_with_errors(bytes: &[u8]) -> (Values, Metrics, Errors) {
     let mut m = Metrics::new();
     let mut e = Errors::new();
     if let Some(mut zip) = crate::formats::testutil::open_zip(bytes) {
-        extract_from_archive(&mut zip, &mut v, &mut m, &mut e);
+        extract_from_archive(&mut zip, &[], &mut v, &mut m, &mut e);
     }
     (v, m, e)
 }
@@ -401,4 +401,58 @@ fn outer_filename_facts_disagree_with_inner_dist_info() {
         v.get("whl.distribution").and_then(|x| x.as_str()),
         Some("realpkg")
     );
+}
+
+#[test]
+fn wheel_native_extensions_are_not_misplaced_executables() {
+    let whl = stored_zip(&[
+        ("xgemm/__init__.py", b""),
+        (
+            "xgemm/backends/nvidia/sm120/xgemm_sm120_fp32.cpython-311-x86_64-linux-gnu.so",
+            b"\x7fELF",
+        ),
+        ("xgemm/_helper.abi3.so", b"\x7fELF"),
+        ("xgemm/.dylibs/libfoo.dylib", b"\xfe\xed\xfa\xce"),
+        ("xgemm.libs/libcublas.dll", b"MZ"),
+        ("xgemm/lib/c10.dll", b"MZ"),
+        ("xgemm-0.3.2.dist-info/METADATA", b"Name: xgemm\n"),
+        ("xgemm-0.3.2.dist-info/WHEEL", b"Wheel-Version: 1.0\n"),
+        ("xgemm-0.3.2.dist-info/RECORD", b""),
+    ]);
+    let parsed = crate::OpenOptions::new()
+        .path(std::path::Path::new(
+            "/tmp/xgemm-0.3.2-cp311-cp311-manylinux_2_34_x86_64.whl",
+        ))
+        .open(&whl);
+    let m = parsed.metrics();
+    assert_eq!(m.get("archive.executable_count"), Some(5.0));
+    assert_eq!(m.get("archive.misplaced_executable_count"), Some(0.0));
+}
+
+#[test]
+fn wheel_suspicious_executable_placements_stay_misplaced() {
+    let whl = stored_zip(&[
+        ("pkg/__init__.py", b""),
+        ("pkg/_legit.cpython-311-x86_64-linux-gnu.so", b"\x7fELF"),
+        // Executable hidden inside dist-info metadata directory.
+        ("pkg-1.0.0.dist-info/hidden.so", b"\x7fELF"),
+        // Double-extension disguise.
+        ("pkg/invoice.pdf.so", b"\x7fELF"),
+        // Path traversal.
+        ("../escape.so", b"\x7fELF"),
+        // Stray Windows EXE and unbundled DLL.
+        ("pkg/dropper.exe", b"MZ"),
+        ("pkg/trojan.dll", b"MZ"),
+        ("pkg-1.0.0.dist-info/METADATA", b"Name: pkg\n"),
+        ("pkg-1.0.0.dist-info/WHEEL", b"Wheel-Version: 1.0\n"),
+        ("pkg-1.0.0.dist-info/RECORD", b""),
+    ]);
+    let parsed = crate::OpenOptions::new()
+        .path(std::path::Path::new(
+            "/tmp/pkg-1.0.0-cp311-cp311-manylinux_2_34_x86_64.whl",
+        ))
+        .open(&whl);
+    let m = parsed.metrics();
+    assert_eq!(m.get("archive.executable_count"), Some(6.0));
+    assert_eq!(m.get("archive.misplaced_executable_count"), Some(5.0));
 }

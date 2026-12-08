@@ -31,10 +31,11 @@ use serde_json::Value as JsonValue;
 use std::io::{Read, Seek};
 
 use super::bounded::{Limits, MAX_MANIFEST_BYTES, MemberFailure};
-use crate::output::{Errors, Metrics, Stage, Values};
+use crate::output::{ArchiveMember, EntryType, Errors, Metrics, Stage, Values};
 
 pub(super) fn extract_from_archive<R: Read + Seek>(
     zip: &mut ::zip::ZipArchive<R>,
+    archive_members: &[ArchiveMember],
     values: &mut Values,
     metrics: &mut Metrics,
     errors: &mut Errors,
@@ -182,6 +183,64 @@ pub(super) fn extract_from_archive<R: Read + Seek>(
             value_key!("whl.top_level_packages"),
             JsonValue::Array(packages),
         );
+    }
+
+    // Refine `archive.misplaced_executable_count` for valid PEP 427 wheels.
+    // The generic archive classifier flags any `.so`/`.dylib` outside `lib/`
+    // and any `.dll` outside NuGet/bin directories, which marks every Linux
+    // or macOS binary wheel extension as misplaced.
+    if metrics.get("archive.misplaced_executable_count").is_some() {
+        let misplaced = archive_members
+            .iter()
+            .filter(|m| m.entry_type != EntryType::Directory)
+            .filter(|m| is_misplaced_wheel_executable(&m.path))
+            .count();
+        metrics.insert(
+            metric!("archive.misplaced_executable_count"),
+            misplaced as f64,
+        );
+    }
+}
+
+/// Whether a non-directory member path in a PEP 427 wheel is a misplaced
+/// executable.
+///
+/// Python wheels place compiled extensions (`.so`, `.dylib`) directly inside
+/// package trees, `.libs/` or `.dylibs/` bundles, or `<dist>.data/platlib/`,
+/// and Windows wheels bundle DLLs under `<pkg>.libs/` or `<pkg>/lib/`.
+/// Executables inside `*.dist-info/`, paths with traversal or double
+/// extensions, and stray `.exe`/`.bin`/`.elf`/`.dll` outside expected
+/// locations remain misplaced.
+fn is_misplaced_wheel_executable(path: &str) -> bool {
+    let class = super::archive_stats::classify_filename(path);
+    if !class.is_misplaced_executable {
+        return false;
+    }
+    if class.has_path_traversal || class.has_double_extension {
+        return true;
+    }
+    let first = path.split('/').next().unwrap_or(path);
+    if first.ends_with(".dist-info") {
+        return true;
+    }
+    let basename = path.rsplit('/').next().unwrap_or(path);
+    let ext = basename
+        .rsplit_once('.')
+        .map_or("", |(_, e)| e)
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "so" | "dylib" => false,
+        "dll" => {
+            let in_libs_dir = path.rsplit_once('/').is_some_and(|(dir, _)| {
+                dir.split('/').any(|part| {
+                    crate::bytes::ends_with_ci(part, ".libs")
+                        || part.eq_ignore_ascii_case("lib")
+                        || part.eq_ignore_ascii_case("lib64")
+                })
+            });
+            !in_libs_dir
+        }
+        _ => true,
     }
 }
 

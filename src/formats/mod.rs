@@ -403,7 +403,13 @@ pub(crate) fn extract(
         }),
         // The wheel-specific dist-info / RECORD layer.
         FileType::Whl => zip_package(bytes, ctx.reborrow(), |archive, ctx| {
-            whl::extract_from_archive(archive, ctx.values, ctx.metrics, ctx.errors);
+            whl::extract_from_archive(
+                archive,
+                ctx.archive_members,
+                ctx.values,
+                ctx.metrics,
+                ctx.errors,
+            );
         }),
         // Plain and Gentoo binpkg tars are uncompressed — walked in full.
         // Gentoo's nested `metadata.tar.*`/`image.tar.*` identity isn't cheap

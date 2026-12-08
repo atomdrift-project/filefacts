@@ -699,7 +699,7 @@ pub(super) fn classify_filename(path: &str) -> FilenameClass {
             .iter()
             .any(|p| path.starts_with(p));
         c.is_misplaced_executable = if is_unix_lib {
-            !in_lib
+            c.has_path_traversal || c.has_double_extension || !in_lib
         } else if is_pe {
             let lower_path = path.to_ascii_lowercase();
             let in_pe_package_dir = ["lib/", "ref/", "runtimes/", "tools/", "tasks/", "weaver/"]
