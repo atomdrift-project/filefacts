@@ -145,8 +145,39 @@ const PATTERNS: &[(&[u8], Lang, u8)] = &[
     (b"; then\r", Lang::Shell, 5),
     (b"; do\n", Lang::Shell, 5),
     (b"; do\r", Lang::Shell, 5),
+    // Compact one-line POSIX control terminators (`case ... ;; esac`,
+    // `for ...; do ...; done`, `if ...; then ...; fi`). Token-boundary gated
+    // in `scan_scores` so C labels (`; done:`) and minified identifiers
+    // (`;finally`, `;filter`) never score.
+    (b";esac", Lang::Shell, 5),
+    (b"; esac", Lang::Shell, 5),
+    (b";done", Lang::Shell, 5),
+    (b"; done", Lang::Shell, 5),
+    (b";fi", Lang::Shell, 5),
+    (b"; fi", Lang::Shell, 5),
+    (b"$(uname ", Lang::Shell, 5),
     (b" && curl ", Lang::Shell, 10),
     (b" && chmod +x ", Lang::Shell, 10),
+    (b" && chmod ", Lang::Shell, 5),
+    (b"&&chmod ", Lang::Shell, 5),
+    (b";chmod ", Lang::Shell, 5),
+    (b"&&curl ", Lang::Shell, 5),
+    (b"||curl ", Lang::Shell, 5),
+    (b"|| curl ", Lang::Shell, 5),
+    (b";curl ", Lang::Shell, 5),
+    (b" && wget ", Lang::Shell, 5),
+    (b"&&wget ", Lang::Shell, 5),
+    (b"||wget ", Lang::Shell, 5),
+    (b"|| wget ", Lang::Shell, 5),
+    (b";wget ", Lang::Shell, 5),
+    (b"||busybox ", Lang::Shell, 5),
+    (b"|| busybox ", Lang::Shell, 5),
+    (b"busybox wget ", Lang::Shell, 5),
+    (b"wget -qO ", Lang::Shell, 5),
+    (b"wget -O ", Lang::Shell, 5),
+    (b"curl -fsSL ", Lang::Shell, 5),
+    (b" && /", Lang::Shell, 5),
+    (b"&&/", Lang::Shell, 5),
     (b"cd $", Lang::Shell, 5),
     (b"curl -O http", Lang::Shell, 5),
     // Shell's own control syntax and path idioms: supporting weight, so prose
@@ -454,6 +485,20 @@ fn scan_scores(data: &[u8]) -> Scores {
             continue;
         };
         let prev = before.last().copied();
+        // Compact POSIX shell terminators (`;esac`, `;done`, `;fi`) must end on
+        // a shell delimiter or EOF, never a C/JS label (`; done:`) or identifier
+        // prefix (`;finally`, `;filter`).
+        if matches!(
+            m,
+            b";esac" | b"; esac" | b";done" | b"; done" | b";fi" | b"; fi"
+        ) && !rest.first().is_none_or(|b| {
+            matches!(
+                b,
+                b';' | b'\n' | b'\r' | b' ' | b'\t' | b'&' | b'|' | b'}' | b')'
+            )
+        }) {
+            continue;
+        }
         // `===` (JS strict-equality) must not score when it is part of a
         // longer run of '=' — e.g. "=========" separator lines or reST/
         // Markdown header rules.
