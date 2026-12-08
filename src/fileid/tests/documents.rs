@@ -685,3 +685,50 @@ fn python_namespace_dict_colon_is_not_a_make_target() {
     let source = b"import socket\ntry:\n\tpass\nexcept:\n\tpass\nexec(code,{\"stream\":stream})\n";
     assert_detect("stage.py", source, FileType::Python);
 }
+
+#[test]
+fn icalendar_is_identified_by_magic_and_extension() {
+    let ics = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//example//EN\r\nBEGIN:VEVENT\r\nSUMMARY:Sync\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    for path in ["invite.ics", "invite.vcs", "published_feed", "cal.txt"] {
+        let det = detect(Path::new(path), ics).expect("iCalendar magic");
+        assert_eq!(det.file_type, FileType::Ics, "{path}");
+        assert_eq!(det.source, DetectionSource::Magic, "{path}");
+    }
+    assert_detect("empty.ics", b"placeholder\n", FileType::Ics);
+    assert_detect("legacy.vcs", b"placeholder\n", FileType::Ics);
+
+    // Ordinary prose mentioning BEGIN:VCALENDAR inline must remain Text.
+    let prose = b"Note: iCalendar files open with BEGIN:VCALENDAR and end with END:VCALENDAR.\n";
+    assert_detect("notes.txt", prose, FileType::Text);
+}
+
+#[test]
+fn vcard_is_identified_by_magic_and_extension() {
+    let vcf = b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Alice Example\r\nNOTE:hello\r\nEND:VCARD\r\n";
+    for path in ["contact.vcf", "contact.vcard", "contact_feed", "card.txt"] {
+        let det = detect(Path::new(path), vcf).expect("vCard magic");
+        assert_eq!(det.file_type, FileType::Vcf, "{path}");
+        assert_eq!(det.source, DetectionSource::Magic, "{path}");
+    }
+    assert_detect("empty.vcf", b"placeholder\n", FileType::Vcf);
+    assert_detect("empty.vcard", b"placeholder\n", FileType::Vcf);
+
+    // Ordinary prose mentioning BEGIN:VCARD inline must remain Text.
+    let prose = b"Note: vCard files open with BEGIN:VCARD and end with END:VCARD.\n";
+    assert_detect("notes.txt", prose, FileType::Text);
+}
+
+#[test]
+fn apple_plist_carrier_extensions_map_to_plist() {
+    let xml_plist = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>URL</key><string>https://example.invalid</string></dict></plist>\n";
+    for name in [
+        "profile.mobileconfig",
+        "link.webloc",
+        "share.inetloc",
+        "shortcut.fileloc",
+        "launch.terminal",
+    ] {
+        assert_detect(name, xml_plist, FileType::Plist);
+        assert_ext(name, FileType::Plist);
+    }
+}

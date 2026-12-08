@@ -242,7 +242,10 @@ pub fn has_embedded_executable(bytes: &[u8]) -> bool {
     !formats::embedded::scan(bytes).is_empty()
 }
 pub use error::Error;
-pub use fileid::{ArchiveFormat, Compression, Container, FileId, FileType, Group, container_of};
+pub use fileid::{
+    ArchiveFormat, Compression, Container, FileId, FileType, Group, PayloadTransform, XorPayload,
+    container_of, detect_encoded_payload,
+};
 pub use output::EntryType;
 pub use output::{
     ArchiveCompression, ArchiveMember, ArchiveOffsets, ArchiveOwnership, Arg, ArgShape, Claim,
@@ -827,6 +830,7 @@ fn run_extraction(
     let extension_mismatch = fileid.extension_mismatch();
     let mismatch_transition = fileid.extension_mismatch_transition();
     let xor_pe_key = fileid.xor_pe_key();
+    let xor_payload = fileid.xor_payload();
     let mut values = Values::new();
     let mut strings = output::Strings::new();
     let mut metrics = Metrics::new();
@@ -909,6 +913,7 @@ fn run_extraction(
                 image_end: &mut image_end,
                 basename,
                 xor_pe_key,
+                xor_payload,
             },
         )
     });

@@ -544,6 +544,8 @@ fn detect_from_extension(path: &Path) -> Option<Claim> {
         // `.cls` is also a Visual Basic class module, so it is not mapped here.
         "tex" | "sty" | "ltx" | "dtx" => FileType::Tex,
         "ps" | "eps" | "epsf" => FileType::PostScript,
+        "ics" | "vcs" => FileType::Ics,
+        "vcf" | "vcard" => FileType::Vcf,
         "com" => FileType::DosCom,
         "mrc" => FileType::Mirc,
         "ircii" => FileType::IrcII,
@@ -609,7 +611,9 @@ fn detect_from_extension(path: &Path) -> Option<Claim> {
         // also reads). An SDK holds thousands of them.
         "yaml" | "yml" | "tbd" => FileType::Yaml,
         "gyp" | "gypi" => FileType::Gyp,
-        "plist" | "resx" => FileType::Plist,
+        "plist" | "resx" | "mobileconfig" | "webloc" | "inetloc" | "fileloc" | "terminal" => {
+            FileType::Plist
+        }
         "nib" => FileType::Nib,
         "pbxproj" => FileType::Pbxproj,
         "cmake" => FileType::Cmake,

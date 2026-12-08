@@ -147,6 +147,16 @@ fn xor_encoded_pe_emits_key_facts() {
             parsed.values().get("xor.pe_key"),
             Some(&serde_json::json!("0f1e2d3c"))
         );
+        assert_eq!(parsed.metrics().get("xor.has_embedded_payload"), Some(1.0));
+        assert_eq!(parsed.metrics().get("xor.key_length"), Some(4.0));
+        assert_eq!(
+            parsed.values().get("xor.key"),
+            Some(&serde_json::json!("0f1e2d3c"))
+        );
+        assert_eq!(
+            parsed.values().get("xor.payload_type"),
+            Some(&serde_json::json!("pe"))
+        );
     }
 
     let plain = crate::OpenOptions::new()

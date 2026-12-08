@@ -641,5 +641,173 @@ pub(super) fn data_directory_anomalies(
     );
 }
 
+/// Ratio between on-disk section sizes and the optional header's declared
+/// `SizeOfCode` / `SizeOfInitializedData`.
+///
+/// Linkers compute both header fields from the section table; a post-link
+/// trojanizer or bloat tool that grows `.text` or `.data` without updating the
+/// optional header leaves a large ratio (>10× on bloated data sections).
+pub(super) fn header_section_drift(pe: &PE<'_>, metrics: &mut Metrics) {
+    use goblin::pe::section_table::{IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA};
+    let Some(opt) = pe.header.optional_header.as_ref() else {
+        return;
+    };
+    let declared_code = opt.standard_fields.size_of_code;
+    let declared_init = opt.standard_fields.size_of_initialized_data;
+
+    let mut actual_code = 0_u64;
+    let mut actual_init = 0_u64;
+    for sec in &pe.sections {
+        let raw = u64::from(sec.size_of_raw_data);
+        if sec.characteristics & IMAGE_SCN_CNT_CODE != 0 {
+            actual_code = actual_code.saturating_add(raw);
+        }
+        if sec.characteristics & IMAGE_SCN_CNT_INITIALIZED_DATA != 0 {
+            actual_init = actual_init.saturating_add(raw);
+        }
+    }
+    if declared_code > 0 && actual_code > 0 {
+        metrics.insert(
+            metric!("pe.code_size_header_ratio"),
+            actual_code as f64 / declared_code as f64,
+        );
+    }
+    if declared_init > 0 && actual_init > 0 {
+        metrics.insert(
+            metric!("pe.init_data_size_header_ratio"),
+            actual_init as f64 / declared_init as f64,
+        );
+    }
+}
+
+/// On x86-64 PEs that carry a valid `.pdata` exception table, verify whether
+/// the entry point and its first direct tail branch land at registered
+/// `RUNTIME_FUNCTION` boundaries.
+///
+/// MSVC/Clang x64 executables register every non-leaf function in `.pdata` and
+/// start with a short CRT entry thunk (`__security_init_cookie` + tail `jmp` to
+/// `__scrt_common_main_seh`, which is itself a registered `.pdata` start).
+/// Code-cave trojanizers frequently redirect that tail jump into an overwritten
+/// mid-function cave that is not a `.pdata` function start.
+pub(super) fn pdata_entry_integrity(
+    pe: &PE<'_>,
+    bytes: &[u8],
+    values: &mut Values,
+    metrics: &mut Metrics,
+) {
+    use goblin::pe::header::COFF_MACHINE_X86_64;
+    use iced_x86::{Decoder, DecoderOptions, FlowControl, OpKind};
+
+    const MAX_PDATA_ENTRIES: usize = 65_536;
+    const MIN_PDATA_ENTRIES: usize = 4;
+    const MAX_EP_DECODE_BYTES: usize = 96;
+    const MAX_EP_INSNS: usize = 16;
+
+    if pe.is_lib || pe.header.coff_header.machine != COFF_MACHINE_X86_64 {
+        return;
+    }
+    let Some(opt) = pe.header.optional_header.as_ref() else {
+        return;
+    };
+    let ep_rva = opt.standard_fields.address_of_entry_point;
+    if ep_rva == 0 {
+        return;
+    }
+    let Some(exc_dir) = opt.data_directories.get_exception_table() else {
+        return;
+    };
+    if exc_dir.virtual_address == 0 || exc_dir.size < 12 || exc_dir.size % 12 != 0 {
+        return;
+    }
+    let Some(pdata_off) = layout::rva_to_file_offset(pe, exc_dir.virtual_address) else {
+        return;
+    };
+    let pdata_len = sat_usize(exc_dir.size).min(MAX_PDATA_ENTRIES * 12);
+    let Some(pdata_bytes) = bytes
+        .get(pdata_off..)
+        .and_then(|s| s.get(..pdata_len.min(s.len())))
+    else {
+        return;
+    };
+
+    let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(pdata_bytes.len() / 12);
+    for chunk in pdata_bytes.as_chunks::<12>().0 {
+        let Some(begin) = u32_le(chunk, 0) else {
+            continue;
+        };
+        let Some(end) = u32_le(chunk, 4) else {
+            continue;
+        };
+        if begin != 0 && end > begin {
+            ranges.push((begin, end));
+        }
+    }
+    if ranges.len() < MIN_PDATA_ENTRIES {
+        return;
+    }
+    ranges.sort_unstable();
+
+    let in_pdata = |rva: u32| -> bool {
+        let idx = ranges.partition_point(|&(b, _)| b <= rva);
+        idx > 0
+            && ranges
+                .get(idx - 1)
+                .is_some_and(|&(b, e)| rva >= b && rva < e)
+    };
+    let is_pdata_start =
+        |rva: u32| -> bool { ranges.binary_search_by_key(&rva, |&(b, _)| b).is_ok() };
+
+    if !in_pdata(ep_rva) {
+        metrics.insert(metric!("pe.entry_point_outside_pdata"), 1.0);
+        values.insert_key(
+            value_key!("pe.entry_point_outside_pdata"),
+            JsonValue::Bool(true),
+        );
+    }
+
+    let Some(ep_off) = layout::rva_to_file_offset(pe, ep_rva) else {
+        return;
+    };
+    let Some(ep_slice) = bytes
+        .get(ep_off..)
+        .and_then(|s| s.get(..MAX_EP_DECODE_BYTES.min(s.len())))
+    else {
+        return;
+    };
+    let entry_va = pe.image_base.saturating_add(u64::from(ep_rva));
+    let mut decoder = Decoder::with_ip(64, ep_slice, entry_va, DecoderOptions::NONE);
+    let mut insn_count = 0_usize;
+    while decoder.can_decode() && insn_count < MAX_EP_INSNS {
+        let inst = decoder.decode();
+        insn_count += 1;
+        if inst.is_invalid() {
+            break;
+        }
+        if inst.flow_control() == FlowControl::UnconditionalBranch
+            && inst.op0_kind() == OpKind::NearBranch64
+        {
+            let target_va = inst.near_branch64();
+            if let Some(target_rva) = target_va
+                .checked_sub(pe.image_base)
+                .and_then(|r| u32::try_from(r).ok())
+                && !is_pdata_start(target_rva)
+            {
+                metrics.insert(metric!("pe.entry_branch_outside_pdata"), 1.0);
+                values.insert_key(
+                    value_key!("pe.entry_branch_outside_pdata"),
+                    JsonValue::Bool(true),
+                );
+            }
+            break;
+        }
+        if matches!(
+            inst.flow_control(),
+            FlowControl::Return | FlowControl::IndirectBranch | FlowControl::Exception
+        ) {
+            break;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

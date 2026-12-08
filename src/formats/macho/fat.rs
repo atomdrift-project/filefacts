@@ -164,9 +164,83 @@ pub(super) fn analyse(
     }
     out.metrics
         .insert(metric!("macho.slice_count"), slices.len() as f64);
+    emit_slice_asymmetry_metrics(&slices, out.metrics);
     out.values
         .insert_key(value_key!("macho.slices"), JsonValue::Array(slices));
     analysed_out
+}
+
+/// Compare parsed architecture slices of a universal Mach-O to surface
+/// asymmetric decoy slices (e.g. a tiny signed/ad-hoc stub paired with a
+/// much larger or differently-signed payload slice). O(slices); skipped on
+/// single-slice files.
+fn emit_slice_asymmetry_metrics(slices: &[JsonValue], metrics: &mut Metrics) {
+    if slices.len() < 2 {
+        return;
+    }
+    let mut min_size = u64::MAX;
+    let mut max_size = 0u64;
+    let mut min_imports = u64::MAX;
+    let mut max_imports = 0u64;
+    let mut first_sig: Option<(bool, bool, Option<&str>)> = None;
+    let mut sig_mismatch = false;
+    let mut first_entitlements: Option<Vec<&str>> = None;
+    let mut ent_mismatch = false;
+
+    for slice in slices {
+        if let Some(sz) = slice.get("file_size").and_then(JsonValue::as_u64) {
+            min_size = min_size.min(sz);
+            max_size = max_size.max(sz);
+        }
+        if let Some(ic) = slice.get("import_count").and_then(JsonValue::as_u64) {
+            min_imports = min_imports.min(ic);
+            max_imports = max_imports.max(ic);
+        }
+        let cs = slice.get("code_signature");
+        let sig_tuple = (
+            cs.is_some(),
+            cs.and_then(|c| c.get("ad_hoc"))
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            cs.and_then(|c| c.get("team_id"))
+                .and_then(JsonValue::as_str),
+        );
+        match first_sig {
+            None => first_sig = Some(sig_tuple),
+            Some(prev) if prev != sig_tuple => sig_mismatch = true,
+            _ => {}
+        }
+        let mut ent_keys: Vec<&str> = cs
+            .and_then(|c| c.get("entitlements"))
+            .and_then(JsonValue::as_object)
+            .map(|m| m.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        ent_keys.sort_unstable();
+        match &first_entitlements {
+            None => first_entitlements = Some(ent_keys),
+            Some(prev) if *prev != ent_keys => ent_mismatch = true,
+            _ => {}
+        }
+    }
+
+    if min_size > 0 && min_size < u64::MAX {
+        metrics.insert(
+            metric!("macho.fat_slice_size_ratio"),
+            max_size as f64 / min_size as f64,
+        );
+    }
+    if max_imports > 0 && min_imports < u64::MAX {
+        metrics.insert(
+            metric!("macho.fat_slice_import_ratio"),
+            max_imports as f64 / min_imports.max(1) as f64,
+        );
+    }
+    if sig_mismatch {
+        metrics.insert(metric!("macho.fat_slice_signature_mismatch"), 1.0);
+    }
+    if ent_mismatch {
+        metrics.insert(metric!("macho.fat_slice_entitlement_mismatch"), 1.0);
+    }
 }
 
 /// How strongly a slice is preferred as the primary, by the instruction set

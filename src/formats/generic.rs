@@ -65,5 +65,33 @@ pub(super) fn extract_xor_pe(
     );
 }
 
+/// Record the key and target format of any payload hidden under a repeating
+/// XOR key (PE, ELF, Mach-O, archive, or script; see [`crate::FileId::xor_payload`]).
+///
+/// - `xor.has_embedded_payload` — 1 when the file decodes to a recognized payload.
+/// - `xor.key_length` — the key's minimal period in bytes.
+/// - value `xor.key` — the key as lowercase hex, aligned to offset 0.
+/// - value `xor.payload_type` — canonical [`crate::FileType`] label (e.g. `"elf"`, `"pe"`, `"shell"`).
+pub(super) fn extract_xor_payload(
+    payload: crate::fileid::XorPayload,
+    values: &mut Values,
+    metrics: &mut Metrics,
+) {
+    metrics.insert(metric!("xor.has_embedded_payload"), 1.0);
+    metrics.insert(metric!("xor.key_length"), payload.period() as f64);
+    values.insert_key(
+        value_key!("xor.key"),
+        serde_json::Value::String(super::common::hex_encode(payload.bytes())),
+    );
+    values.insert_key(
+        value_key!("xor.payload_type"),
+        serde_json::Value::String(payload.file_type().label().to_string()),
+    );
+    values.insert_key(
+        value_key!("xor.transform"),
+        serde_json::Value::String(payload.transform().label().to_string()),
+    );
+}
+
 #[cfg(test)]
 mod tests;

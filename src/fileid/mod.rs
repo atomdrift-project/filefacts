@@ -68,6 +68,7 @@ mod sniff;
 mod text;
 mod text_shapes;
 mod torch;
+mod xor_recover;
 mod zip_probe;
 
 pub use container::{ArchiveFormat, Compression, Container, container_of};
@@ -75,6 +76,7 @@ pub use file_type::{FileType, Group};
 pub(crate) use magic::looks_like_obfuscated_rtf;
 pub use resolve::{declared_file_type, file_type, file_type_with};
 pub(crate) use torch::legacy_header as torch_protocol2_legacy_header;
+pub use xor_recover::{PayloadTransform, XorPayload, detect_encoded_payload};
 
 use std::path::Path;
 
@@ -110,6 +112,9 @@ pub struct FileId {
     pub(crate) ext_match: ExtensionMatch,
     /// The key of a PE under a repeating XOR key; see [`identify`].
     pub(crate) xor_pe_key: Option<RepeatingXorKey>,
+    /// Any repeating-XOR payload recovered during identification (PE, ELF,
+    /// Mach-O, archive, or script).
+    pub(crate) xor_payload: Option<XorPayload>,
 }
 
 impl Serialize for FileId {
@@ -143,7 +148,7 @@ impl FileId {
         // Detection runs many hand-written heuristics over untrusted bytes; a
         // panic in one must not take the caller down with it.
         let identified = crate::panic_guard::catch_infallible(|| identify(path, bytes)).ok();
-        let Some((detection, xor_pe_key)) = identified else {
+        let Some((detection, xor_pe_key, xor_payload)) = identified else {
             tracing::debug!(
                 target: "filefacts::fileid",
                 path = %path.display(),
@@ -163,12 +168,14 @@ impl FileId {
                 source: d.source,
                 ext_match: d.ext_match,
                 xor_pe_key,
+                xor_payload,
             },
             None => Self {
                 file_type: FileType::Unknown,
                 source: DetectionSource::Unidentified,
                 ext_match: ExtensionMatch::Consistent,
                 xor_pe_key: None,
+                xor_payload: None,
             },
         }
     }
@@ -192,6 +199,7 @@ impl FileId {
             source: DetectionSource::Forced,
             ext_match: ExtensionMatch::Consistent,
             xor_pe_key: None,
+            xor_payload: None,
         }
     }
 
@@ -206,6 +214,14 @@ impl FileId {
     #[must_use]
     pub fn xor_pe_key(&self) -> Option<RepeatingXorKey> {
         self.xor_pe_key
+    }
+
+    /// For opaque data that decodes under a repeating XOR key to any
+    /// recognized executable, archive, or script format, the recovered key
+    /// and target [`FileType`]. Recovered once, during identification.
+    #[must_use]
+    pub fn xor_payload(&self) -> Option<XorPayload> {
+        self.xor_payload
     }
 
     /// How the type was determined.
@@ -666,7 +682,14 @@ pub fn detect(path: &Path, data: &[u8]) -> Option<Detection> {
 /// recognised) and GIF-signature carriers are tried. A GIF header can front an
 /// encoded PE without changing its bytes; retain the carrier identity and
 /// expose the independently validated key.
-pub(crate) fn identify(path: &Path, data: &[u8]) -> (Option<Detection>, Option<RepeatingXorKey>) {
+pub(crate) fn identify(
+    path: &Path,
+    data: &[u8],
+) -> (
+    Option<Detection>,
+    Option<RepeatingXorKey>,
+    Option<XorPayload>,
+) {
     let sniff = Sniff::new(path, data);
     let known = detect_known(&sniff);
     // A PE whose loader-ignored magics were wiped reads as opaque data; its
@@ -687,39 +710,107 @@ pub(crate) fn identify(path: &Path, data: &[u8]) -> (Option<Detection>, Option<R
         return (
             Some(Detection::heuristic(&sniff, FileType::Pe).excuse_convention(&sniff)),
             None,
+            None,
         );
     }
-    let (detection, key) = match known {
-        Some(d) if matches!(d.file_type, FileType::Data | FileType::Gif) => {
-            (Some(d), recover_repeating_xor_pe(data))
+    let (detection, pe_key, xor_payload) = match known {
+        Some(d) if d.file_type == FileType::Gif => {
+            let pe_key = recover_repeating_xor_pe(data);
+            let payload = pe_key.and_then(XorPayload::from_pe_key);
+            (Some(d), pe_key, payload)
         }
-        Some(d) => (Some(d), None),
-        None => match recover_repeating_xor_pe(data) {
-            // An unrecognised extension (`.enc`) says nothing that opaque
-            // data contradicts.
-            Some(key) => (
-                Some(Detection::named(FileType::Data, DetectionSource::Heuristic)),
-                Some(key),
-            ),
-            // Nothing recognised the file. A DOS COM in a store that names
-            // files by hash has no `.com` to go on, and carved shellcode has
-            // no name at all; Unknown is not analyzed, so the program shape
-            // is the last word.
-            None => (
-                headerless_program(&sniff).map(|ft| Detection::heuristic(&sniff, ft)),
-                None,
-            ),
-        },
+        Some(d) if d.file_type == FileType::Data => {
+            if let Some(pe_key) = recover_repeating_xor_pe(data) {
+                (Some(d), Some(pe_key), XorPayload::from_pe_key(pe_key))
+            } else {
+                (Some(d), None, xor_recover::recover_generic(data))
+            }
+        }
+        // A heavily zero-padded ELF XORed with an ASCII key (e.g. `Jv42`) can
+        // read as mostly printable ASCII and trigger `text_document`; check
+        // exact 1..=8-byte ELF headers (~15 ns) before accepting bare Text.
+        // Also recover when a `.txt`-named file actually holds binary bytes
+        // (`binary_not_source`), or when an unknown-extension file landed in
+        // `named_text` with ASCII-only XOR gibberish (missing normal text
+        // whitespace). Normal `.txt` prose never enters generic XOR recovery.
+        Some(d) if d.file_type == FileType::Text => {
+            if let Some(payload) = xor_recover::recover_elf_direct(data) {
+                (
+                    Some(Detection::named(FileType::Data, DetectionSource::Heuristic)),
+                    None,
+                    Some(payload),
+                )
+            } else if sniff.binary_not_source() {
+                if let Some(pe_key) = recover_repeating_xor_pe(data) {
+                    (
+                        Some(Detection::named(FileType::Data, DetectionSource::Heuristic)),
+                        Some(pe_key),
+                        XorPayload::from_pe_key(pe_key),
+                    )
+                } else if let Some(payload) = xor_recover::recover_generic(data) {
+                    (
+                        Some(Detection::named(FileType::Data, DetectionSource::Heuristic)),
+                        None,
+                        Some(payload),
+                    )
+                } else {
+                    (Some(d), None, None)
+                }
+            } else if !xor_recover::has_normal_text_whitespace(data)
+                && let Some(payload) = xor_recover::recover_generic(data)
+            {
+                (
+                    Some(Detection::named(FileType::Data, DetectionSource::Heuristic)),
+                    None,
+                    Some(payload),
+                )
+            } else {
+                (Some(d), None, None)
+            }
+        }
+        Some(d) => (Some(d), None, None),
+        None => {
+            if let Some(pe_key) = recover_repeating_xor_pe(data) {
+                // An unrecognised extension (`.enc`) says nothing that opaque
+                // data contradicts.
+                (
+                    Some(Detection::named(FileType::Data, DetectionSource::Heuristic)),
+                    Some(pe_key),
+                    XorPayload::from_pe_key(pe_key),
+                )
+            } else if let Some(payload) = xor_recover::recover_generic(data) {
+                (
+                    Some(Detection::named(FileType::Data, DetectionSource::Heuristic)),
+                    None,
+                    Some(payload),
+                )
+            } else {
+                // Nothing recognised the file. A DOS COM in a store that names
+                // files by hash has no `.com` to go on, and carved shellcode has
+                // no name at all; Unknown is not analyzed, so the program shape
+                // is the last word.
+                (
+                    headerless_program(&sniff).map(|ft| Detection::heuristic(&sniff, ft)),
+                    None,
+                    None,
+                )
+            }
+        }
     };
-    if let Some(key) = key {
+    if let Some(payload) = xor_payload {
         tracing::debug!(
             target: "filefacts::fileid",
-            key_len = key.bytes().len(),
-            pe_offset = key.pe_offset(),
-            "repeating-XOR PE key recovered"
+            key_len = payload.period(),
+            offset = payload.offset(),
+            payload_type = payload.file_type().label(),
+            "repeating-XOR payload key recovered"
         );
     }
-    (detection.map(|d| d.excuse_convention(&sniff)), key)
+    (
+        detection.map(|d| d.excuse_convention(&sniff)),
+        pe_key,
+        xor_payload,
+    )
 }
 
 /// One identification rule: the verdict it reaches on the sniffed input, or

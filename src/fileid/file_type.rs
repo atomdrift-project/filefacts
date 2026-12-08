@@ -737,6 +737,10 @@ file_types! {
         Yara => "yara", Config, Named;
         /// PostScript or EPS (`.ps`, `.eps`).
         PostScript => "postscript", Documents, Named;
+        /// iCalendar / vCalendar schedule document (`.ics`, `.vcs`, `BEGIN:VCALENDAR`).
+        Ics => "ics", Documents, Named;
+        /// vCard contact card (`.vcf`, `.vcard`, `BEGIN:VCARD`).
+        Vcf => "vcf", Documents, Named;
         /// DOS COM executable. No header of its own; `INT 21h` (`CD 21`) is the syscall.
         DosCom => "dos_com", MachineCode, Named, BINARY;
         /// Headerless x86 / x86-64 position-independent code, recognised by the
@@ -884,6 +888,8 @@ impl FileType {
                 | Self::Tex
                 | Self::Yara
                 | Self::PostScript
+                | Self::Ics
+                | Self::Vcf
                 | Self::Mirc
                 | Self::IrcII
                 | Self::Markdown

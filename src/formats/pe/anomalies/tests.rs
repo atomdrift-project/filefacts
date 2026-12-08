@@ -173,3 +173,94 @@ fn prose_early_exit_matches_a_full_count() {
         }
     }
 }
+
+#[test]
+fn header_section_drift_detects_inflated_data_section() {
+    let (mut bytes, pe) = with_overlay(0);
+    let mut clean = crate::formats::Sinks::default();
+    crate::formats::pe::extract(&bytes, clean.ctx()).unwrap();
+    let base_ratio = clean
+        .metrics
+        .get("pe.init_data_size_header_ratio")
+        .expect("init_data_size_header_ratio");
+    assert!(
+        base_ratio < 5.0,
+        "clean fixture ratio should be modest, got {base_ratio}"
+    );
+
+    // Shrink OptionalHeader.SizeOfInitializedData (offset +8 inside optional header)
+    // without shrinking the sections themselves, simulating post-link data bloat.
+    let init_data_off = pe + 24 + 8;
+    bytes[init_data_off..init_data_off + 4].copy_from_slice(&0x100_u32.to_le_bytes());
+    let mut drifted = crate::formats::Sinks::default();
+    crate::formats::pe::extract(&bytes, drifted.ctx()).unwrap();
+    let drifted_ratio = drifted
+        .metrics
+        .get("pe.init_data_size_header_ratio")
+        .expect("drifted init_data_size_header_ratio");
+    assert!(
+        drifted_ratio > base_ratio * 5.0,
+        "expected inflated ratio after shrinking header field, got {drifted_ratio} vs {base_ratio}"
+    );
+}
+
+#[test]
+fn pdata_entry_integrity_flags_hijacked_entry_tail_jump_and_unregistered_ep() {
+    let (mut bytes, pe_off) = with_overlay(0);
+    let parsed = PE::parse(&bytes).expect("parse test.exe");
+    let ep_rva = parsed
+        .header
+        .optional_header
+        .as_ref()
+        .expect("opt")
+        .standard_fields
+        .address_of_entry_point;
+    let ep_file_off = layout::rva_to_file_offset(&parsed, ep_rva).expect("ep file offset");
+    // Place a 4-entry synthetic `.pdata` table at the start of the second section.
+    let pdata_sec = parsed.sections.get(1).expect("second section");
+    let pdata_rva = pdata_sec.virtual_address;
+    let pdata_off = pdata_sec.pointer_to_raw_data as usize;
+    let entries: [(u32, u32, u32); 4] = [
+        (ep_rva, ep_rva + 0x20, 0),
+        (ep_rva + 0x40, ep_rva + 0x80, 0),
+        (ep_rva + 0x80, ep_rva + 0xc0, 0),
+        (ep_rva + 0xc0, ep_rva + 0x100, 0),
+    ];
+    for (idx, (begin, end, unwind)) in entries.iter().enumerate() {
+        let off = pdata_off + idx * 12;
+        bytes[off..off + 4].copy_from_slice(&begin.to_le_bytes());
+        bytes[off + 4..off + 8].copy_from_slice(&end.to_le_bytes());
+        bytes[off + 8..off + 12].copy_from_slice(&unwind.to_le_bytes());
+    }
+    // Point Exception Table (PE32+ data directory 3) at our 48-byte table.
+    let exc_dir = pe_off + 24 + 112 + 3 * 8;
+    bytes[exc_dir..exc_dir + 4].copy_from_slice(&pdata_rva.to_le_bytes());
+    bytes[exc_dir + 4..exc_dir + 8].copy_from_slice(&48_u32.to_le_bytes());
+
+    // 1. Entry jumps cleanly to registered function start `ep_rva + 0x40` (rel32 = 0x3b).
+    bytes[ep_file_off..ep_file_off + 5].copy_from_slice(&[0xE9, 0x3B, 0x00, 0x00, 0x00]);
+    let mut clean = crate::formats::Sinks::default();
+    crate::formats::pe::extract(&bytes, clean.ctx()).unwrap();
+    assert_eq!(clean.metrics.get("pe.entry_point_outside_pdata"), None);
+    assert_eq!(clean.metrics.get("pe.entry_branch_outside_pdata"), None);
+
+    // 2. Entry tail jump redirected mid-function (`ep_rva + 0x50`, rel32 = 0x4b).
+    bytes[ep_file_off..ep_file_off + 5].copy_from_slice(&[0xE9, 0x4B, 0x00, 0x00, 0x00]);
+    let mut hijacked = crate::formats::Sinks::default();
+    crate::formats::pe::extract(&bytes, hijacked.ctx()).unwrap();
+    assert_eq!(hijacked.metrics.get("pe.entry_point_outside_pdata"), None);
+    assert_eq!(
+        hijacked.metrics.get("pe.entry_branch_outside_pdata"),
+        Some(1.0)
+    );
+
+    // 3. Entry point moved outside any `.pdata` range (`ep_rva + 0x28`).
+    let ep_hdr = pe_off + 24 + 16;
+    bytes[ep_hdr..ep_hdr + 4].copy_from_slice(&(ep_rva + 0x28).to_le_bytes());
+    let mut outside = crate::formats::Sinks::default();
+    crate::formats::pe::extract(&bytes, outside.ctx()).unwrap();
+    assert_eq!(
+        outside.metrics.get("pe.entry_point_outside_pdata"),
+        Some(1.0)
+    );
+}

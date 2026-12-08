@@ -125,6 +125,8 @@
       "html",
       "tex",
       "postscript",
+      "ics",
+      "vcf",
       "markdown",
       "odf"
     ],

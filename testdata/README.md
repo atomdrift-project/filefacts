@@ -59,6 +59,7 @@ In `hostile-corpus/filefacts/`, each with a README recording its provenance:
 | `chm/` | Malicious Compiled HTML Help files for overlay and directory-extent accounting |
 | `dos-boot/` | A FAT boot-sector virus for boot-sector identification |
 | `dos-com/` | Two DOS COM viruses for COM identification |
+| `elf/` | A repeating-XOR (`Jv42`) concealed XMRig ELF for XOR payload recovery |
 | `macho/` | A universal Mach-O for section and entropy classification, and a dylib with Darwin `$`-variant imports |
 | `php/` | A PHP webshell saved as `.txt`, for language identification |
 | `rtf/` | An RTF with a malformed header and two OLE objects |

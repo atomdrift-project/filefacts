@@ -156,6 +156,9 @@ pub(crate) struct ExtractCtx<'a> {
     /// The repeating XOR key identification recovered (see
     /// [`crate::FileId::xor_pe_key`]), recorded as the `xor.*` facts.
     pub(crate) xor_pe_key: Option<stng::RepeatingXorKey>,
+    /// Any repeating-XOR payload identification recovered (see
+    /// [`crate::FileId::xor_payload`]), recorded as generic `xor.*` facts.
+    pub(crate) xor_payload: Option<crate::fileid::XorPayload>,
 }
 
 impl ExtractCtx<'_> {
@@ -175,6 +178,7 @@ impl ExtractCtx<'_> {
             image_end: self.image_end,
             basename: self.basename,
             xor_pe_key: self.xor_pe_key,
+            xor_payload: self.xor_payload,
         }
     }
 }
@@ -212,6 +216,7 @@ impl Sinks {
             image_end: &mut self.image_end,
             basename: None,
             xor_pe_key: None,
+            xor_payload: None,
         }
     }
 }
@@ -276,6 +281,9 @@ pub(crate) fn extract(
     }
     if let Some(key) = ctx.xor_pe_key {
         generic::extract_xor_pe(key, ctx.values, ctx.metrics);
+    }
+    if let Some(payload) = ctx.xor_payload {
+        generic::extract_xor_payload(payload, ctx.values, ctx.metrics);
     }
     if ctx.basename.is_some_and(|name| {
         crate::package_context::has_named_reference_metadata(std::path::Path::new(name))
@@ -802,6 +810,8 @@ pub(crate) fn extract(
         | FileType::Tex
         | FileType::Yara
         | FileType::PostScript
+        | FileType::Ics
+        | FileType::Vcf
         | FileType::DosCom
         | FileType::Mirc
         | FileType::IrcII

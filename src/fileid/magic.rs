@@ -121,6 +121,8 @@ const RULES: &[fn(&Probe<'_, '_>) -> Option<Found>] = &[
     script_encoder,
     lockfile,
     postscript,
+    icalendar,
+    vcard,
     android_binary_xml,
     html_document,
     udif_dmg,
@@ -383,6 +385,59 @@ fn lockfile(p: &Probe<'_, '_>) -> Option<Found> {
 fn postscript(p: &Probe<'_, '_>) -> Option<Found> {
     (!p.named_language() && p.head.starts_with(b"%!PS"))
         .then_some((FileType::PostScript, DetectionSource::Magic))
+}
+
+/// iCalendar / vCalendar (`.ics`, `.vcs`, RFC 5545 / vCal 1.0). A leading
+/// `BEGIN:VCALENDAR` line accompanied by standard calendar structure
+/// (`VERSION:`, `BEGIN:VEVENT`, `BEGIN:VTODO`, `BEGIN:VJOURNAL`, or
+/// `END:VCALENDAR`) identifies the document even when fetched without an
+/// extension (e.g. a published iCloud CalDAV feed).
+fn icalendar(p: &Probe<'_, '_>) -> Option<Found> {
+    if p.named_language() {
+        return None;
+    }
+    let head = strip_utf8_bom(p.head).trim_ascii_start();
+    let rest = head
+        .get(..15)
+        .filter(|prefix| prefix.eq_ignore_ascii_case(b"BEGIN:VCALENDAR"))
+        .and_then(|_| head.get(15..))?;
+    // The header must be a complete line (optional horizontal whitespace, then CR/LF).
+    let line_end = rest.iter().find(|&&b| !matches!(b, b' ' | b'\t'));
+    if !matches!(line_end, Some(b'\r' | b'\n')) {
+        return None;
+    }
+    let window = p.data.get(..p.data.len().min(4096)).unwrap_or(p.data);
+    let has_structure = super::text::contains_ci(window, b"VERSION:")
+        || super::text::contains_ci(window, b"BEGIN:VEVENT")
+        || super::text::contains_ci(window, b"BEGIN:VTODO")
+        || super::text::contains_ci(window, b"BEGIN:VJOURNAL")
+        || super::text::contains_ci(window, b"END:VCALENDAR");
+    has_structure.then_some((FileType::Ics, DetectionSource::Magic))
+}
+
+/// vCard contact card (`.vcf`, `.vcard`, RFC 6350 / vCard 2.1–4.0). A leading
+/// `BEGIN:VCARD` line accompanied by standard vCard structure (`VERSION:`,
+/// `FN:`, `N:`, or `END:VCARD`) identifies the document even when fetched
+/// without an extension.
+fn vcard(p: &Probe<'_, '_>) -> Option<Found> {
+    if p.named_language() {
+        return None;
+    }
+    let head = strip_utf8_bom(p.head).trim_ascii_start();
+    let rest = head
+        .get(..11)
+        .filter(|prefix| prefix.eq_ignore_ascii_case(b"BEGIN:VCARD"))
+        .and_then(|_| head.get(11..))?;
+    let line_end = rest.iter().find(|&&b| !matches!(b, b' ' | b'\t'));
+    if !matches!(line_end, Some(b'\r' | b'\n')) {
+        return None;
+    }
+    let window = p.data.get(..p.data.len().min(4096)).unwrap_or(p.data);
+    let has_structure = super::text::contains_ci(window, b"VERSION:")
+        || super::text::contains_ci(window, b"FN:")
+        || super::text::contains_ci(window, b"\nN:")
+        || super::text::contains_ci(window, b"END:VCARD");
+    has_structure.then_some((FileType::Vcf, DetectionSource::Magic))
 }
 
 /// Compiled Android XML. The container chunk says how long the document is,
