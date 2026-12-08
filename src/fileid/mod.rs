@@ -1428,6 +1428,8 @@ fn headerless_binary(data: &[u8]) -> Option<FileType> {
     if let Some(shape) = data_shapes::shape_of(data) {
         tracing::debug!(target: "filefacts::fileid", shape, "known headerless data shape");
         Some(FileType::Data)
+    } else if raw_deflate::holds_zlib_program(data) {
+        Some(FileType::Zlib)
     } else if raw_deflate::holds_program(data) {
         Some(FileType::Deflate)
     } else if shellcode::detect(data).is_some() {

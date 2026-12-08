@@ -53,6 +53,47 @@ fn other_programs_count() {
 }
 
 #[test]
+fn headerless_scripts_count() {
+    let js = br#"const P=globalThis.process,m=P.getBuiltinModule;if(!m)return"NO";const fs=m("fs"),os=m("os");return fs.readdirSync(os.homedir()).join("\n");"#.to_vec();
+    let py = b"import os, pathlib\ndef dump():\n    return [str(p) for p in pathlib.Path.home().iterdir()]\n".to_vec();
+    let php = b"<?php\n$home = getenv('HOME');\n$out = [];\nforeach (['.aws', '.kube', '.claude'] as $dir) {\n    $path = $home . '/' . $dir;\n    if (is_dir($path)) { $out[] = implode(',', scandir($path)); }\n}\necho implode(\"\\n\", $out);\n".to_vec();
+    for script in [&js, &py, &php] {
+        let blob = deflate(script);
+        assert!(holds_program(&blob), "expected raw deflate script to match");
+        assert_eq!(file_type("_sw_rpc", &blob), Some(FileType::Deflate));
+    }
+    // Truncated stream that neither ends nor fills HEAD is refused.
+    let truncated = deflate(&js);
+    assert!(!holds_program(&truncated[..12]));
+    // zlib-wrapped script is not raw deflate, but IS recognized as FileType::Zlib.
+    let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    zlib.write_all(&js).unwrap();
+    let zlib_js = zlib.finish().unwrap();
+    assert!(!holds_program(&zlib_js));
+    assert!(holds_zlib_program(&zlib_js));
+    assert_eq!(file_type("_sw_rpc", &zlib_js), Some(FileType::Zlib));
+
+    // Short one-liner RPC script (raw deflate and zlib).
+    let oneliner = b"return JSON.stringify(process.env)";
+    let raw_one = deflate(oneliner);
+    assert!(holds_program(&raw_one));
+    assert_eq!(file_type("_sw_rpc", &raw_one), Some(FileType::Deflate));
+    let mut zlib_one = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    zlib_one.write_all(oneliner).unwrap();
+    let zlib_one_bytes = zlib_one.finish().unwrap();
+    assert!(holds_zlib_program(&zlib_one_bytes));
+    assert_eq!(file_type("_sw_rpc", &zlib_one_bytes), Some(FileType::Zlib));
+
+    // Plain prose inside zlib is still refused.
+    let mut zlib_prose =
+        flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    zlib_prose
+        .write_all(b"a log line\nanother log line\n")
+        .unwrap();
+    assert!(!holds_zlib_program(&zlib_prose.finish().unwrap()));
+}
+
+#[test]
 fn non_programs_are_not_raw_deflate() {
     let mut stub = pe(100);
     stub[0x80..0x84].copy_from_slice(b"XX\0\0");

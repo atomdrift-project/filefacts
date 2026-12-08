@@ -125,7 +125,14 @@ jobs:
         with:
           tool: cargo-fuzz
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo fuzz build
+      # install-action falls back to cargo-binstall, which downloads a musl-built
+      # cargo-fuzz binary. cargo-fuzz defaults --target to its own compile-time
+      # target triple (x86_64-unknown-linux-musl), which is neither installed nor
+      # compatible with ASAN's dynamic libc requirement; target the toolchain host.
+      - run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          test -n "$host"
+          cargo fuzz build --target "$host"
 
   slow:
     name: slow and release-only tests

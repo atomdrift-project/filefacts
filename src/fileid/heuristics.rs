@@ -175,7 +175,23 @@ const PATTERNS: &[(&[u8], Lang, u8)] = &[
     (b"busybox wget ", Lang::Shell, 5),
     (b"wget -qO ", Lang::Shell, 5),
     (b"wget -O ", Lang::Shell, 5),
+    (b"curl -fsSL http", Lang::Shell, 10),
+    (b"curl -sSL http", Lang::Shell, 10),
+    (b"curl -sk http", Lang::Shell, 10),
+    (b"wget -qO- http", Lang::Shell, 10),
     (b"curl -fsSL ", Lang::Shell, 5),
+    (b"curl -sSL ", Lang::Shell, 5),
+    (b"curl -sk ", Lang::Shell, 5),
+    (b"curl -s ", Lang::Shell, 5),
+    (b"fetch -qo ", Lang::Shell, 5),
+    (b"fetch -o ", Lang::Shell, 5),
+    (b"|base64 -d", Lang::Shell, 5),
+    (b"| base64 -d", Lang::Shell, 5),
+    (b"|base64 --decode", Lang::Shell, 5),
+    (b"|bash", Lang::Shell, 5),
+    (b"|sh\n", Lang::Shell, 5),
+    (b"|sh;", Lang::Shell, 5),
+    (b"|sh|", Lang::Shell, 5),
     (b" && /", Lang::Shell, 5),
     (b"&&/", Lang::Shell, 5),
     (b"cd $", Lang::Shell, 5),
@@ -357,6 +373,9 @@ const PATTERNS: &[(&[u8], Lang, u8)] = &[
     // function with a block body, JSON serialization, and CommonJS require.
     (b"=> {", Lang::JavaScript, 5),
     (b"JSON.stringify", Lang::JavaScript, 10),
+    (b"getBuiltinModule", Lang::JavaScript, 10),
+    (b"globalThis.process", Lang::JavaScript, 10),
+    (b"process.env", Lang::JavaScript, 5),
     (b"require(\"", Lang::JavaScript, 10),
     (b"require('", Lang::JavaScript, 10),
     // `var `/`let `/`const ` are JS variable declarations. `var ` especially is
@@ -865,6 +884,12 @@ pub(super) fn scored_type(sniff: &Sniff<'_>) -> Option<FileType> {
     if looks_like_shell_fragment_eval(head) {
         return Some(FileType::Shell);
     }
+    if looks_like_crontab(head) || looks_like_authorized_keys_command(head) {
+        return Some(FileType::Shell);
+    }
+    if let Some(udev_type) = detect_udev_rules_type(head) {
+        return Some(udev_type);
+    }
 
     // Natural-language prose is never one of the scored languages either, but
     // it does quote their keywords: a novel has `const`, `let `, `var ` and
@@ -1025,10 +1050,17 @@ pub(super) fn scored_type(sniff: &Sniff<'_>) -> Option<FileType> {
     // earlier by extension and never reach here.)
     if lang == Lang::JavaScript {
         let has_structure = |b: &[u8]| b.iter().any(|&c| matches!(c, b';' | b'{' | b'}'));
+        let short_return_call = body.len() <= 256
+            && !body.contains(&b'\n')
+            && best_score >= 15
+            && body.trim_ascii_start().starts_with(b"return ")
+            && body.contains(&b'(')
+            && body.contains(&b')');
         let structured = has_structure(head)
             || (read_tail && has_structure(tail))
             || after_assignment
-                .is_some_and(|rest| has_structure(rest.get(..SCAN_LIMIT).unwrap_or(rest)));
+                .is_some_and(|rest| has_structure(rest.get(..SCAN_LIMIT).unwrap_or(rest)))
+            || short_return_call;
         if !structured {
             return None;
         }
@@ -1039,6 +1071,16 @@ pub(super) fn scored_type(sniff: &Sniff<'_>) -> Option<FileType> {
     // `SELECT … FROM users` query would otherwise type as a Dockerfile.
     if lang == Lang::Dockerfile && !starts_with_dockerfile_instruction(body) {
         return None;
+    }
+
+    // A Dockerfile's `RUN` commands are shell syntax, so a short Dockerfile
+    // running `curl -fsSL ... | sh` can outscore `Dockerfile` on `Shell`
+    // tokens. Opening with `FROM`/`ARG` plus a Dockerfile instruction settles it.
+    if lang == Lang::Shell
+        && Lang::Dockerfile.score(&scores) >= 5
+        && starts_with_dockerfile_instruction(body)
+    {
+        return Some(FileType::Dockerfile);
     }
 
     // PHP is tag-delimited: code only runs between `<?`/`<?php`/`<?=` and `?>`.
@@ -1058,6 +1100,193 @@ pub(super) fn scored_type(sniff: &Sniff<'_>) -> Option<FileType> {
     }
 
     Some(lang.to_file_type())
+}
+
+/// Whether `head` is a Unix crontab file (comments, blank lines, optional
+/// `KEY=VALUE` cron environment assignments, and at least one 5-field or
+/// `@macro` cron schedule line). Every cron entry executes through `/bin/sh`,
+/// so standalone crontabs classify as [`FileType::Shell`].
+fn looks_like_crontab(head: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(head) else {
+        return false;
+    };
+    let mut jobs = 0usize;
+    for raw_line in text.lines().take(64) {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if is_crontab_env_line(line) {
+            continue;
+        }
+        if is_crontab_schedule_line(line) {
+            jobs += 1;
+            continue;
+        }
+        return false;
+    }
+    jobs > 0
+}
+
+fn is_crontab_env_line(line: &str) -> bool {
+    let Some((lhs, _)) = line.split_once('=') else {
+        return false;
+    };
+    let lhs = lhs.trim();
+    !lhs.is_empty()
+        && lhs
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_crontab_schedule_line(line: &str) -> bool {
+    let mut parts = line.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if let Some(macro_name) = first.strip_prefix('@') {
+        let is_macro = matches!(
+            macro_name.to_ascii_lowercase().as_str(),
+            "reboot"
+                | "yearly"
+                | "annually"
+                | "monthly"
+                | "weekly"
+                | "daily"
+                | "midnight"
+                | "hourly"
+        );
+        return is_macro && parts.next().is_some();
+    }
+    if !is_cron_field(first) {
+        return false;
+    }
+    for _ in 0..4 {
+        let Some(field) = parts.next() else {
+            return false;
+        };
+        if !is_cron_field(field) {
+            return false;
+        }
+    }
+    let Some(cmd_or_user) = parts.next() else {
+        return false;
+    };
+    // Reject markdown star dividers (`* * * * * *`) and pure numeric tables (`1 2 3 4 5 6`).
+    !cmd_or_user.starts_with('*')
+        && !cmd_or_user
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b','))
+}
+
+fn is_cron_field(field: &str) -> bool {
+    let bytes = field.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if bytes.len() > 20 || (!first.is_ascii_digit() && first != b'*') {
+        return false;
+    }
+    let mut digit_run = 0usize;
+    for &b in bytes {
+        if b.is_ascii_digit() {
+            digit_run += 1;
+            if digit_run >= 3 {
+                return false;
+            }
+        } else {
+            digit_run = 0;
+            if !matches!(b, b'*' | b'/' | b',' | b'-') {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Classify a Linux udev `.rules` file: rules containing an external execution
+/// directive (`RUN+=`, `RUN=`, `RUN{program}+=`, `PROGRAM=`, `IMPORT{program}=`)
+/// classify as [`FileType::Shell`] so shell/script rules and URL extractors run
+/// on them; permission/symlink-only udev rules classify as [`FileType::Text`].
+fn detect_udev_rules_type(head: &[u8]) -> Option<FileType> {
+    let text = std::str::from_utf8(head).ok()?;
+    let mut has_exec_rule = false;
+    let mut has_policy_rule = false;
+    for raw_line in text.lines().take(64) {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let has_selector = line.contains("ACTION==")
+            || line.contains("SUBSYSTEM==")
+            || line.contains("KERNEL==")
+            || line.contains("ATTR{")
+            || line.contains("ATTRS{")
+            || line.contains("ENV{")
+            || line.contains("DRIVERS==");
+        let has_exec = line.contains("RUN+=")
+            || line.contains("RUN=")
+            || line.contains("RUN{program}+=")
+            || line.contains("RUN{program}=")
+            || line.contains("PROGRAM=")
+            || line.contains("IMPORT{program}=");
+        let has_action = has_exec
+            || line.contains("SYMLINK+=")
+            || line.contains("MODE=")
+            || line.contains("OWNER=")
+            || line.contains("GROUP=")
+            || line.contains("GOTO=")
+            || line.contains("LABEL=");
+        if !has_selector && !has_action {
+            return None;
+        }
+        if has_selector && has_exec {
+            has_exec_rule = true;
+        } else if has_selector && has_action {
+            has_policy_rule = true;
+        }
+    }
+    if has_exec_rule {
+        Some(FileType::Shell)
+    } else if has_policy_rule {
+        Some(FileType::Text)
+    } else {
+        None
+    }
+}
+
+/// Whether `head` is an SSH `authorized_keys` file containing a forced
+/// `command="..."` entry executed by `sshd` through the login shell.
+fn looks_like_authorized_keys_command(head: &[u8]) -> bool {
+    const KEY_TYPES: &[&str] = &[
+        "ssh-rsa ",
+        "ssh-ed25519 ",
+        "ecdsa-sha2-",
+        "sk-ssh-ed25519@",
+        "sk-ecdsa-sha2-",
+        "ssh-dss ",
+    ];
+    let Ok(text) = std::str::from_utf8(head) else {
+        return false;
+    };
+    let mut has_forced_cmd = false;
+    for raw_line in text.lines().take(64) {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(key_pos) = KEY_TYPES.iter().filter_map(|k| line.find(k)).min() else {
+            return false;
+        };
+        if let Some(cmd_pos) = line.find("command=\"").or_else(|| line.find("command='"))
+            && cmd_pos < key_pos
+        {
+            has_forced_cmd = true;
+        }
+    }
+    has_forced_cmd
 }
 
 /// Whether `runner_up` scores within [`AMBIGUOUS_PERCENT`] of `best`, which

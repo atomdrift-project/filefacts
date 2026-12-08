@@ -3,11 +3,38 @@
 All notable changes to filefacts. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 The output schema is versioned separately by `filefacts::SCHEMA_VERSION`; a bump is noted with its new value.
 
-## Unreleased
+## 3.2.0 (2026-12-08)
+
+### Features
+
+- Recover XOR- or ADD-encoded executables, archives and scripts, reporting the key under `xor.*` facts.
+- Parse GGUF models for chat templates and unloaded trailing bytes, without scanning tensor weights.
+- Read MSI database tables, exposing custom actions, dropped files and registry writes under `msi.*`.
+- Extract PDF page text and OOXML body text, which byte scans of compressed streams never saw.
+- Decompress VBA from Word 2003 XML ActiveMime parts; macros no longer hide in base64.
+- Identify raw deflate and zlib streams that inflate to programs or scripts.
+- Recover members from ZIPs with no central directory, such as truncated downloads and split volumes.
+- Locate archives carried by self-extracting shell scripts, and ZIPs buried inside binary overlays.
+- Measure PE timing stalls, RWX jumps and stray entry branches, plus mismatched fat Mach-O slices.
+- Extract compiled JXA source for analysis, and list static library members like any other archive.
 
 ### Fixes
 
-- Type `.swiftinterface` files as Swift and `.tbd` library stubs as YAML. Typed by content they came out JavaScript, Python or plain text, and were parsed and ruled as such.
+- Type crontabs, udev exec rules and forced SSH key commands as shell, so they get analyzed.
+- Recognize terse shell droppers, strict-mode JavaScript and headerless Lua that content scoring missed.
+- Type `.swiftinterface`, TBD, NSE, INL and mobileconfig files by extension, not by guesswork.
+- Stop mistaking Markdown, WHOIS replies and Python package metadata for source code.
+- Detect x86-64 shellcode by its PEB read; it needs no GetPC idiom to run.
+- Recognize PE files whose NT headers overlap the DOS header, a packer trick that hid them.
+- Parse signatures carrying duplicate certificates, as Microsoft Trusted Signing emits, instead of rejecting them.
+- Locate ZIP members despite shifted or mixed central directory offsets.
+- Find PDF keys such as `/Encrypt` written flush against the preceding token.
+- Stop reporting Unity package dependencies as npm packages, which could pin unrelated malware on them.
+
+### Optimizations
+
+- Read large PE strings and structure in parallel.
+- Abandon the PE prose-section check early, instead of reading every code section whole.
 
 ## 3.1.1 (2026-11-27)
 

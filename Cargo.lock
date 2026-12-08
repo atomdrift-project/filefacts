@@ -523,7 +523,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "filefacts"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "aes",
  "aho-corasick",
@@ -1589,8 +1589,8 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stng"
-version = "3.0.2"
-source = "git+https://github.com/atomdrift-project/stng.git#2bce6ccd3d6ddfaf1c48fe8a4c6086a6ef84650e"
+version = "3.1.0"
+source = "git+https://github.com/atomdrift-project/stng.git#2b55431c1cb65192c26344b1d8c3c4c2ef94322e"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",

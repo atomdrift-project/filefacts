@@ -78,7 +78,8 @@
       "xz",
       "lzma",
       "zst",
-      "deflate"
+      "deflate",
+      "zlib"
     ],
     "config": [
       "package.json",

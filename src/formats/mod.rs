@@ -791,6 +791,7 @@ pub(crate) fn extract(
         | FileType::Lzma
         | FileType::Zst
         | FileType::Deflate
+        | FileType::Zlib
         | FileType::Beam
         | FileType::RequirementsTxt
         | FileType::GemfileLock
@@ -847,6 +848,7 @@ pub(crate) fn extract(
             | FileType::Lzma
             | FileType::Zst
             | FileType::Deflate
+            | FileType::Zlib
     ) || container
         .is_some_and(|c| c.compression != crate::fileid::Compression::None);
     // A disk image that parsed has read the strings outside its compressed

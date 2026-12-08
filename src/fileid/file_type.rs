@@ -498,8 +498,13 @@ file_types! {
         Zst => "zst", Compressed, Named;
         /// Raw deflate stream: zip and gzip's codec with no header, as .NET's
         /// `DeflateStream` writes it. Recognized only when it inflates to a
-        /// program, the one evidence a headerless stream offers.
+        /// program or script, the one evidence a headerless stream offers.
         Deflate => "deflate", Compressed, Named;
+        /// Zlib stream (RFC 1950): deflate with a 2-byte header and trailing
+        /// Adler-32 checksum, as Node's `zlib.deflateSync` and Python's
+        /// `zlib.compress` write it. Recognized when it inflates to a program
+        /// or script.
+        Zlib => "zlib", Compressed, Named;
         /// 7-Zip archive (.7z)
         SevenZ => "7z", Archives, Container => SevenZip;
         /// RAR archive (.rar)
