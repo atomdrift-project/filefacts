@@ -286,6 +286,27 @@ impl Builder<'_> {
                     0
                 };
                 let value_id = self.eval(value, bindings, returns, depth + 1);
+                let place = if target.kind() == "expression_list" && target.named_child_count() == 1
+                {
+                    target.named_child(0).unwrap_or(target)
+                } else {
+                    target
+                };
+                if !compound
+                    && self.config.lang == Lang::Go
+                    && place.kind() == "index_expression"
+                    && let Some(operand) = place.child_by_field_name("operand")
+                    && self.config.identifier_kinds.contains(&operand.kind())
+                {
+                    let prev = bindings.get(self.text(operand)).unwrap_or(0);
+                    let merged = if prev != 0 {
+                        self.add(FlowKind::Merge, node, vec![prev, value_id])
+                    } else {
+                        value_id
+                    };
+                    bindings.insert(self.text(operand).to_string(), merged);
+                    return merged;
+                }
                 let id = if compound {
                     self.add(FlowKind::Merge, node, vec![previous, value_id])
                 } else {
@@ -388,6 +409,10 @@ impl Builder<'_> {
             let mut fields = BTreeMap::new();
             let entries = if node.kind() == "keyword_argument" {
                 vec![node]
+            } else if node.kind() == "composite_literal" {
+                node.child_by_field_name("body")
+                    .map(|body| named_children(body).collect())
+                    .unwrap_or_default()
             } else {
                 named_children(node).collect()
             };
@@ -398,6 +423,29 @@ impl Builder<'_> {
                 if let (Some(key), Some(value)) = (key, entry.child_by_field_name("value")) {
                     let key = self.text(key).trim_matches(['\'', '"']).to_string();
                     fields.insert(key, self.eval(value, bindings, returns, depth + 1));
+                } else if entry.kind() == "keyed_element" {
+                    let mut parts = named_children(entry);
+                    if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                        let k_inner = if k.kind() == "literal_element" {
+                            k.named_child(0).unwrap_or(k)
+                        } else {
+                            k
+                        };
+                        let v_inner = if v.kind() == "literal_element" {
+                            v.named_child(0).unwrap_or(v)
+                        } else {
+                            v
+                        };
+                        let key = self
+                            .text(k_inner)
+                            .trim_matches(['\'', '"', '`'])
+                            .to_string();
+                        fields.insert(key, self.eval(v_inner, bindings, returns, depth + 1));
+                    } else {
+                        self.flow
+                            .limitations
+                            .insert(Limitation::UnresolvedObjectField);
+                    }
                 } else if entry.kind() == "shorthand_property_identifier" {
                     fields.insert(
                         self.text(entry).into(),

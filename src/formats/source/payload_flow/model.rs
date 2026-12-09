@@ -184,6 +184,7 @@ const PYTHON: Model = Model {
     env_var_calls: &["os.getenv", "os.environ.get"],
     env_var_members: &["os.environ["],
     client_calls: &["requests.Session", "httpx.Client", "httpx.AsyncClient"],
+    request_calls: &["urllib.request.Request", "urllib2.Request"],
     sends: &[
         client_send("get", Body::None),
         client_send("head", Body::None),
@@ -193,6 +194,8 @@ const PYTHON: Model = Model {
         client_send("put", Body::Keywords),
         client_send("patch", Body::Keywords),
         client_send("request", Body::Keywords),
+        send("urllib.request.urlopen", Body::Request),
+        send("urllib2.urlopen", Body::Request),
     ],
     client_modules: &["requests.", "httpx."],
     keyword_bodies: &["data", "json", "files"],
@@ -204,8 +207,24 @@ const PYTHON: Model = Model {
 const ECMASCRIPT: Model = Model {
     environ_members: &["process.env"],
     env_var_members: &["process.env.", "process.env["],
-    sends: &[send("fetch", Body::Options)],
-    file_read_calls: &["fs.readFileSync", "fs.readFile"],
+    client_calls: &["axios.create"],
+    client_modules: &["axios.", "http.", "https.", "got.", "undici."],
+    sends: &[
+        send("fetch", Body::Options),
+        client_send("post", Body::Arg(1)),
+        client_send("put", Body::Arg(1)),
+        client_send("patch", Body::Arg(1)),
+        client_send("request", Body::Options),
+    ],
+    sends_return_builders: true,
+    body_methods: &["write", "end"],
+    file_read_calls: &[
+        "fs.readFileSync",
+        "fs.readFile",
+        "readFileSync",
+        "readFile",
+        "fs.promises.readFile",
+    ],
     ..EMPTY
 };
 

@@ -353,22 +353,41 @@ impl<'s> Analysis<'s> {
                 .contains(&n.kind())
                 .then(|| self.text(n).eq_ignore_ascii_case("true"))
         });
-        if let Some(condition) = condition {
-            self.eval(condition, bindings, out, depth + 1);
-        }
-        // What the branches bind, unioned into the bindings before the `if`.
-        // A name a branch leaves alone keeps its bits there, so only the
-        // branch's own layer can add any.
+        // What the initializer and branches bind, unioned into the bindings
+        // before the `if`. Short declarations in a Go `if` initializer stay
+        // scoped to the condition and branches.
         let mut merged: BTreeMap<String, Bits> = BTreeMap::new();
         let mut result = 0;
-        for field in ["consequence", "alternative"] {
-            if constant.is_some_and(|value| value != (field == "consequence")) {
-                continue;
+        {
+            let mut init_layer = Bindings::under(bindings);
+            let mut init_declared = Bindings::default();
+            if let Some(initializer) = node.child_by_field_name("initializer") {
+                if initializer.kind() == "short_var_declaration"
+                    && let Some(pattern) = initializer.child_by_field_name("left")
+                {
+                    self.bind(pattern, 0, &mut init_declared);
+                }
+                self.eval(initializer, &mut init_layer, out, depth + 1);
             }
-            if let Some(branch) = node.child_by_field_name(field) {
-                let mut branch_bindings = Bindings::under(bindings);
-                result |= self.eval(branch, &mut branch_bindings, out, depth + 1);
-                for (name, bits) in branch_bindings.bound() {
+            if let Some(condition) = condition {
+                self.eval(condition, &mut init_layer, out, depth + 1);
+            }
+            for field in ["consequence", "alternative"] {
+                if constant.is_some_and(|value| value != (field == "consequence")) {
+                    continue;
+                }
+                if let Some(branch) = node.child_by_field_name(field) {
+                    let mut branch_bindings = Bindings::under(&init_layer);
+                    result |= self.eval(branch, &mut branch_bindings, out, depth + 1);
+                    for (name, bits) in branch_bindings.bound() {
+                        if init_declared.get(name).is_none() {
+                            *merged.entry(name.clone()).or_default() |= bits;
+                        }
+                    }
+                }
+            }
+            for (name, bits) in init_layer.bound() {
+                if init_declared.get(name).is_none() {
                     *merged.entry(name.clone()).or_default() |= bits;
                 }
             }
@@ -558,7 +577,66 @@ impl<'s> Analysis<'s> {
             return bits;
         }
         if is(model.request_calls) {
+            if self.language == Lang::Python {
+                let mut body = 0;
+                for (index, (arg, arg_bits)) in args.iter().zip(&bits).enumerate() {
+                    if arg.kind() == "keyword_argument" {
+                        if arg
+                            .child_by_field_name("name")
+                            .is_some_and(|n| self.text(n) == "data")
+                        {
+                            body |= arg_bits;
+                        }
+                    } else if index == 1 {
+                        body |= arg_bits;
+                    }
+                }
+                return REQUEST | body;
+            }
             return REQUEST | bits.last().copied().unwrap_or(0);
+        }
+        if self.language.is_ecmascript()
+            && matches!(method, "execSync" | "spawnSync" | "execFileSync")
+            && args
+                .first()
+                .is_some_and(|n| self.text(*n).to_ascii_lowercase().contains("curl"))
+        {
+            for options in args.iter().skip(1) {
+                if options.kind() == "object" {
+                    for pair in named_children(*options) {
+                        if pair
+                            .child_by_field_name("key")
+                            .is_some_and(|n| self.text(n).trim_matches(['\'', '"']) == "input")
+                            && let Some(value) = pair.child_by_field_name("value")
+                        {
+                            out.http = true;
+                            out.body |= self.eval(value, bindings, out, depth + 1);
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+        if self.language == Lang::Python
+            && matches!(
+                name.as_str(),
+                "subprocess.run" | "subprocess.check_output" | "subprocess.Popen"
+            )
+            && args
+                .first()
+                .is_some_and(|n| self.text(*n).to_ascii_lowercase().contains("curl"))
+        {
+            for (arg, arg_bits) in args.iter().zip(&bits) {
+                if arg.kind() == "keyword_argument"
+                    && arg
+                        .child_by_field_name("name")
+                        .is_some_and(|n| self.text(n) == "input")
+                {
+                    out.http = true;
+                    out.body |= arg_bits;
+                }
+            }
+            return 0;
         }
         if is(model.client_calls) {
             return CLIENT;
