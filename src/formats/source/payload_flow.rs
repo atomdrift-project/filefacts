@@ -82,8 +82,11 @@ struct Prepared<'t> {
     /// Unambiguous helpers by name. A Go `init` is keyed `init@<offset>`,
     /// since a package may declare several.
     functions: BTreeMap<String, Node<'t>>,
+    /// Rust functions inside `#[test]` / `#[cfg(test)]` subtrees, evaluated
+    /// separately for `source.rust.test_events` without polluting runtime events.
+    test_functions: Vec<(String, Node<'t>)>,
     aliases: HashMap<String, String>,
-    /// Node ids of test-only code, which is never evaluated.
+    /// Node ids of test-only code, which is never evaluated in runtime events.
     test_only: HashSet<usize>,
 }
 
@@ -93,7 +96,7 @@ struct Analysis<'s> {
     config: &'static LangConfig,
     model: &'static Model,
     aliases: HashMap<String, String>,
-    test_only: &'s HashSet<usize>,
+    test_only: Option<&'s HashSet<usize>>,
     summaries: BTreeMap<String, Summary>,
     budget: usize,
     truncated: bool,
@@ -103,13 +106,16 @@ struct Analysis<'s> {
 /// named helper functions and the Python imports, in source order.
 /// Definitions are not descended into, since nested definitions have
 /// separate lexical scopes rather than global names, and test-only items are
-/// skipped.
+/// recorded separately for Rust test-event visibility.
 pub(super) struct Collector<'t> {
     source: &'t str,
     language: Lang,
     /// One per open node: whether its named children are index candidates.
     expanded: Vec<bool>,
+    /// One per open node: whether this node lies inside a test-only subtree.
+    in_test: Vec<bool>,
     events: Vec<Event<'t>>,
+    test_functions: Vec<(String, Node<'t>)>,
 }
 
 enum Event<'t> {
@@ -121,7 +127,25 @@ enum Event<'t> {
 /// A finished [`Collector`], with the test-only nodes the walk found.
 pub(super) struct Collected<'t> {
     events: Vec<Event<'t>>,
+    test_functions: Vec<(String, Node<'t>)>,
     test_only: HashSet<usize>,
+}
+
+fn function_name<'t>(node: Node<'t>, source: &'t str) -> Option<&'t str> {
+    if let Some(name) = node.child_by_field_name("name") {
+        return Some(text(name, source));
+    }
+    let mut cur = node.child_by_field_name("declarator")?;
+    for _ in 0..8 {
+        if matches!(
+            cur.kind(),
+            "identifier" | "field_identifier" | "qualified_identifier"
+        ) {
+            return Some(text(cur, source));
+        }
+        cur = cur.child_by_field_name("declarator")?;
+    }
+    None
 }
 
 impl<'t> Collector<'t> {
@@ -132,7 +156,9 @@ impl<'t> Collector<'t> {
             source,
             language,
             expanded: Vec::new(),
+            in_test: Vec::new(),
             events: Vec::new(),
+            test_functions: Vec::new(),
         })
     }
 
@@ -146,11 +172,12 @@ impl<'t> Collector<'t> {
     ) {
         let node = visit.node;
         let reached = visit.named && self.expanded.last().is_none_or(|&expanded| expanded);
+        let parent_in_test = self.in_test.last().copied().unwrap_or(false);
+        let inside_test = parent_in_test || test_only.is_some_and(|ids| ids.contains(&node.id()));
         let mut expanded = false;
-        if reached && !test_only.is_some_and(|ids| ids.contains(&node.id())) {
+        if reached && !inside_test {
             if ids.function.contains(visit.kind_id) {
-                if let Some(name) = node.child_by_field_name("name") {
-                    let name = text(name, self.source);
+                if let Some(name) = function_name(node, self.source) {
                     let key = if self.language == Lang::Go && name == "init" {
                         format!("init@{}", node.start_byte())
                     } else {
@@ -176,17 +203,29 @@ impl<'t> Collector<'t> {
                     self.events.push(Event::PythonImport(node));
                 }
             }
+        } else if reached && inside_test && self.language == Lang::Rust {
+            if ids.function.contains(visit.kind_id) {
+                if let Some(name) = node.child_by_field_name("name") {
+                    self.test_functions
+                        .push((text(name, self.source).to_string(), node));
+                }
+            } else {
+                expanded = true;
+            }
         }
         self.expanded.push(expanded);
+        self.in_test.push(inside_test);
     }
 
     pub(super) fn exit(&mut self) {
         self.expanded.pop();
+        self.in_test.pop();
     }
 
     pub(super) fn into_collected(self, test_only: HashSet<usize>) -> Collected<'t> {
         Collected {
             events: self.events,
+            test_functions: self.test_functions,
             test_only,
         }
     }
@@ -199,11 +238,13 @@ fn collect<'t>(root: Node<'t>, source: &'t str, config: &'static LangConfig) -> 
         ..visit::Collectors::default()
     };
     visit::walk(root, source, config, &mut collectors);
+    let (events, test_functions) = collectors
+        .payload
+        .map(|collector| (collector.events, collector.test_functions))
+        .unwrap_or_default();
     Collected {
-        events: collectors
-            .payload
-            .map(|collector| collector.events)
-            .unwrap_or_default(),
+        events,
+        test_functions,
         test_only: HashSet::new(),
     }
 }
@@ -282,6 +323,7 @@ fn prepare<'t>(
         source,
         config,
         functions,
+        test_functions: collected.test_functions,
         aliases,
         test_only: collected.test_only,
     }
@@ -400,7 +442,7 @@ fn analyse(
         config,
         model,
         aliases: prepared.aliases.clone(),
-        test_only: &prepared.test_only,
+        test_only: Some(&prepared.test_only),
         summaries: seeds.clone(),
         budget: budget.steps,
         truncated: false,
@@ -489,6 +531,31 @@ fn analyse(
     events.sort_by_cached_key(serde_json::Value::to_string);
     events.dedup();
     values.insert_key(value_key!("source.payload_flow.events"), json!(events));
+    if language == Lang::Rust && !prepared.test_functions.is_empty() {
+        a.test_only = None;
+        let mut test_events = Vec::new();
+        for (name, node) in &prepared.test_functions {
+            if budget
+                .cancel
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                || a.budget == 0
+            {
+                a.truncated = true;
+                break;
+            }
+            let mut bindings = Bindings::over(global_seeds);
+            let mut summary = Summary::default();
+            if let Some(body) = node.child_by_field_name("body") {
+                a.eval(body, &mut bindings, &mut summary, 0);
+            }
+            test_events.extend(events_for(&summary, name, node.start_byte()));
+        }
+        if !test_events.is_empty() {
+            test_events.sort_by_cached_key(serde_json::Value::to_string);
+            test_events.dedup();
+            values.insert_key(value_key!("source.rust.test_events"), json!(test_events));
+        }
+    }
     // Top-level facts include direct calls and calls to resolved local helpers,
     // but not merely exported/uninvoked functions or constant-false branches.
     if language.is_ecmascript() {

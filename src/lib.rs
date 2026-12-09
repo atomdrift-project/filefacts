@@ -443,14 +443,17 @@ impl<'a> ParsedFile<'a> {
         // and only that format pays for the extraction.
         let file_type = self.fileid.file_type();
         let actions = (file_type == FileType::GithubActions).then(|| self.values());
+        let yaml = (file_type == FileType::Yaml).then(|| self.values());
+        let xml = (file_type == FileType::Xml).then(|| self.values());
         let rpm = (file_type == FileType::Rpm).then(|| self.values());
         let rpyc = (file_type == FileType::Rpyc).then(|| self.values());
-        let jxa = (file_type == FileType::AppleScript
-            && self.bytes.starts_with(formats::scpt::JXA_MAGIC))
-        .then(|| self.values());
+        let jxa = (file_type == FileType::AppleScript && formats::scpt::is_jxa(self.bytes))
+            .then(|| self.values());
         let page =
             matches!(file_type, FileType::Html | FileType::Svg).then_some((self.bytes, file_type));
         embedded_sources::github_actions(actions)
+            .chain(embedded_sources::ci_yaml(yaml))
+            .chain(embedded_sources::msbuild_xml(xml))
             .chain(embedded_sources::rpm(rpm))
             .chain(embedded_sources::rpyc(rpyc))
             .chain(embedded_sources::jxa(jxa))

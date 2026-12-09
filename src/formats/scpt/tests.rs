@@ -224,3 +224,25 @@ fn only_a_parsed_compiled_script_is_binary() {
     assert!(!binary(b"Fasd is not compiled\n"));
     assert!(!binary(b"FasdUAS"));
 }
+
+#[test]
+fn shebang_prefixed_compiled_jxa_extracts_jxa_source() {
+    let mut bytes = b"#!/usr/bin/osascript -l JavaScript\nJsOsaDAS1.001.00".to_vec();
+    plist::to_writer_binary(
+        &mut bytes,
+        &serde_json::json!({ "script": "ObjC.import('Foundation'); console.log('jxa-ok');" }),
+    )
+    .expect("plist");
+    bytes.extend_from_slice(b"jscr\0\x01\0\x0c\xfa\xde\xde\xad");
+    let parsed = crate::OpenOptions::new()
+        .path(std::path::Path::new("payload.scpt"))
+        .open(&bytes);
+    assert_eq!(parsed.fileid.file_type(), crate::FileType::AppleScript);
+    assert_eq!(
+        parsed
+            .values()
+            .lookup(crate::value_key!("scpt.jxa_source"))
+            .and_then(serde_json::Value::as_str),
+        Some("ObjC.import('Foundation'); console.log('jxa-ok');")
+    );
+}

@@ -39,10 +39,19 @@ pub(super) fn detect_shebang(data: &[u8]) -> Option<(FileType, DetectionSource)>
         b"php" => FileType::Php,
         b"lua" | b"luajit" => FileType::Lua,
         b"pwsh" | b"powershell" => FileType::PowerShell,
-        // JXA is `osascript -l JavaScript`; the body is JavaScript, and typing
-        // it AppleScript would hide it from every JavaScript rule.
+        // JXA is `osascript -l JavaScript`; the body is JavaScript, unless a
+        // compiled JXA binary (`JsOsaDAS...`) follows the shebang, in which
+        // case it must stay `AppleScript` so `scpt::extract` unpacks the
+        // binary plist and carves `scpt.jxa_source` as JavaScript.
         b"osascript" if words.any(|w| w.eq_ignore_ascii_case(b"JavaScript")) => {
-            FileType::JavaScript
+            let after_shebang = memchr::memchr(b'\n', data)
+                .and_then(|nl| data.get(nl + 1..))
+                .unwrap_or_default();
+            if after_shebang.starts_with(crate::formats::scpt::JXA_MAGIC) {
+                FileType::AppleScript
+            } else {
+                FileType::JavaScript
+            }
         }
         b"osascript" => FileType::AppleScript,
         b"elixir" => FileType::Elixir,

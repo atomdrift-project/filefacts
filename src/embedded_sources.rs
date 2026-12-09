@@ -231,5 +231,391 @@ pub(crate) fn jxa(values: Option<&Values>) -> Option<EmbeddedSource<'_>> {
     })
 }
 
+fn escape_pointer(key: &str) -> String {
+    key.replace('~', "~0").replace('/', "~1")
+}
+
+fn join_script_value<'a>(value: &'a Value) -> Option<Cow<'a, str>> {
+    match value {
+        Value::String(s) if !s.trim().is_empty() => Some(Cow::Borrowed(s.as_str())),
+        Value::Array(items) => {
+            let mut lines = Vec::new();
+            for item in items {
+                match item {
+                    Value::String(s) => lines.push(s.as_str()),
+                    Value::Array(nested) => {
+                        for inner in nested {
+                            if let Some(s) = inner.as_str() {
+                                lines.push(s);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if lines.is_empty() {
+                None
+            } else {
+                Some(Cow::Owned(lines.join("\n")))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn push_gitlab_scripts<'a>(
+    out: &mut Vec<EmbeddedSource<'a>>,
+    prefix: &str,
+    obj: &'a serde_json::Map<String, Value>,
+) {
+    for key in ["before_script", "script", "after_script"] {
+        if let Some(val) = obj.get(key)
+            && let Some(source) = join_script_value(val)
+        {
+            out.push(EmbeddedSource {
+                pointer: format!("{prefix}/{key}"),
+                source,
+                file_type: Some(FileType::Shell),
+                origin: Origin::Value,
+            });
+        }
+    }
+}
+
+fn push_azure_steps<'a>(out: &mut Vec<EmbeddedSource<'a>>, prefix: &str, steps: &'a [Value]) {
+    for (idx, step) in steps.iter().enumerate() {
+        let Some(obj) = step.as_object() else {
+            continue;
+        };
+        for (key, ft) in [
+            ("script", FileType::Shell),
+            ("bash", FileType::Shell),
+            ("pwsh", FileType::PowerShell),
+            ("powershell", FileType::PowerShell),
+        ] {
+            if let Some(src) = obj.get(key).and_then(Value::as_str)
+                && !src.trim().is_empty()
+            {
+                out.push(EmbeddedSource {
+                    pointer: format!("{prefix}/{idx}/{key}"),
+                    source: Cow::Borrowed(src),
+                    file_type: Some(ft),
+                    origin: Origin::Value,
+                });
+            }
+        }
+    }
+}
+
+fn looks_like_circleci(root: &serde_json::Map<String, Value>) -> bool {
+    let version_ok = root.get("version").is_some_and(|v| match v {
+        Value::Number(n) => n.as_f64().is_some_and(|f| (2.0..3.0).contains(&f)),
+        Value::String(s) => s.starts_with("2.") || s == "2",
+        _ => false,
+    });
+    if !version_ok {
+        return false;
+    }
+    root.get("jobs")
+        .and_then(Value::as_object)
+        .is_some_and(|jobs| {
+            jobs.values().any(|job| {
+                job.get("steps")
+                    .and_then(Value::as_array)
+                    .is_some_and(|steps| {
+                        steps.iter().any(|step| {
+                            step.as_str() == Some("checkout")
+                                || step.as_object().is_some_and(|m| m.contains_key("run"))
+                        })
+                    })
+            })
+        })
+}
+
+fn looks_like_gitlab_ci(root: &serde_json::Map<String, Value>) -> bool {
+    if root.contains_key("apiVersion")
+        || root.contains_key("kind")
+        || root.contains_key("traits")
+        || root.contains_key("composite_rules")
+    {
+        return false;
+    }
+    let has_stages = root
+        .get("stages")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty() && a.iter().all(|v| v.is_string()));
+    let has_gitlab_job = root.values().any(|v| {
+        v.as_object().is_some_and(|m| {
+            m.contains_key("script")
+                && [
+                    "stage",
+                    "image",
+                    "before_script",
+                    "after_script",
+                    "rules",
+                    "only",
+                    "except",
+                    "artifacts",
+                    "needs",
+                    "extends",
+                    "tags",
+                ]
+                .iter()
+                .any(|k| m.contains_key(*k))
+        })
+    });
+    has_stages || has_gitlab_job
+}
+
+fn looks_like_azure_pipelines(root: &serde_json::Map<String, Value>) -> bool {
+    if root.contains_key("apiVersion") || root.contains_key("kind") {
+        return false;
+    }
+    let has_header = ["trigger", "pr", "pool", "schedules", "resources"]
+        .iter()
+        .any(|k| root.contains_key(*k))
+        || root
+            .get("stages")
+            .and_then(Value::as_array)
+            .is_some_and(|stages| {
+                stages.iter().any(|s| {
+                    s.as_object()
+                        .is_some_and(|m| m.contains_key("stage") && m.contains_key("jobs"))
+                })
+            });
+    if !has_header {
+        return false;
+    }
+    root.contains_key("steps") || root.contains_key("jobs") || root.contains_key("stages")
+}
+
+fn looks_like_buildkite(root: &serde_json::Map<String, Value>) -> bool {
+    if root.contains_key("apiVersion") || root.contains_key("kind") || root.contains_key("runs") {
+        return false;
+    }
+    root.get("steps")
+        .and_then(Value::as_array)
+        .is_some_and(|steps| {
+            steps.iter().any(|step| {
+                step.as_object().is_some_and(|m| {
+                    !m.contains_key("uses")
+                        && !m.contains_key("run")
+                        && (m.get("command").and_then(Value::as_str).is_some()
+                            || m.get("commands")
+                                .and_then(Value::as_array)
+                                .is_some_and(|a| !a.is_empty()))
+                })
+            })
+        })
+}
+
+/// Declared script steps inside non-GitHub CI YAML configurations:
+/// GitLab CI (`.gitlab-ci.yml`), CircleCI (`.circleci/config.yml`),
+/// Azure Pipelines (`azure-pipelines.yml`), and Buildkite (`.buildkite/pipeline.yml`).
+/// Strictly schema-gated so generic YAML configs emit nothing.
+pub(crate) fn ci_yaml(values: Option<&Values>) -> Vec<EmbeddedSource<'_>> {
+    let Some(root) = values.and_then(|v| v.as_json().as_object()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+
+    if looks_like_circleci(root) {
+        if let Some(jobs) = root.get("jobs").and_then(Value::as_object) {
+            for (job_name, job) in jobs {
+                let escaped = escape_pointer(job_name);
+                if let Some(steps) = job.get("steps").and_then(Value::as_array) {
+                    for (idx, step) in steps.iter().enumerate() {
+                        let Some(run) = step.as_object().and_then(|m| m.get("run")) else {
+                            continue;
+                        };
+                        match run {
+                            Value::String(s) if !s.trim().is_empty() => {
+                                out.push(EmbeddedSource {
+                                    pointer: format!("/jobs/{escaped}/steps/{idx}/run"),
+                                    source: Cow::Borrowed(s.as_str()),
+                                    file_type: Some(FileType::Shell),
+                                    origin: Origin::Value,
+                                });
+                            }
+                            Value::Object(m) => {
+                                if let Some(cmd) = m.get("command").and_then(Value::as_str)
+                                    && !cmd.trim().is_empty()
+                                {
+                                    let ft = m
+                                        .get("shell")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| {
+                                            let lower = s.to_ascii_lowercase();
+                                            lower.contains("powershell") || lower.contains("pwsh")
+                                        })
+                                        .map_or(FileType::Shell, |_| FileType::PowerShell);
+                                    out.push(EmbeddedSource {
+                                        pointer: format!("/jobs/{escaped}/steps/{idx}/run/command"),
+                                        source: Cow::Borrowed(cmd),
+                                        file_type: Some(ft),
+                                        origin: Origin::Value,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    if looks_like_gitlab_ci(root) {
+        push_gitlab_scripts(&mut out, "", root);
+        if let Some(default_obj) = root.get("default").and_then(Value::as_object) {
+            push_gitlab_scripts(&mut out, "/default", default_obj);
+        }
+        for (name, val) in root {
+            if name == "default" {
+                continue;
+            }
+            if let Some(obj) = val.as_object() {
+                let escaped = escape_pointer(name);
+                push_gitlab_scripts(&mut out, &format!("/{escaped}"), obj);
+            }
+        }
+        return out;
+    }
+
+    if looks_like_azure_pipelines(root) {
+        if let Some(steps) = root.get("steps").and_then(Value::as_array) {
+            push_azure_steps(&mut out, "/steps", steps);
+        }
+        if let Some(jobs) = root.get("jobs").and_then(Value::as_array) {
+            for (j, job) in jobs.iter().enumerate() {
+                if let Some(steps) = job.get("steps").and_then(Value::as_array) {
+                    push_azure_steps(&mut out, &format!("/jobs/{j}/steps"), steps);
+                }
+            }
+        }
+        if let Some(stages) = root.get("stages").and_then(Value::as_array) {
+            for (s, stage) in stages.iter().enumerate() {
+                if let Some(jobs) = stage.get("jobs").and_then(Value::as_array) {
+                    for (j, job) in jobs.iter().enumerate() {
+                        if let Some(steps) = job.get("steps").and_then(Value::as_array) {
+                            push_azure_steps(
+                                &mut out,
+                                &format!("/stages/{s}/jobs/{j}/steps"),
+                                steps,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    if looks_like_buildkite(root)
+        && let Some(steps) = root.get("steps").and_then(Value::as_array)
+    {
+        for (idx, step) in steps.iter().enumerate() {
+            let Some(obj) = step.as_object() else {
+                continue;
+            };
+            if let Some(cmd) = obj.get("command").and_then(Value::as_str)
+                && !cmd.trim().is_empty()
+            {
+                out.push(EmbeddedSource {
+                    pointer: format!("/steps/{idx}/command"),
+                    source: Cow::Borrowed(cmd),
+                    file_type: Some(FileType::Shell),
+                    origin: Origin::Value,
+                });
+            }
+            if let Some(cmds) = obj.get("commands")
+                && let Some(source) = join_script_value(cmds)
+            {
+                out.push(EmbeddedSource {
+                    pointer: format!("/steps/{idx}/commands"),
+                    source,
+                    file_type: Some(FileType::Shell),
+                    origin: Origin::Value,
+                });
+            }
+        }
+    }
+
+    out
+}
+
+fn push_msbuild_code<'a>(out: &mut Vec<EmbeddedSource<'a>>, prefix: &str, code_val: &'a Value) {
+    match code_val {
+        Value::String(s) if !s.trim().is_empty() => {
+            out.push(EmbeddedSource {
+                pointer: prefix.to_string(),
+                source: Cow::Borrowed(s.as_str()),
+                file_type: Some(FileType::CSharp),
+                origin: Origin::Value,
+            });
+        }
+        Value::Object(obj) => {
+            let lang = obj
+                .get("@Language")
+                .and_then(Value::as_str)
+                .unwrap_or("cs")
+                .to_ascii_lowercase();
+            let ft = match lang.as_str() {
+                "cs" | "c#" | "csharp" => Some(FileType::CSharp),
+                "powershell" | "ps1" => Some(FileType::PowerShell),
+                _ => None,
+            };
+            if let Some(src) = obj.get("_text").and_then(Value::as_str)
+                && !src.trim().is_empty()
+            {
+                out.push(EmbeddedSource {
+                    pointer: prefix.to_string(),
+                    source: Cow::Borrowed(src),
+                    file_type: ft,
+                    origin: Origin::Value,
+                });
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                push_msbuild_code(out, &format!("{prefix}/{i}"), item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Declared inline task source inside MSBuild XML (`.targets`, `.props`, `.csproj`):
+/// `<UsingTask TaskFactory="CodeTaskFactory|RoslynCodeTaskFactory"> <Task> <Code Language="cs">`.
+pub(crate) fn msbuild_xml(values: Option<&Values>) -> Vec<EmbeddedSource<'_>> {
+    let Some(using_task) = values.and_then(|v| v.as_json().pointer("/Project/UsingTask")) else {
+        return Vec::new();
+    };
+    let tasks: Vec<(&Value, String)> = match using_task {
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| (item, format!("/Project/UsingTask/{i}/Task/Code")))
+            .collect(),
+        obj @ Value::Object(_) => vec![(obj, "/Project/UsingTask/Task/Code".to_string())],
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for (task, ptr) in tasks {
+        let is_code_factory = task
+            .get("@TaskFactory")
+            .and_then(Value::as_str)
+            .is_some_and(|tf| tf.to_ascii_lowercase().contains("codetaskfactory"));
+        if !is_code_factory {
+            continue;
+        }
+        if let Some(code) = task.pointer("/Task/Code") {
+            push_msbuild_code(&mut out, &ptr, code);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests;

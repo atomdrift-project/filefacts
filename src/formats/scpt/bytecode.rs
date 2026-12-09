@@ -37,6 +37,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Default)]
 pub(super) struct Analysis {
     pub functions: Vec<Function>,
+    pub admin_privileges: bool,
 }
 
 #[derive(Debug)]
@@ -746,6 +747,63 @@ pub(super) fn analyze(parsed: &Parsed) -> Analysis {
                         _ => Known::Unknown,
                     });
                 }
+                48 => {
+                    // MakeObjectSpecifier: container, object_class, key_data, key_form.
+                    // `character id {99, 117, ...}` and `character id 99` compile to
+                    // object_class='cha ' (0x63686120) + key_form='kfrmID  ' (0x6b66726d49442020).
+                    const CHA_CLASS: u64 = 0x6368_6120;
+                    const KFRM_ID: u64 = 0x6b66_726d_4944_2020;
+                    let key_form = state.pop();
+                    let key_data = state.pop();
+                    let object_class = state.pop();
+                    let _container = state.pop();
+                    if object_class == Known::Constant(CHA_CLASS)
+                        && key_form == Known::Constant(KFRM_ID)
+                    {
+                        match key_data {
+                            Known::Array(nums) if !nums.is_empty() && nums.len() <= MAX_TEXT => {
+                                let decoded: Option<String> = nums
+                                    .iter()
+                                    .map(|&n| {
+                                        u8::try_from(n).ok().filter(u8::is_ascii).map(char::from)
+                                    })
+                                    .collect();
+                                if let Some(text) = decoded {
+                                    if text.len() > work {
+                                        limit(&mut out, "constant recovery work budget exhausted");
+                                        break;
+                                    }
+                                    work -= text.len();
+                                    out.decoded.push(Recovered {
+                                        text: text.clone(),
+                                        offset,
+                                    });
+                                    pushed = Some(Known::String(text, true));
+                                } else {
+                                    pushed = Some(Known::Unknown);
+                                }
+                            }
+                            Known::Number(n) => {
+                                if let Some(b) = u8::try_from(n).ok().filter(u8::is_ascii) {
+                                    pushed = Some(Known::String(char::from(b).to_string(), true));
+                                } else {
+                                    pushed = Some(Known::Unknown);
+                                }
+                            }
+                            _ => {
+                                state.clear();
+                                pushed = Some(Known::Unknown);
+                            }
+                        }
+                    } else {
+                        state.clear();
+                        pushed = Some(Known::Unknown);
+                        limit(
+                            &mut out,
+                            "unmodeled instruction semantics clear propagated constants",
+                        );
+                    }
+                }
                 12 | 43 => {
                     let name = h
                         .literals
@@ -770,6 +828,16 @@ pub(super) fn analyze(parsed: &Parsed) -> Analysis {
                             .iter()
                             .all(|pair| matches!(pair[0], Known::Constant(_)))
                         {
+                            // StandardAdditions `do shell script ... with administrator privileges`
+                            // sets keyword `'badm'` (0x6261646d) to true on `syso.exec`.
+                            if name.as_deref() == Some("syso.exec")
+                                && named.as_chunks::<2>().0.iter().any(|pair| {
+                                    pair[0] == Known::Constant(0x6261_646d)
+                                        && !matches!(pair[1], Known::Bool(false))
+                                })
+                            {
+                                analysis.admin_privileges = true;
+                            }
                             let mut args = vec![direct];
                             args.extend(
                                 named

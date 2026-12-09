@@ -453,6 +453,9 @@ const PATTERNS: &[(&[u8], Lang, u8)] = &[
     (b"end repeat", Lang::AppleScript, 5),
     (b"on run", Lang::AppleScript, 5),
     (b"with hidden answer", Lang::AppleScript, 10),
+    (b"use framework \"", Lang::AppleScript, 10),
+    (b"use scripting additions", Lang::AppleScript, 10),
+    (b"current application's ", Lang::AppleScript, 10),
     // ── Objective-C ──
     // The compiler directives no C, C++ or Swift file spells. Objective-C is
     // a superset of C, so a real `.m` also scores for C on every `#include`;

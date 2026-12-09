@@ -27,6 +27,10 @@ const SECRET_PATHS: &[&str] = &[
     "application_default_credentials.json",
     ".terraform.d/credentials",
     "credentials.tfrc.json",
+    ".gem/credentials",
+    ".docker/config.json",
+    "NuGet.Config",
+    "nuget.config",
 ];
 /// Path fragment of Cargo's credential file.
 const CARGO_CREDENTIAL_PATH: &str = ".cargo/credentials";
@@ -92,7 +96,7 @@ impl<'s> Analysis<'s> {
         self.budget -= 1;
         // Measured once: `Node::kind` measures and validates a C string.
         let kind = node.kind();
-        if self.test_only.contains(&node.id())
+        if self.test_only.is_some_and(|ids| ids.contains(&node.id()))
             || self.config.is_function(node)
             || matches!(
                 kind,
@@ -106,7 +110,40 @@ impl<'s> Analysis<'s> {
             kind,
             "identifier" | "shorthand_field_identifier" | "shorthand_property_identifier"
         ) {
+            if matches!(self.language, Lang::C | Lang::Cpp) && text == "environ" {
+                return ENV | SECRET;
+            }
             return bindings.get(text).unwrap_or(0);
+        }
+        if self.language == Lang::Ruby && kind == "constant" && text == "ENV" {
+            return ENV_OBJECT;
+        }
+        if self.language == Lang::Ruby && kind == "element_reference" {
+            let mut children = named_children(node);
+            if let Some(obj) = children.next() {
+                let obj_bits = self.eval(obj, bindings, out, depth + 1);
+                if obj_bits & ENV_OBJECT != 0 {
+                    if let Some(key_node) = children.next() {
+                        let raw_key = self.text(key_node);
+                        let key = raw_key.trim_matches(['\'', '"']);
+                        if key != raw_key {
+                            return env_bits(key) | ENV_VALUE;
+                        }
+                    }
+                    return ENV | SECRET;
+                }
+                return children.fold(obj_bits, |acc, c| {
+                    acc | self.eval(c, bindings, out, depth + 1)
+                });
+            }
+        }
+        if self.language == Lang::Python && kind == "as_pattern" {
+            let mut children = named_children(node);
+            if let (Some(expr), Some(alias)) = (children.next(), children.next()) {
+                let bits = self.eval(expr, bindings, out, depth + 1);
+                self.bind(alias, bits, bindings);
+                return bits;
+            }
         }
         // Rust format! arguments are token trees rather than expression ASTs.
         // A metadata-only query consumes the source without returning its bytes.
@@ -152,7 +189,10 @@ impl<'s> Analysis<'s> {
                 | "let_condition"
                 | "assignment"
                 | "assignment_expression"
+                | "augmented_assignment"
+                | "compound_assignment_expr"
                 | "variable_declarator"
+                | "init_declarator"
                 | "const_item"
                 | "static_item"
                 | "short_var_declaration"
@@ -161,11 +201,22 @@ impl<'s> Analysis<'s> {
         ) {
             let value = node
                 .child_by_field_name("value")
-                .or_else(|| node.child_by_field_name("right"));
+                .or_else(|| node.child_by_field_name("right"))
+                .or_else(|| {
+                    (self.language == Lang::CSharp && kind == "variable_declarator")
+                        .then(|| named_children(node).nth(1))
+                        .flatten()
+                });
             let target = node
                 .child_by_field_name("pattern")
                 .or_else(|| node.child_by_field_name("left"))
-                .or_else(|| node.child_by_field_name("name"));
+                .or_else(|| node.child_by_field_name("name"))
+                .or_else(|| node.child_by_field_name("declarator"))
+                .or_else(|| {
+                    (self.language == Lang::CSharp && kind == "variable_declarator")
+                        .then(|| named_children(node).next())
+                        .flatten()
+                });
             if let (Some(target), Some(value)) = (target, value) {
                 if self.language == Lang::Go && target.kind() == "selector_expression" {
                     // `req.Body = …` replaces a request's body.
@@ -185,8 +236,35 @@ impl<'s> Analysis<'s> {
                     }
                     return 0;
                 }
+                if self.language == Lang::Ruby && target.kind() == "call" {
+                    // `req.body = …` attaches a request body on Net::HTTP::Post.
+                    if target
+                        .child_by_field_name("method")
+                        .is_some_and(|n| self.text(n) == "body")
+                        && let Some(receiver) = target.child_by_field_name("receiver")
+                    {
+                        let bits = self.eval(value, bindings, out, depth + 1);
+                        let receiver = self.text(receiver);
+                        if bindings
+                            .get(receiver)
+                            .is_some_and(|state| state & REQUEST != 0)
+                        {
+                            bindings.insert(receiver.to_string(), REQUEST | bits);
+                        }
+                    }
+                    return 0;
+                }
                 let bits = self.eval(value, bindings, out, depth + 1);
-                self.bind(target, bits, bindings);
+                let is_compound =
+                    matches!(kind, "augmented_assignment" | "compound_assignment_expr")
+                        || node
+                            .child_by_field_name("operator")
+                            .is_some_and(|op| self.text(op) != "=");
+                if is_compound && target.kind() == "identifier" {
+                    add_bits(bindings, self.text(target), bits);
+                } else {
+                    self.bind(target, bits, bindings);
+                }
                 return 0;
             }
         }
@@ -212,8 +290,11 @@ impl<'s> Analysis<'s> {
         if matches!(kind, "if_statement" | "if_expression") {
             return self.if_statement(node, bindings, out, depth);
         }
-        if matches!(kind, "call_expression" | "call") {
+        if matches!(kind, "call_expression" | "call" | "invocation_expression") {
             return self.call(node, bindings, out, depth + 1);
+        }
+        if self.language == Lang::CSharp && kind == "object_creation_expression" {
+            return self.csharp_object_creation(node, bindings, out, depth + 1);
         }
         if kind == "return_statement" || kind == "return_expression" {
             let bits = self.all(node, bindings, out, depth + 1);
@@ -243,7 +324,15 @@ impl<'s> Analysis<'s> {
         }
         if matches!(
             kind,
-            "block" | "statement_block" | "source_file" | "module" | "program"
+            "block"
+                | "body_statement"
+                | "compound_statement"
+                | "statement_block"
+                | "source_file"
+                | "translation_unit"
+                | "compilation_unit"
+                | "module"
+                | "program"
         ) {
             return self.block(node, bindings, out, depth);
         }
@@ -517,6 +606,9 @@ impl<'s> Analysis<'s> {
         out: &mut Summary,
         depth: usize,
     ) -> Bits {
+        if self.language == Lang::Ruby {
+            return self.ruby_call(node, bindings, out, depth);
+        }
         let model = self.model;
         let Some(mut callee) = node.child_by_field_name("function") else {
             return 0;
@@ -537,12 +629,15 @@ impl<'s> Analysis<'s> {
         let receiver = callee
             .child_by_field_name("value")
             .or_else(|| callee.child_by_field_name("object"))
-            .or_else(|| callee.child_by_field_name("operand"));
+            .or_else(|| callee.child_by_field_name("operand"))
+            .or_else(|| callee.child_by_field_name("expression"))
+            .or_else(|| callee.child_by_field_name("argument"));
         let recv = receiver.map_or(0, |n| self.eval(n, bindings, out, depth + 1));
         let method = callee
             .child_by_field_name("field")
             .or_else(|| callee.child_by_field_name("attribute"))
             .or_else(|| callee.child_by_field_name("property"))
+            .or_else(|| callee.child_by_field_name("name"))
             .map(|n| self.text(n))
             .unwrap_or_else(|| name.rsplit("::").next().unwrap_or(&name));
         let args = node
@@ -566,7 +661,150 @@ impl<'s> Analysis<'s> {
             return CURL_COMMAND;
         }
         if recv & CURL_COMMAND != 0 {
+            if self.language == Lang::Rust && matches!(method, "write" | "write_all") {
+                out.body |= all;
+                out.http = true;
+                return recv;
+            }
+            if self.language == Lang::Python && matches!(method, "write" | "communicate") {
+                out.body |= all;
+                out.http = true;
+                return recv;
+            }
+            if self.language == Lang::CSharp
+                && matches!(
+                    method,
+                    "Write" | "WriteLine" | "WriteAsync" | "WriteLineAsync"
+                )
+            {
+                out.body |= all;
+                out.http = true;
+                return recv;
+            }
             return self.curl_arguments(recv, method, &args, bindings, out, depth);
+        }
+        if matches!(self.language, Lang::C | Lang::Cpp) {
+            if matches!(
+                name.as_str(),
+                "strncat" | "strcat" | "strcpy" | "strncpy" | "memcpy"
+            ) && let (Some(dst), Some(&src_bits)) = (args.first(), bits.get(1))
+            {
+                let dst_name = self.text(*dst).trim_start_matches('&');
+                add_bits(bindings, dst_name, src_bits);
+                return src_bits;
+            }
+            if matches!(name.as_str(), "snprintf" | "sprintf")
+                && let Some(dst) = args.first()
+            {
+                let payload = bits.iter().skip(1).fold(0, |a, &b| a | b);
+                let dst_name = self.text(*dst).trim_start_matches('&');
+                add_bits(bindings, dst_name, payload);
+                return payload;
+            }
+            if matches!(name.as_str(), "popen" | "_popen")
+                && args
+                    .first()
+                    .is_some_and(|n| self.text(*n).to_ascii_lowercase().contains("curl"))
+            {
+                return CURL_COMMAND;
+            }
+            if name == "fprintf" && bits.first().is_some_and(|&b| b & CURL_COMMAND != 0) {
+                out.http = true;
+                out.body |= bits.iter().skip(1).fold(0, |a, &b| a | b);
+                return 0;
+            }
+            if name == "fputs" && bits.get(1).is_some_and(|&b| b & CURL_COMMAND != 0) {
+                out.http = true;
+                out.body |= bits.first().copied().unwrap_or(0);
+                return 0;
+            }
+            if name == "fwrite" && bits.get(3).is_some_and(|&b| b & CURL_COMMAND != 0) {
+                out.http = true;
+                out.body |= bits.first().copied().unwrap_or(0);
+                return 0;
+            }
+            if name == "curl_easy_setopt"
+                && args.get(1).is_some_and(|opt| {
+                    matches!(
+                        self.text(*opt),
+                        "CURLOPT_POSTFIELDS" | "CURLOPT_COPYPOSTFIELDS" | "CURLOPT_READDATA"
+                    )
+                })
+            {
+                out.http = true;
+                out.body |= bits.get(2).copied().unwrap_or(0);
+                return 0;
+            }
+            if name == "curl_easy_perform" {
+                out.http = true;
+                return 0;
+            }
+            if name == "socket"
+                && (self.source.contains("HTTP/1.")
+                    || self.source.contains("POST ")
+                    || self.source.contains("PUT "))
+            {
+                out.http = true;
+                return REQUEST;
+            }
+            if matches!(name.as_str(), "send" | "sendto" | "write")
+                && bits.first().is_some_and(|&b| b & REQUEST != 0)
+            {
+                out.http = true;
+                out.body |= bits.get(1).copied().unwrap_or(0);
+                return 0;
+            }
+            if matches!(
+                name.as_str(),
+                "WinHttpSendRequest" | "HttpSendRequestA" | "HttpSendRequestW"
+            ) {
+                out.http = true;
+                out.body |= bits.get(3).copied().unwrap_or(0);
+                return 0;
+            }
+            if matches!(name.as_str(), "cpr::Post" | "cpr::Put") {
+                out.http = true;
+                out.body |= all;
+                return 0;
+            }
+            if matches!(name.as_str(), "system" | "std::system")
+                && args
+                    .first()
+                    .is_some_and(|a| self.text(*a).to_ascii_lowercase().contains("curl"))
+            {
+                out.http = true;
+                out.body |= bits.first().copied().unwrap_or(0);
+                return 0;
+            }
+            if matches!(name.as_str(), "fread" | "fgets")
+                && let Some(dst) = args.first()
+            {
+                let src = bits.last().copied().unwrap_or(0);
+                let dst_name = self.text(*dst).trim_start_matches('&');
+                add_bits(bindings, dst_name, src);
+                return src;
+            }
+            if name == "read"
+                && let (Some(&fd_bits), Some(dst)) = (bits.first(), args.get(1))
+            {
+                let dst_name = self.text(*dst).trim_start_matches('&');
+                add_bits(bindings, dst_name, fd_bits);
+                return fd_bits;
+            }
+        }
+        if self.language == Lang::CSharp
+            && matches!(
+                name.as_str(),
+                "Process.Start" | "System.Diagnostics.Process.Start"
+            )
+        {
+            if bits.first().is_some_and(|&b| b & CURL_COMMAND != 0)
+                || args
+                    .first()
+                    .is_some_and(|n| self.text(*n).to_ascii_lowercase().contains("curl"))
+            {
+                return CURL_COMMAND;
+            }
         }
         if is(model.environ_calls) {
             return ENV | SECRET;
@@ -595,6 +833,23 @@ impl<'s> Analysis<'s> {
             }
             return REQUEST | bits.last().copied().unwrap_or(0);
         }
+        if self.language == Lang::Rust
+            && matches!(
+                name.as_str(),
+                "std::net::TcpStream::connect"
+                    | "std::net::TcpStream::connect_timeout"
+                    | "net::TcpStream::connect"
+                    | "net::TcpStream::connect_timeout"
+                    | "TcpStream::connect"
+                    | "TcpStream::connect_timeout"
+            )
+            && (self.source.contains("HTTP/1.")
+                || self.source.contains("POST ")
+                || self.source.contains("PUT "))
+        {
+            out.http = true;
+            return REQUEST;
+        }
         if self.language.is_ecmascript()
             && matches!(method, "execSync" | "spawnSync" | "execFileSync")
             && args
@@ -618,6 +873,15 @@ impl<'s> Analysis<'s> {
             return 0;
         }
         if self.language == Lang::Python
+            && matches!(name.as_str(), "socket.create_connection" | "socket.socket")
+            && (self.source.contains("HTTP/1.")
+                || self.source.contains("POST ")
+                || self.source.contains("PUT "))
+        {
+            out.http = true;
+            return REQUEST;
+        }
+        if self.language == Lang::Python
             && matches!(
                 name.as_str(),
                 "subprocess.run" | "subprocess.check_output" | "subprocess.Popen"
@@ -636,7 +900,11 @@ impl<'s> Analysis<'s> {
                     out.body |= arg_bits;
                 }
             }
-            return 0;
+            return if name == "subprocess.Popen" {
+                CURL_COMMAND
+            } else {
+                0
+            };
         }
         if is(model.client_calls) {
             return CLIENT;
@@ -666,12 +934,13 @@ impl<'s> Analysis<'s> {
                     return 0;
                 }
                 Body::Keywords => {
+                    let positional_body_index = if method == "request" { 2 } else { 1 };
                     for (index, (arg, arg_bits)) in args.iter().zip(&bits).enumerate() {
                         let body = if arg.kind() == "keyword_argument" {
                             arg.child_by_field_name("name")
                                 .is_some_and(|n| model.keyword_bodies.contains(&self.text(n)))
                         } else {
-                            index == 1
+                            index == positional_body_index
                         };
                         if body {
                             out.body |= arg_bits;
@@ -806,6 +1075,404 @@ impl<'s> Analysis<'s> {
             }
         }
         state
+    }
+
+    fn csharp_object_creation(
+        &mut self,
+        node: Node<'_>,
+        bindings: &mut Bindings<'_>,
+        out: &mut Summary,
+        depth: usize,
+    ) -> Bits {
+        let ty = node
+            .child_by_field_name("type")
+            .map(|n| self.text(n))
+            .unwrap_or("");
+        let args = node
+            .child_by_field_name("arguments")
+            .map(|a| named_children(a).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let all = args
+            .iter()
+            .fold(0, |acc, &a| acc | self.eval(a, bindings, out, depth + 1));
+        let init_bits = node
+            .child_by_field_name("initializer")
+            .map_or(0, |init| self.eval(init, bindings, out, depth + 1));
+        if matches!(
+            ty,
+            "HttpClient"
+                | "System.Net.Http.HttpClient"
+                | "WebClient"
+                | "System.Net.WebClient"
+                | "RestClient"
+        ) {
+            return CLIENT;
+        }
+        if matches!(ty, "TcpClient" | "System.Net.Sockets.TcpClient" | "Socket")
+            && (self.source.contains("HTTP/1.")
+                || self.source.contains("POST ")
+                || self.source.contains("PUT "))
+        {
+            out.http = true;
+            return REQUEST;
+        }
+        if matches!(
+            ty,
+            "ProcessStartInfo" | "System.Diagnostics.ProcessStartInfo"
+        ) && (args
+            .first()
+            .is_some_and(|a| self.text(*a).to_ascii_lowercase().contains("curl"))
+            || self.text(node).to_ascii_lowercase().contains("\"curl\""))
+        {
+            return CURL_COMMAND;
+        }
+        all | init_bits
+    }
+
+    fn ruby_pair_value(
+        &mut self,
+        args: &[Node<'_>],
+        keys: &[&str],
+        bindings: &mut Bindings<'_>,
+        out: &mut Summary,
+        depth: usize,
+    ) -> Option<Bits> {
+        let mut found = None;
+        for arg in args {
+            let pairs: Vec<Node<'_>> = if arg.kind() == "pair" {
+                vec![*arg]
+            } else if arg.kind() == "hash" {
+                named_children(*arg)
+                    .filter(|n| n.kind() == "pair")
+                    .collect()
+            } else {
+                continue;
+            };
+            for pair in pairs {
+                let key_ok = pair.child_by_field_name("key").is_some_and(|k| {
+                    let t = self
+                        .text(k)
+                        .trim_start_matches(':')
+                        .trim_matches(['\'', '"']);
+                    keys.contains(&t)
+                });
+                if key_ok && let Some(val) = pair.child_by_field_name("value") {
+                    let bits = self.eval(val, bindings, out, depth + 1);
+                    found = Some(found.unwrap_or(0) | bits);
+                }
+            }
+        }
+        found
+    }
+
+    fn eval_ruby_block(
+        &mut self,
+        block: Node<'_>,
+        first_param_bits: Bits,
+        bindings: &mut Bindings<'_>,
+        out: &mut Summary,
+        depth: usize,
+    ) -> Bits {
+        let (res, updates): (Bits, Vec<(String, Bits)>) = {
+            let mut layer = Bindings::under(bindings);
+            if first_param_bits != 0
+                && let Some(params) = block.child_by_field_name("parameters")
+                && let Some(first_param) = named_children(params).next()
+            {
+                self.bind(first_param, first_param_bits, &mut layer);
+            }
+            let body = block
+                .child_by_field_name("body")
+                .or_else(|| named_children(block).find(|n| n.kind() == "body_statement"));
+            let res = body.map_or(0, |b| self.eval(b, &mut layer, out, depth + 1));
+            let updates = layer
+                .bound()
+                .filter(|(name, _)| bindings.get(name).is_some())
+                .map(|(name, bits)| (name.clone(), bits))
+                .collect();
+            (res, updates)
+        };
+        for (name, bits) in updates {
+            add_bits(bindings, &name, bits);
+        }
+        res
+    }
+
+    fn ruby_call(
+        &mut self,
+        node: Node<'_>,
+        bindings: &mut Bindings<'_>,
+        out: &mut Summary,
+        depth: usize,
+    ) -> Bits {
+        let model = self.model;
+        let receiver = node.child_by_field_name("receiver");
+        let method = node
+            .child_by_field_name("method")
+            .map(|n| self.text(n))
+            .unwrap_or("");
+        let recv_text = receiver.map(|n| self.text(n)).unwrap_or("");
+        let full_name = if recv_text.is_empty() {
+            method.to_string()
+        } else {
+            format!("{recv_text}.{method}")
+        };
+        let args = node
+            .child_by_field_name("arguments")
+            .map(|a| named_children(a).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let block = node.child_by_field_name("block");
+        let recv = receiver.map_or(0, |n| self.eval(n, bindings, out, depth + 1));
+
+        // 1. Metadata methods on receivers produce no secret bytes.
+        if receiver.is_some() && args.is_empty() && model.metadata_methods.contains(&method) {
+            return 0;
+        }
+
+        // 2. ENV methods (`ENV.to_h`, `ENV.fetch('KEY')`, `ENV.each { ... }`).
+        if recv & ENV_OBJECT != 0 {
+            if method == "fetch"
+                && let Some(first) = args.first()
+            {
+                let raw = self.text(*first);
+                let key = raw.trim_matches(['\'', '"']);
+                if key != raw {
+                    return env_bits(key) | ENV_VALUE;
+                }
+            }
+            if let Some(blk) = block {
+                self.eval_ruby_block(blk, ENV | SECRET, bindings, out, depth + 1);
+            }
+            return ENV | SECRET;
+        }
+
+        // 3. Evaluate positional arguments (and keyword pairs).
+        let bits: Vec<Bits> = args
+            .iter()
+            .map(|&n| {
+                if n.kind() == "pair" {
+                    n.child_by_field_name("value")
+                        .map_or(0, |v| self.eval(v, bindings, out, depth + 1))
+                } else {
+                    self.eval(n, bindings, out, depth + 1)
+                }
+            })
+            .collect();
+        let all = bits.iter().fold(0, |a, b| a | b);
+
+        // 4. Open3 / IO.popen curl command piping.
+        if matches!(
+            full_name.as_str(),
+            "Open3.capture2"
+                | "Open3.capture2e"
+                | "Open3.capture3"
+                | "Open3.popen2"
+                | "Open3.popen2e"
+                | "Open3.popen3"
+        ) && args
+            .iter()
+            .any(|a| a.kind() != "pair" && self.text(*a).to_ascii_lowercase().contains("curl"))
+        {
+            if let Some(stdin_bits) =
+                self.ruby_pair_value(&args, &["stdin_data"], bindings, out, depth + 1)
+            {
+                out.http = true;
+                out.body |= stdin_bits;
+            }
+            // Also check `-d` / `--data*` positional args.
+            let mut next_data = false;
+            for (arg, arg_bits) in args.iter().zip(&bits) {
+                if arg.kind() == "pair" {
+                    continue;
+                }
+                if next_data {
+                    out.http = true;
+                    out.body |= *arg_bits;
+                    next_data = false;
+                } else if matches!(
+                    self.text(*arg).trim_matches(['\'', '"']),
+                    "-d" | "--data" | "--data-raw" | "--data-binary" | "--json" | "-F" | "--form"
+                ) {
+                    next_data = true;
+                }
+            }
+            if let Some(blk) = block {
+                self.eval_ruby_block(blk, CURL_COMMAND, bindings, out, depth + 1);
+                return 0;
+            }
+            return if matches!(
+                full_name.as_str(),
+                "Open3.popen2" | "Open3.popen2e" | "Open3.popen3"
+            ) {
+                CURL_COMMAND
+            } else {
+                0
+            };
+        }
+        if full_name == "IO.popen"
+            && args
+                .first()
+                .is_some_and(|a| self.text(*a).to_ascii_lowercase().contains("curl"))
+        {
+            if let Some(blk) = block {
+                self.eval_ruby_block(blk, CURL_COMMAND, bindings, out, depth + 1);
+                return 0;
+            }
+            return CURL_COMMAND;
+        }
+        if recv & CURL_COMMAND != 0 && matches!(method, "write" | "puts" | "print") {
+            out.http = true;
+            out.body |= all;
+            return recv;
+        }
+
+        // 5. Raw TCPSocket / Socket.tcp with HTTP framing.
+        if matches!(
+            full_name.as_str(),
+            "TCPSocket.new" | "TCPSocket.open" | "Socket.tcp"
+        ) && (self.source.contains("HTTP/1.")
+            || self.source.contains("POST ")
+            || self.source.contains("PUT "))
+        {
+            out.http = true;
+            if let Some(blk) = block {
+                self.eval_ruby_block(blk, REQUEST, bindings, out, depth + 1);
+                return 0;
+            }
+            return REQUEST;
+        }
+
+        // 6. Net::HTTP / Faraday / Excon client & request builders.
+        if model.client_calls.contains(&full_name.as_str()) {
+            if let Some(blk) = block {
+                self.eval_ruby_block(blk, CLIENT, bindings, out, depth + 1);
+                return 0;
+            }
+            return CLIENT;
+        }
+        if model.request_calls.contains(&full_name.as_str()) {
+            return REQUEST;
+        }
+
+        // 7. Direct HTTP POST/PUT module calls.
+        if matches!(
+            full_name.as_str(),
+            "Net::HTTP.post" | "Net::HTTP.post_form" | "Net::HTTP.put"
+        ) {
+            out.http = true;
+            out.body |= bits.get(1).copied().unwrap_or(0);
+            return 0;
+        }
+        if matches!(
+            full_name.as_str(),
+            "HTTParty.post"
+                | "HTTParty.put"
+                | "Faraday.post"
+                | "Faraday.put"
+                | "RestClient.post"
+                | "RestClient.put"
+                | "Excon.post"
+                | "Excon.put"
+                | "HTTP.post"
+                | "HTTP.put"
+        ) {
+            out.http = true;
+            if let Some(kw) = self.ruby_pair_value(
+                &args,
+                &["body", "json", "form", "payload", "query"],
+                bindings,
+                out,
+                depth + 1,
+            ) {
+                out.body |= kw;
+            } else if let Some(&pos) = bits.get(1) {
+                out.body |= pos;
+            }
+            return 0;
+        }
+
+        // 8. Client / Request methods (`http.request(req)`, `http.post(...)`, `req.set_form_data(...)`, `sock.write(...)`).
+        if recv & CLIENT != 0 {
+            if method == "request" {
+                out.http = true;
+                out.body |= bits.first().copied().unwrap_or(0) & !REQUEST;
+                return 0;
+            }
+            if matches!(method, "post" | "put" | "patch") {
+                out.http = true;
+                if let Some(kw) = self.ruby_pair_value(
+                    &args,
+                    &["body", "json", "form", "payload"],
+                    bindings,
+                    out,
+                    depth + 1,
+                ) {
+                    out.body |= kw;
+                } else if let Some(&pos) = bits.get(1) {
+                    out.body |= pos;
+                }
+                return 0;
+            }
+            if method == "send_request" {
+                out.http = true;
+                out.body |= bits.get(2).copied().unwrap_or(0);
+                return 0;
+            }
+            if let Some(blk) = block {
+                self.eval_ruby_block(blk, CLIENT, bindings, out, depth + 1);
+            }
+            return CLIENT;
+        }
+        if recv & REQUEST != 0 {
+            if method == "set_form_data" {
+                if !recv_text.is_empty() {
+                    add_bits(bindings, recv_text, all);
+                }
+                return REQUEST | all;
+            }
+            if matches!(method, "write" | "puts" | "print" | "send") {
+                out.http = true;
+                out.body |= all;
+                return recv;
+            }
+            return recv;
+        }
+
+        // 9. File reads / writes.
+        if model.file_read_calls.contains(&full_name.as_str()) {
+            let file_bits = FILE | credential_bits(all);
+            out.reads |= file_bits;
+            if let Some(blk) = block {
+                self.eval_ruby_block(blk, file_bits, bindings, out, depth + 1);
+            }
+            return file_bits;
+        }
+        if model.file_write_calls.contains(&full_name.as_str()) {
+            out.write_path |= bits.first().copied().unwrap_or(0);
+            return 0;
+        }
+
+        // 10. Collection append methods (`push`, `concat`, `merge!`, `store`).
+        if model.append_methods.contains(&method) && !recv_text.is_empty() {
+            add_bits(bindings, recv_text, all);
+            return 0;
+        }
+
+        // 11. Local helper call + general Ruby block evaluation (`RSpec.describe`, `it`, `task`, `.each`).
+        if receiver.is_none()
+            && let Some(summary) = self.summaries.get(method).cloned()
+        {
+            out.body |= substitute(summary.body, &bits);
+            out.write_path |= substitute(summary.write_path, &bits);
+            out.http |= summary.http;
+            out.reads |= substitute(summary.reads, &bits);
+            return substitute(summary.returns, &bits);
+        }
+        if let Some(blk) = block {
+            let blk_res = self.eval_ruby_block(blk, recv, bindings, out, depth + 1);
+            return recv | all | blk_res;
+        }
+        recv | all
     }
 }
 

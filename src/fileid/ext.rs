@@ -466,7 +466,7 @@ fn detect_from_extension(path: &Path) -> Option<Claim> {
         "sh" | "bash" | "ksh" | "zsh" | "csh" | "tcsh" | "dash" | "fish" | "command" | "ebuild"
         | "eclass" => FileType::Shell,
         "py" | "pyw" | "pyi" | "pth" => FileType::Python,
-        "js" | "mjs" | "cjs" | "jsx" | "jse" => FileType::JavaScript,
+        "js" | "mjs" | "cjs" | "jsx" | "jse" | "jxa" => FileType::JavaScript,
         "ts" | "tsx" | "mts" | "cts" => FileType::TypeScript,
         // CSS and preprocessor stylesheets. There is no dedicated stylesheet
         // analyzer, and their C-like braces/`;`/`//` syntax otherwise scores as

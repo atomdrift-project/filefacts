@@ -146,9 +146,17 @@ pub(super) fn extract(project: roxmltree::Node<'_, '_>, values: &mut Values) {
             .filter(|v| !v.is_empty())
             .collect();
         let precompile = before.iter().any(|v| {
-            ["Build", "CoreCompile", "ResolveAssemblyReferences"]
-                .iter()
-                .any(|phase| v.eq_ignore_ascii_case(phase))
+            [
+                "Build",
+                "BeforeBuild",
+                "PrepareForBuild",
+                "CoreCompile",
+                "Compile",
+                "Restore",
+                "ResolveAssemblyReferences",
+            ]
+            .iter()
+            .any(|phase| v.eq_ignore_ascii_case(phase))
         });
         let mut local = globals.clone();
         for node in target.children().filter(roxmltree::Node::is_element) {

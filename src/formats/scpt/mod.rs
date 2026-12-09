@@ -89,17 +89,27 @@ impl TextReader {
     }
 }
 
-/// Whether `bytes` is a compiled AppleScript (`.scpt`, a `Fasd` stream)
-/// rather than source. A compiled script may carry a `#!/usr/bin/osascript`
-/// line ahead of its magic.
-fn is_compiled(bytes: &[u8]) -> bool {
-    let body = match bytes.strip_prefix(b"#!") {
+/// Strip an optional leading `#!...` shebang line from a compiled script.
+fn strip_shebang(bytes: &[u8]) -> &[u8] {
+    match bytes.strip_prefix(b"#!") {
         Some(rest) => memchr::memchr(b'\n', rest)
             .and_then(|nl| rest.get(nl + 1..))
             .unwrap_or_default(),
         None => bytes,
-    };
-    body.starts_with(b"Fasd")
+    }
+}
+
+/// Whether `bytes` is a compiled JXA script (`JsOsaDAS...`), with or without
+/// a leading `#!` shebang line.
+pub(crate) fn is_jxa(bytes: &[u8]) -> bool {
+    strip_shebang(bytes).starts_with(JXA_MAGIC)
+}
+
+/// Whether `bytes` is a compiled AppleScript (`.scpt`, a `Fasd` stream)
+/// rather than source. A compiled script may carry a `#!/usr/bin/osascript`
+/// line ahead of its magic.
+fn is_compiled(bytes: &[u8]) -> bool {
+    strip_shebang(bytes).starts_with(b"Fasd")
 }
 
 pub(super) fn extract(bytes: &[u8], ctx: ExtractCtx<'_>) -> Result<(), Error> {
@@ -110,7 +120,7 @@ pub(super) fn extract(bytes: &[u8], ctx: ExtractCtx<'_>) -> Result<(), Error> {
         symbols,
         ..
     } = ctx;
-    if let Some(body) = bytes.strip_prefix(JXA_MAGIC) {
+    if let Some(body) = strip_shebang(bytes).strip_prefix(JXA_MAGIC) {
         return extract_jxa(body, values, metrics);
     }
     // Plaintext AppleScript retains the generic extraction path. A compiled
@@ -241,6 +251,9 @@ pub(super) fn extract(bytes: &[u8], ctx: ExtractCtx<'_>) -> Result<(), Error> {
             "literal decode budget reached; later encoded literals were not decoded",
         );
         limitations.push(json!({"reason": "literal decode limit reached"}));
+    }
+    if analysis.admin_privileges {
+        values.insert_key(value_key!("scpt.admin_privileges"), json!(true));
     }
     values.insert_key(value_key!("scpt.limits"), json!(limitations));
     metrics.insert(metric!("scpt.handler_count"), handler_count as f64);

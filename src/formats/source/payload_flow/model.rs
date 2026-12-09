@@ -110,7 +110,7 @@ const EMPTY: Model = Model {
     file_read_calls: &[],
     file_read_methods: &[],
     file_write_calls: &[],
-    append_methods: &["push", "append", "extend", "insert"],
+    append_methods: &["push", "push_str", "append", "extend", "insert"],
     metadata_methods: &[],
     auth_methods: &[],
     header_selectors: &[],
@@ -135,11 +135,14 @@ const RUST: Model = Model {
         "reqwest::Client::builder",
         "reqwest::blocking::Client::new",
         "reqwest::blocking::Client::builder",
+        "ureq::Agent::new",
+        "ureq::AgentBuilder::new",
         "curl::easy::Easy::new",
     ],
     client_types: &[
         "reqwest::Client",
         "reqwest::blocking::Client",
+        "ureq::Agent",
         "curl::easy::Easy",
     ],
     sends: &[
@@ -152,6 +155,13 @@ const RUST: Model = Model {
         send("ureq::put", Body::None),
         send("ureq::patch", Body::None),
         send("ureq::get", Body::None),
+        send("attohttpc::post", Body::None),
+        send("attohttpc::put", Body::None),
+        send("minreq::post", Body::None),
+        send("minreq::put", Body::None),
+        send("isahc::post", Body::Arg(1)),
+        send("isahc::put", Body::Arg(1)),
+        send("surf::post", Body::None),
     ],
     sends_return_builders: true,
     body_methods: &[
@@ -164,6 +174,11 @@ const RUST: Model = Model {
         "send_bytes",
         "send_string",
         "send",
+        "with_body",
+        "with_json",
+        "with_text",
+        "write",
+        "write_all",
     ],
     client_body_methods: &["post_fields_copy"],
     file_read_calls: &[
@@ -183,7 +198,17 @@ const PYTHON: Model = Model {
     environ_members: &["os.environ"],
     env_var_calls: &["os.getenv", "os.environ.get"],
     env_var_members: &["os.environ["],
-    client_calls: &["requests.Session", "httpx.Client", "httpx.AsyncClient"],
+    client_calls: &[
+        "requests.Session",
+        "httpx.Client",
+        "httpx.AsyncClient",
+        "http.client.HTTPConnection",
+        "http.client.HTTPSConnection",
+        "urllib3.PoolManager",
+        "urllib3.HTTPConnectionPool",
+        "urllib3.HTTPSConnectionPool",
+        "aiohttp.ClientSession",
+    ],
     request_calls: &["urllib.request.Request", "urllib2.Request"],
     sends: &[
         client_send("get", Body::None),
@@ -197,33 +222,73 @@ const PYTHON: Model = Model {
         send("urllib.request.urlopen", Body::Request),
         send("urllib2.urlopen", Body::Request),
     ],
-    client_modules: &["requests.", "httpx."],
-    keyword_bodies: &["data", "json", "files"],
+    client_modules: &["requests.", "httpx.", "urllib3."],
+    body_methods: &["sendall", "send", "write", "communicate"],
+    keyword_bodies: &["data", "json", "files", "body"],
     file_read_calls: &["open"],
     file_read_methods: &["read_text", "read_bytes"],
     ..EMPTY
 };
 
 const ECMASCRIPT: Model = Model {
-    environ_members: &["process.env"],
-    env_var_members: &["process.env.", "process.env["],
-    client_calls: &["axios.create"],
-    client_modules: &["axios.", "http.", "https.", "got.", "undici."],
+    environ_members: &[
+        "process.env",
+        "$.NSProcessInfo.processInfo.environment",
+        "NSProcessInfo.processInfo.environment",
+    ],
+    env_var_members: &[
+        "process.env.",
+        "process.env[",
+        "$.NSProcessInfo.processInfo.environment.",
+        "$.NSProcessInfo.processInfo.environment[",
+    ],
+    client_calls: &[
+        "axios.create",
+        "$.NSURLSession.sharedSession",
+        "NSURLSession.sharedSession",
+    ],
+    client_modules: &[
+        "axios.",
+        "http.",
+        "https.",
+        "got.",
+        "undici.",
+        "$.NSURLConnection.",
+        "NSURLConnection.",
+    ],
+    request_calls: &[
+        "$.NSMutableURLRequest.requestWithURL",
+        "NSMutableURLRequest.requestWithURL",
+    ],
     sends: &[
         send("fetch", Body::Options),
         client_send("post", Body::Arg(1)),
         client_send("put", Body::Arg(1)),
         client_send("patch", Body::Arg(1)),
         client_send("request", Body::Options),
+        client_send("dataTaskWithRequest", Body::Request),
+        client_send("dataTaskWithRequestCompletionHandler", Body::Request),
+        send(
+            "$.NSURLConnection.sendSynchronousRequestReturningResponseError",
+            Body::Request,
+        ),
+        send(
+            "NSURLConnection.sendSynchronousRequestReturningResponseError",
+            Body::Request,
+        ),
     ],
     sends_return_builders: true,
-    body_methods: &["write", "end"],
+    body_methods: &["write", "end", "setHTTPBody"],
     file_read_calls: &[
         "fs.readFileSync",
         "fs.readFile",
         "readFileSync",
         "readFile",
         "fs.promises.readFile",
+        "$.NSString.stringWithContentsOfFileEncodingError",
+        "$.NSData.dataWithContentsOfFile",
+        "NSString.stringWithContentsOfFileEncodingError",
+        "NSData.dataWithContentsOfFile",
     ],
     ..EMPTY
 };
@@ -257,12 +322,93 @@ const GO: Model = Model {
 };
 
 /// The [`Model`] of an analysed language.
+const RUBY: Model = Model {
+    client_calls: &[
+        "Net::HTTP.new",
+        "Net::HTTP.start",
+        "Faraday.new",
+        "Excon.new",
+    ],
+    request_calls: &[
+        "Net::HTTP::Post.new",
+        "Net::HTTP::Put.new",
+        "Net::HTTP::Patch.new",
+    ],
+    body_methods: &["body=", "set_form_data", "write", "puts", "print", "send"],
+    file_read_calls: &[
+        "File.read",
+        "File.binread",
+        "IO.read",
+        "IO.binread",
+        "File.open",
+    ],
+    file_write_calls: &["File.write", "File.binwrite", "IO.write"],
+    append_methods: &["push", "concat", "merge!", "store"],
+    metadata_methods: &[
+        "length", "size", "bytesize", "empty?", "nil?", "key?", "has_key?", "include?",
+    ],
+    ..EMPTY
+};
+
+const C_FAMILY: Model = Model {
+    env_var_calls: &["getenv", "std::getenv", "secure_getenv", "_wgetenv"],
+    client_calls: &["curl_easy_init"],
+    file_read_calls: &["fopen", "open", "std::ifstream"],
+    ..EMPTY
+};
+
+const CSHARP: Model = Model {
+    environ_calls: &[
+        "Environment.GetEnvironmentVariables",
+        "System.Environment.GetEnvironmentVariables",
+    ],
+    env_var_calls: &[
+        "Environment.GetEnvironmentVariable",
+        "System.Environment.GetEnvironmentVariable",
+    ],
+    sends: &[
+        client_send("PostAsync", Body::Arg(1)),
+        client_send("PutAsync", Body::Arg(1)),
+        client_send("PatchAsync", Body::Arg(1)),
+        client_send("PostAsJsonAsync", Body::Arg(1)),
+        client_send("PutAsJsonAsync", Body::Arg(1)),
+        client_send("SendAsync", Body::Arg(0)),
+        client_send("Send", Body::Arg(0)),
+        client_send("UploadString", Body::Arg(1)),
+        client_send("UploadStringAsync", Body::Arg(1)),
+        client_send("UploadData", Body::Arg(1)),
+        client_send("UploadDataAsync", Body::Arg(1)),
+        client_send("UploadValues", Body::Arg(1)),
+    ],
+    body_methods: &["Write", "WriteAsync", "WriteLine", "WriteLineAsync"],
+    file_read_calls: &[
+        "File.ReadAllText",
+        "File.ReadAllBytes",
+        "File.ReadAllLines",
+        "File.ReadAllTextAsync",
+        "File.ReadAllBytesAsync",
+        "System.IO.File.ReadAllText",
+        "System.IO.File.ReadAllBytes",
+    ],
+    file_write_calls: &[
+        "File.WriteAllText",
+        "File.WriteAllBytes",
+        "System.IO.File.WriteAllText",
+        "System.IO.File.WriteAllBytes",
+    ],
+    metadata_methods: &["Length", "Count", "Any"],
+    ..EMPTY
+};
+
 pub(super) fn model(language: Lang) -> Option<&'static Model> {
     match language {
         Lang::Rust => Some(&RUST),
         Lang::Python => Some(&PYTHON),
         Lang::JavaScript | Lang::TypeScript => Some(&ECMASCRIPT),
         Lang::Go => Some(&GO),
+        Lang::Ruby => Some(&RUBY),
+        Lang::C | Lang::Cpp => Some(&C_FAMILY),
+        Lang::CSharp => Some(&CSHARP),
         _ => None,
     }
 }
