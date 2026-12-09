@@ -63,7 +63,15 @@ fn mime_message(sniff: &Sniff<'_>) -> bool {
     }
     let mut seen = [false; REQUIRED_FIELDS.len()];
     let mut has_field = false;
-    let prefix = sniff.data.get(..HEADER_LIMIT).unwrap_or(sniff.data);
+    let data = strip_utf8_bom(sniff.data);
+    // Exports sometimes wrap the entire message in a quote. Treat that
+    // wrapper as framing only when the message also ends with a quote.
+    let data = if data.last() == Some(&b'"') {
+        data.strip_prefix(b"\"").unwrap_or(data)
+    } else {
+        data
+    };
+    let prefix = data.get(..HEADER_LIMIT).unwrap_or(data);
     for line in prefix.split_inclusive(|&byte| byte == b'\n') {
         let Some(line) = line.strip_suffix(b"\n") else {
             break;

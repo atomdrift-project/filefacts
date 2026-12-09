@@ -468,6 +468,9 @@ fn detect_from_extension(path: &Path) -> Option<Claim> {
         "py" | "pyw" | "pyi" | "pth" => FileType::Python,
         "js" | "mjs" | "cjs" | "jsx" | "jse" | "jxa" => FileType::JavaScript,
         "ts" | "tsx" | "mts" | "cts" => FileType::TypeScript,
+        // Kusto queries are data, not JavaScript. Their let bindings, quoted
+        // process names and // comments otherwise trigger JavaScript heuristics.
+        "kql" => return Some(Claim::text_language()),
         // CSS and preprocessor stylesheets. There is no dedicated stylesheet
         // analyzer, and their C-like braces/`;`/`//` syntax otherwise scores as
         // JavaScript under content heuristics — which fires JS AST rules

@@ -209,6 +209,10 @@ fn unnamed_mime_message_identifies_the_message_over_its_body() {
     let detection = detect(path, &message).unwrap();
     assert_eq!(detection.file_type, FileType::Text);
     assert_eq!(detection.source, DetectionSource::Heuristic);
+    let mut quoted = b"\xef\xbb\xbf\"".to_vec();
+    quoted.extend(&message);
+    quoted.push(b'"');
+    assert_eq!(detect(path, &quoted).unwrap().file_type, FileType::Text);
     assert_eq!(
         super::super::text_shapes::shape_of(&super::super::sniff::Sniff::new(path, header)),
         None,
@@ -588,5 +592,29 @@ fn vhdx_identifier_and_header_make_opaque_data() {
     assert!(
         detect(Path::new("opaque"), &image)
             .is_none_or(|d| d.file_type != FileType::Data || d.source != DetectionSource::Magic)
+    );
+}
+
+#[test]
+fn lua_after_long_quoted_payload_overrides_javascript_name() {
+    let mut lua = b"local payload = \"".to_vec();
+    lua.extend(std::iter::repeat_n(b'A', 9000));
+    lua.extend_from_slice(
+        b"\\\"quoted\"  local function run(x) local t=setmetatable({}, {}) return getfenv() end",
+    );
+    assert_detect("payload.js", &lua, FileType::Lua);
+    assert_detect("payload", &lua, FileType::Lua);
+
+    let js =
+        b"const payload = 'local function run(x) setmetatable({}, {}) end';\nconsole.log(payload);";
+    assert_detect("payload.js", js, FileType::JavaScript);
+    let mut truncated = b"local payload = \"".to_vec();
+    truncated.extend(std::iter::repeat_n(b'A', 9000));
+    truncated.extend_from_slice(b"local function run() setmetatable({}, {}) end");
+    assert_ne!(
+        detect(Path::new("payload.js"), &truncated)
+            .unwrap()
+            .file_type,
+        FileType::Lua
     );
 }

@@ -833,6 +833,7 @@ const RULES: &[(&str, Rule)] = &[
     ("powershell_named_postscript", powershell_named_postscript),
     ("cmake", cmake),
     ("pyproject", pyproject),
+    ("lua_after_long_literal", lua_after_long_literal),
     ("language_score", language_score),
     ("filename", filename),
     ("named_text", named_text),
@@ -840,6 +841,51 @@ const RULES: &[(&str, Rule)] = &[
     ("binary_unit_file", binary_unit_file),
     ("extension", extension),
 ];
+
+/// A Lua script can put a large encoded literal before all of its scored
+/// syntax. Read past that complete assignment before asking the language
+/// scorer; a window cut inside a quoted string is not source code.
+fn lua_after_long_literal(sniff: &Sniff<'_>) -> Option<Detection> {
+    let body = sniff.data.trim_ascii_start();
+    let rest = body.strip_prefix(b"local ")?;
+    let first = *rest.first()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let name_len = rest
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+        .count();
+    let rest = rest
+        .get(name_len..)?
+        .trim_ascii_start()
+        .strip_prefix(b"=")?
+        .trim_ascii_start();
+    let quote = *rest.first()?;
+    if !matches!(quote, b'\'' | b'"') {
+        return None;
+    }
+    // An escaped quote belongs to the literal, not its end.
+    let mut escaped = false;
+    for (i, &byte) in rest.iter().enumerate().skip(1).take(4 << 20) {
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == quote {
+            if i < heuristics::SCAN_LIMIT {
+                return None;
+            }
+            let tail = rest.get(i + 1..)?.trim_ascii_start();
+            return (tail.starts_with(b"local function ")
+                && heuristics::detect_from_content(tail) == Some(FileType::Lua))
+            .then(|| Detection::heuristic(sniff, FileType::Lua));
+        } else if matches!(byte, b'\r' | b'\n') {
+            return None;
+        }
+    }
+    None
+}
 
 /// A Core Metadata header describes the file even when its long description
 /// contains prose that resembles a programming language. Require the canonical

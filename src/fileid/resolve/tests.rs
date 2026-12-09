@@ -83,6 +83,12 @@ fn bridge_extension_fallback() {
 }
 
 #[test]
+fn kusto_query_is_not_javascript() {
+    let query = b"// Hunt\nlet lookback = 24h;\nDeviceNetworkEvents\n| where InitiatingProcessFileName has_any (\"powershell\", \"python\")\n";
+    assert_eq!(file_type(Path::new("hunt.kql"), query), FileType::Text);
+}
+
+#[test]
 fn bridge_unknown() {
     // Unknown extension with no magic match falls through to Unknown.
     assert_eq!(
