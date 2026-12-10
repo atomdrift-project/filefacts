@@ -859,6 +859,13 @@ pub(super) fn scored_type(sniff: &Sniff<'_>) -> Option<FileType> {
     if body.starts_with(b"pagefind_dcd{") {
         return Some(FileType::Text);
     }
+    // Go text/template documents (Helm NOTES.txt, chart templates) quote
+    // shell commands inside `{{- if }}` / `{{ end }}` control actions that no
+    // shell can run. Three such lines mark the template; a shebang keeps a
+    // script that merely writes one through a heredoc.
+    if !body.starts_with(b"#!") && go_template_actions(head) >= 3 {
+        return Some(FileType::Text);
+    }
     // Batch, VBScript, mIRC and ircII are read line by line, verb first. That
     // runs ahead of the binary and prose guards on purpose: batch files carry
     // ANSI escapes and `echo` whole paragraphs, and the line grammar is what
@@ -1601,6 +1608,30 @@ static HTML_AC: LazyLock<AhoCorasick> = LazyLock::new(|| {
 /// The matcher stops at the first tag, so ordinary documents remain cheap.
 pub(super) fn looks_like_html(data: &[u8]) -> bool {
     HTML_AC.is_match(data)
+}
+
+/// Lines that are a Go text/template control action such as `{{- if .X }}`,
+/// `{{ end }}`, `{{- range ... }}` or `{{ include "x" . }}`.
+fn go_template_actions(head: &[u8]) -> usize {
+    const ACTIONS: [&[u8]; 8] = [
+        b"if ",
+        b"else",
+        b"end",
+        b"range ",
+        b"with ",
+        b"define ",
+        b"template ",
+        b"include ",
+    ];
+    head.split(|&b| b == b'\n')
+        .filter(|line| {
+            let Some(rest) = line.trim_ascii().strip_prefix(b"{{") else {
+                return false;
+            };
+            let rest = rest.strip_prefix(b"-").unwrap_or(rest).trim_ascii_start();
+            ACTIONS.iter().any(|a| rest.starts_with(a))
+        })
+        .count()
 }
 
 #[cfg(test)]

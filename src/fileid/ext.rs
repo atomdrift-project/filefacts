@@ -737,9 +737,11 @@ fn detect_from_extension(path: &Path) -> Option<Claim> {
         "sha256sum" | "sha512sum" | "sha1sum" | "md5sum" | "sha256" | "sha512" | "checksum"
         | "checksums" | "b64" | "base64" => return Some(Claim::text_language()),
         // Configuration syntaxes and the languages with no analyzer here
-        // (Erlang, Elvish, Nushell). Their values and comments quote other
-        // languages' tokens, which is not those languages.
-        "toml" | "ini" | "cfg" | "conf" | "properties" | "erl" | "hrl" | "elv" | "nu" => {
+        // (Erlang, Elvish, Nushell, NSIS). Their values and comments quote other
+        // languages' tokens, which is not those languages: a decoded NSIS
+        // install script that writes out a PowerShell helper is still NSIS.
+        "toml" | "ini" | "cfg" | "conf" | "properties" | "erl" | "hrl" | "elv" | "nu" | "nsi"
+        | "nsh" => {
             return Some(Claim::text_language());
         }
         // Prose names. A body that is plainly a language is that language;

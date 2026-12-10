@@ -243,6 +243,17 @@ fn pagefind_fragment_is_text() {
 }
 
 #[test]
+fn helm_notes_template_is_not_shell() {
+    let notes = b"Release: {{ .Release.Name }}\n{{- if contains \"NodePort\" .Values.service.type }}\n  export NODE_PORT=$(kubectl get svc -o jsonpath=\"{.spec.ports[0].nodePort}\")\n  echo http://$NODE_IP:$NODE_PORT\n{{- else if contains \"ClusterIP\" .Values.service.type }}\n  export POD_NAME=$(kubectl get pods -o name)\n  kubectl port-forward $POD_NAME 8080:80\n{{- end }}\n";
+    assert_eq!(detect_from_content(notes), Some(FileType::Text));
+    let script = b"#!/bin/sh\ncat > notes.txt <<'EOF'\n{{- if .X }}\n{{- else }}\n{{- end }}\nEOF\nexport A=$(id -u)\necho $A\n";
+    let shebang = crate::fileid::detect(std::path::Path::new("render"), script);
+    assert_eq!(shebang.map(|d| d.file_type), Some(FileType::Shell));
+    let named = crate::fileid::detect(std::path::Path::new("NOTES.txt"), notes);
+    assert_eq!(named.map(|d| d.file_type), Some(FileType::Text));
+}
+
+#[test]
 fn python_name_main() {
     let data = b"if __name__ == '__main__':\n    main()\n";
     assert_eq!(detect_from_content(data), Some(FileType::Python));

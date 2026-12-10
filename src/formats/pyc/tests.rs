@@ -136,6 +136,37 @@ fn surfaces_header_and_filenames() {
 }
 
 #[test]
+fn short_ascii_length_byte_is_not_part_of_the_filename() {
+    // co_filename as marshal writes it: a `z` tag (FLAG_REF-tagged or not)
+    // and a one-byte length. Lengths 50 (`2`) and 58 (`:`) are path bytes.
+    for (tag, path) in [
+        (
+            0xDA_u8,
+            &b"/home/carl/Desktop/RadBoy/radboy/Unified/bareCA.py"[..],
+        ),
+        (
+            0xFA,
+            b"/home/karl/Desktop/RadBoy/radboy/ExportUtility/__init__.py",
+        ),
+        (b'z', b"/home/carl/Desktop/RadBoy/radboy/Unified/bareCA.py"),
+    ] {
+        let mut body = vec![0x00, tag, u8::try_from(path.len()).unwrap()];
+        body.extend_from_slice(path);
+        body.push(0);
+        let (v, _) = run(&build_pyc(3531, 0, 1, 1, &body));
+        let files = v
+            .get("pyc.source_files")
+            .and_then(|x| x.as_array())
+            .unwrap();
+        assert_eq!(
+            files[0].as_str(),
+            std::str::from_utf8(path).ok(),
+            "{tag:#x}"
+        );
+    }
+}
+
+#[test]
 fn hash_based_emits_hash_key_not_timestamp() {
     let body = b"\x10/build/foo.py\x00".to_vec();
     let pyc = build_pyc(3439, 0x01, 0, 0, &body);

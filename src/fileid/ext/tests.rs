@@ -493,6 +493,8 @@ fn analyzer_less_languages_and_configs_are_named_text() {
         "config.nu",
         "x.toml",
         "x.conf",
+        "[NSIS].nsi",
+        "include.nsh",
     ] {
         assert_eq!(
             claim(Path::new(name)),

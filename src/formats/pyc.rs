@@ -201,6 +201,7 @@ fn scan_source_files(body: &[u8]) -> Vec<String> {
             i += 1;
             continue;
         }
+        let start = skip_short_ascii_header(body, start, after);
         if let Some(Ok(s)) = body.get(start..after).map(std::str::from_utf8)
             && !s.is_empty()
             && !found.iter().any(|x| x == s)
@@ -213,6 +214,32 @@ fn scan_source_files(body: &[u8]) -> Vec<String> {
         i = after;
     }
     found
+}
+
+/// Where the path in the run `start..after` begins once a marshal
+/// short-ASCII header (`z`/`Z` type, optionally `FLAG_REF`-tagged, then a
+/// one-byte length) is stepped over. The length byte of a 50-byte path is
+/// `2`, which the backward walk takes for part of the path.
+fn skip_short_ascii_header(body: &[u8], start: usize, after: usize) -> usize {
+    let is_short_ascii = |b: u8| matches!(b & 0x7f, b'z' | b'Z');
+    let names_rest = |len_at: usize| {
+        body.get(len_at)
+            .is_some_and(|&len| usize::from(len) == after - len_at - 1)
+    };
+    // A tag outside the run (`FLAG_REF` set): only the length byte is in it.
+    if start
+        .checked_sub(1)
+        .and_then(|t| body.get(t))
+        .is_some_and(|&t| is_short_ascii(t))
+        && names_rest(start)
+    {
+        return start + 1;
+    }
+    // A plain `z`/`Z` tag is itself a path byte: both are in the run.
+    if body.get(start).is_some_and(|&t| is_short_ascii(t)) && names_rest(start + 1) {
+        return start + 2;
+    }
+    start
 }
 
 fn is_path_byte(b: u8) -> bool {

@@ -373,10 +373,13 @@ pub(crate) fn recover_generic(data: &[u8]) -> Option<XorPayload> {
         }
 
         // 3b. Script/source hypothesis: per-lane printable-ASCII key recovery.
+        // A zero lane passes plaintext through, so a key that is half or more
+        // zero means the input is already readable text (a path list or a
+        // checksum manifest), not an XOR payload.
         let mut text_key = [0u8; MAX_STAT_PERIOD];
         if let Some(text_buf) = text_key.get_mut(..period)
             && recover_text_key_for_period(sample, period, text_buf)
-            && text_buf.iter().any(|&b| b != 0)
+            && text_buf.iter().filter(|&&b| b == 0).count() * 2 < period
             && !text_buf.iter().all(|&b| b == 0x20)
         {
             decode_into(decode_src, text_buf, &mut decoded_head);
@@ -1456,6 +1459,29 @@ mod tests {
             FileType::Shell,
             &[b"\x42".as_slice(), b"\x03".as_slice()],
         );
+    }
+
+    #[test]
+    fn plain_text_lists_are_not_xor_payloads() {
+        // Space-free path lists and checksum manifests fall below the
+        // whitespace guard; mostly-zero "keys" must not decode them.
+        let dirs =
+            b"etc/nginx/stream-conf.d\nusr/lib/nginx/modules\nvar/cache/nginx\nvar/log/nginx\n";
+        assert!(detect_encoded_payload(dirs).is_none());
+        let mut sums = Vec::new();
+        for name in [
+            "pdf-merge/.editorconfig",
+            "pdf-merge/CHANGELOG.md",
+            "pdf-merge/LICENSE",
+            "pdf-merge/README.md",
+        ] {
+            sums.extend_from_slice(
+                b"c913575f77812b3618c2ec9d26c257e9639527567385a826107c4bcc863c413f  karriere/",
+            );
+            sums.extend_from_slice(name.as_bytes());
+            sums.push(b'\n');
+        }
+        assert!(detect_encoded_payload(&sums.repeat(8)).is_none());
     }
 
     #[test]

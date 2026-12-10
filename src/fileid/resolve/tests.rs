@@ -250,6 +250,15 @@ fn bridge_known_toml_manifests_by_basename() {
 }
 
 #[test]
+fn nsis_script_quoting_powershell_stays_text() {
+    // An excerpt of cleave's decoded install script (EX Mini 0.1.9 setup): NSIS
+    // `FileWrite` lines that write out a PowerShell helper, then nsExec runs it.
+    // The quoted helper is not the file's language.
+    let script = include_bytes!("../../../tests/fixtures/nsis-powershell-helper.nsi");
+    assert_eq!(file_type(Path::new("[NSIS].nsi"), script), FileType::Text);
+}
+
+#[test]
 fn bridge_dotenv_files_are_text() {
     assert_eq!(declared_file_type(Path::new(".env")), FileType::Text);
     assert_eq!(
