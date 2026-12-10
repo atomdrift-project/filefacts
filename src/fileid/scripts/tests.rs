@@ -223,6 +223,21 @@ fn vb_net_is_the_vb_family() {
     assert_eq!(verdict(data), Some(FileType::Vbs));
 }
 
+/// A page body injected into ASP.NET's generated VB.NET: initialized `Dim`
+/// declarations and a `Shared Sub New` constructor are the language's own.
+#[test]
+fn vb_net_page_injection_is_the_vb_family() {
+    let data = b":\",1)\n#If P=0\nEnd Sub\nShared Sub New\nDim r=HttpContext.Current.Response\n\
+Dim c=HttpContext.Current.Request.Headers(\"X-Cmd\")\nDim o=CreateObject(\"WScript.Shell\").Exec(c)\n\
+r.Write(o.StdOut.ReadAll())\nr.Flush\nr.End\nEnd Sub\nSub R(__ctrl)\n#Const P=1\n#EndIf\n";
+    assert_eq!(verdict(data), Some(FileType::Vbs));
+    let declared = b"Public Shared Function Load(ByVal p As String) As Integer\r\n\
+    Dim n As Integer = 0\r\n    Dim s = Split(p, \",\")\r\n    Return n\r\nEnd Function\r\n";
+    assert_eq!(verdict(declared), Some(FileType::Vbs));
+    // A comparison is not an initializer, and prose is not a declaration.
+    assert_eq!(verdict(b"Dim x == y\nDim the lights = off\n"), None);
+}
+
 /// Scripts pasted from web pages carry Unicode spaces between words.
 #[test]
 fn unicode_spaces_between_words() {

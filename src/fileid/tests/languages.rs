@@ -319,6 +319,7 @@ fn vbs_by_ext() {
     assert_ext("script.vbs", FileType::Vbs);
     assert_ext("script.vbe", FileType::Vbs);
     assert_ext("script.wsf", FileType::Vbs);
+    assert_ext("Default.aspx.vb", FileType::Vbs);
 }
 
 // ── Go / Rust / Swift / Objective-C / Zig / Elixir ──────────────

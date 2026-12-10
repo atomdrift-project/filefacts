@@ -91,8 +91,10 @@ fn vbs_statement(s: &[u8]) -> Grade {
             Grade::Strong
         };
     }
-    if (is(b"private") || is(b"public")) && spaced {
+    // `Friend` and `Shared` are VB.NET's own modifiers (`Shared Sub New`).
+    if (is(b"private") || is(b"public") || is(b"friend") || is(b"shared")) && spaced {
         if next_is(&[
+            b"shared",
             b"sub",
             b"function",
             b"property",
@@ -275,6 +277,16 @@ pub(super) const VB_NET_BLOCKS: &[&[u8]] = &[
 /// `Dim a, b(10), c As String`: names, each with optional bounds and type,
 /// separated by commas. "Dim the lights" is two bare words.
 fn is_dim_list(arg: &[u8]) -> bool {
+    // VB.NET initializes one name in place: `Dim r = Request`, `Dim n As
+    // Integer = 0`. The value is an expression, commas and all.
+    if let Some(eq) = memchr::memchr(b'=', arg) {
+        let (name, value) = arg.split_at(eq);
+        let value = value.get(1..).unwrap_or_default().trim_ascii();
+        return !value.is_empty()
+            && value.first() != Some(&b'=')
+            && !name.contains(&b',')
+            && is_dim_list(name);
+    }
     let arg = match arg.split_at_checked(b"preserve ".len()) {
         Some((word, tail)) if word.eq_ignore_ascii_case(b"preserve ") => tail.trim_ascii_start(),
         _ => arg,

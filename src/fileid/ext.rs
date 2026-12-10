@@ -567,7 +567,9 @@ fn detect_from_extension(path: &Path) -> Option<Claim> {
         // A Windows registry export. Its header line is magic, so a `.reg`
         // without one is typed by its content and reported as a mismatch.
         "reg" => FileType::Reg,
-        "vbs" | "vbe" | "wsf" | "wsc" | "wsh" => FileType::Vbs,
+        // VB.NET source (`.vb`) is the Visual Basic family the VBScript grammar
+        // already reads; without it a code-behind or an injected page body is text.
+        "vbs" | "vbe" | "wsf" | "wsc" | "wsh" | "vb" => FileType::Vbs,
         // `.inl` holds C++ inline/template definitions included from headers
         // (glm, pybind11); without it the content heuristic can say JavaScript.
         "c" | "h" | "cpp" | "hpp" | "cc" | "cxx" | "hxx" | "hh" | "inl" | "pas" | "dpr" | "asm"
