@@ -1590,7 +1590,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "stng"
 version = "3.1.0"
-source = "git+https://github.com/atomdrift-project/stng.git#1df17522ee7c62c90c34dbe2afb0b6bfcb208efd"
+source = "git+https://github.com/atomdrift-project/stng.git#e56b7cc3b6a61e9f801792c1c4bd322f58fdda49"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -2128,9 +2128,9 @@ dependencies = [
 
 [[package]]
 name = "ts-parser-perl"
-version = "2.1.2"
+version = "2.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fa341d283d7b153069cc069099ff95026c3a12ee1c4e9bc06f624ea7dc1b94c"
+checksum = "5086850fa3d3f83dbd51d35efa22d9b8df42e557736323a9b2392bc1a481d38f"
 dependencies = [
  "cc",
  "tree-sitter-language",
