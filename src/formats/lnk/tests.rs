@@ -548,10 +548,16 @@ fn arguments_length_counts_characters() {
 
 #[test]
 fn arguments_max_base64_run_measures_the_longest_encoded_token() {
-    let (_, m) = run(&lnk_with_arguments("-nop -enc SQBFAFgAIAAoAGkAcgBtACkA -w hidden"));
+    let (_, m) = run(&lnk_with_arguments(
+        "-nop -enc SQBFAFgAIAAoAGkAcgBtACkA -w hidden",
+    ));
     assert_eq!(m.get("lnk.arguments_max_base64_run"), Some(24.0));
     let (_, m) = run(&lnk_with_arguments(r"/c C:\Tools\backup.cmd"));
-    assert_eq!(m.get("lnk.arguments_max_base64_run"), Some(6.0), "words, not payloads");
+    assert_eq!(
+        m.get("lnk.arguments_max_base64_run"),
+        Some(6.0),
+        "words, not payloads"
+    );
 }
 
 #[test]
