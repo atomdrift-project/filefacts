@@ -343,7 +343,10 @@ pub fn unused_runtime_dependencies<'a>(
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
         })
     };
-    u64::try_from(declared.iter().filter(|d| !used(d)).count()).ok()
+    // `@types/*` holds declarations only: no shipped code can import one at
+    // run time, and only DefinitelyTyped publishes under the scope.
+    let phantom = |d: &&&str| !d.starts_with("@types/") && !used(d);
+    u64::try_from(declared.iter().filter(phantom).count()).ok()
 }
 
 /// Resolve Cargo entry points and declared modules inside the supplied members.

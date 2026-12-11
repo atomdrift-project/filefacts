@@ -542,6 +542,20 @@ fn scan_scores(data: &[u8]) -> Scores {
         if m == b"===" && (prev == Some(b'=') || rest.first() == Some(&b'=')) {
             continue;
         }
+        // A line holding nothing but `===` is a prose separator (a LICENSE
+        // splitting its exceptions), not a strict-equality expression.
+        if m == b"==="
+            && before
+                .rsplit(|&b| b == b'\n')
+                .next()
+                .is_some_and(|line| line.trim_ascii().is_empty())
+            && rest
+                .split(|&b| b == b'\n')
+                .next()
+                .is_some_and(|line| line.trim_ascii().is_empty())
+        {
+            continue;
+        }
         // Hash-prefixed prose headings can use exactly three equals signs on
         // each side. They are not JavaScript strict-equality expressions.
         if m == b"==="
@@ -583,6 +597,13 @@ fn scan_scores(data: &[u8]) -> Scores {
                 || rest
                     .first()
                     .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_'))
+        {
+            continue;
+        }
+        // "re-export to another country" and "xexport " are prose or names,
+        // not the `export NAME=value` builtin, which follows a delimiter.
+        if m == b"export "
+            && prev.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         {
             continue;
         }

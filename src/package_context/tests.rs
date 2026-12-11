@@ -360,6 +360,14 @@ fn unused_runtime_dependencies_counts_phantoms() {
 }
 
 #[test]
+fn unused_runtime_dependencies_skips_type_declaration_packages() {
+    assert_eq!(
+        unused_runtime_dependencies(["@types/json-schema", "easy-day-js"], ["./util"]),
+        Some(1)
+    );
+}
+
+#[test]
 fn unused_runtime_dependencies_abstains_without_both_sides() {
     assert_eq!(unused_runtime_dependencies([], ["x"]), None);
     // No imports observed: unused cannot be told from unparsed.

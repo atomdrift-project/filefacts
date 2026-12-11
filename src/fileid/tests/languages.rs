@@ -577,6 +577,35 @@ Original or Modified Versions may be sold by itself.\n";
     let guide = b"If you discover a problem, post a message and let the rest of us know.\n\
 Coordinate with the Applet Maintainer before sweeping changes.\n";
     assert_detect("contributing.txt", guide, FileType::Text);
+    // "re-export" twice must not read as two shell `export ` builtins.
+    let notice =
+        b"restrictions on the import, possession, use, and/or re-export to another country.\n\
+the import, or use, and re-export of software, to see if this is permitted. See\n";
+    let det = detect(Path::new("NOTICE-binary"), notice);
+    assert!(det.is_none_or(|d| d.file_type != FileType::Shell));
+}
+
+#[test]
+fn license_with_separator_lines_stays_text() {
+    // `===` alone on a line splits a LICENSE; it is not strict equality.
+    let license = b"Redistribution and use in source and binary forms, with or without\n\
+modification, are permitted provided that the following conditions are met;\n\
+the names of its contributors may not be used to endorse; let it be.\n\
+\n===\n\nThe following exceptions apply:\n\n===\n\n\
+`public_suffix_list.dat` was obtained from the list; its header reads:\n\n\
+  // This Source Code Form is subject to the terms of the Mozilla Public\n\
+  // License, v. 2.0.\n";
+    let det = detect(Path::new("LICENSE"), license);
+    assert!(det.is_none_or(|d| d.file_type != FileType::JavaScript));
+}
+
+#[test]
+fn shell_export_builtin_still_scores() {
+    assert_detect(
+        "setup",
+        b"export PATH=/usr/bin\nexport HOME=/root\n",
+        FileType::Shell,
+    );
 }
 
 #[test]
