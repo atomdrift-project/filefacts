@@ -67,6 +67,12 @@ pub(super) fn document_structure(data: &[u8]) -> bool {
         let Some(heading) = lines.find(|line| !line.trim_ascii().is_empty()) else {
             return false;
         };
+        // Static-site and MDX pages take their title from the front matter
+        // and open the body with a paragraph rather than a heading.
+        let body = heading.as_ptr() as usize - head.as_ptr() as usize;
+        if head.get(body..).is_some_and(prose_fences) {
+            return true;
+        }
         first = heading;
     }
     let document_start = first.as_ptr() as usize - head.as_ptr() as usize;
@@ -220,8 +226,12 @@ fn prose_fences(head: &[u8]) -> bool {
             if completed == 0 && super::heuristics::detect_from_content(line).is_some() {
                 return false;
             }
+            // A bold or italic lead-in is prose too.
             if completed == 1
-                && line.first().is_some_and(u8::is_ascii_alphabetic)
+                && line
+                    .iter()
+                    .find(|b| !matches!(b, b'*' | b'_'))
+                    .is_some_and(u8::is_ascii_alphabetic)
                 && line.split(|b| *b == b' ').count() >= 5
             {
                 prose_between = true;

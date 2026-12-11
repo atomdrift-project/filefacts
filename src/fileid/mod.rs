@@ -1134,8 +1134,16 @@ fn text_document(sniff: &Sniff<'_>) -> Option<Detection> {
 /// stays first for scripts renamed `.md`; actual Markdown needs both a
 /// leading heading and a complete fenced block before this applies.
 fn markdown_document(sniff: &Sniff<'_>) -> Option<Detection> {
-    (sniff.ext_type() == Some(FileType::Markdown) && markdown::document_structure(sniff.data))
-        .then(|| Detection::named(FileType::Markdown, DetectionSource::Heuristic))
+    // No interpreter runs an `.mdx` file, so its front matter marks a page
+    // however its body opens (JSX components, indented examples).
+    let mdx_page = sniff
+        .path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("mdx"))
+        && sniff.data.starts_with(b"---\n");
+    (sniff.ext_type() == Some(FileType::Markdown)
+        && (mdx_page || markdown::document_structure(sniff.data)))
+    .then(|| Detection::named(FileType::Markdown, DetectionSource::Heuristic))
 }
 
 /// Perl's POD documentation is prose whose indented examples are often C

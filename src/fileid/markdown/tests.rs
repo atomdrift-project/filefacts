@@ -334,3 +334,14 @@ fn readme_openings_that_are_not_javascript() {
         assert!(!opens_as_prose(source.as_bytes()), "{source}");
     }
 }
+
+#[test]
+fn mdx_page_with_front_matter_is_not_javascript() {
+    let doc = b"---\ntitle: Spawn\ndescription: Spawn child processes\n---\n\n\
+Spawn a child process and wait for it to finish before reading output.\n\n\
+```ts\nconst proc = Bun.spawn([\"bun\", \"--version\"]);\n```\n\n\
+You can also run the process synchronously when needed.\n\n\
+```ts\nconst done = Bun.spawnSync([\"ls\"]);\n```\n";
+    let id = FileId::from_path_and_bytes(Path::new("child-process.mdx"), doc);
+    assert_eq!(id.file_type(), FileType::Markdown);
+}

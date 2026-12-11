@@ -723,7 +723,8 @@ fn detect_from_extension(path: &Path) -> Option<Claim> {
         "rmd" | "qmd" | "rnw" => FileType::Markdown,
         // Plain Markdown is a prose name: a document keeps it by its
         // structure, a script renamed `.md` does not.
-        "md" | "markdown" => {
+        // MDX is Markdown with JSX components; the same structure test applies.
+        "md" | "markdown" | "mdx" => {
             return Some(Claim {
                 strength: Strength::Document,
                 ..Claim::of(FileType::Markdown)
