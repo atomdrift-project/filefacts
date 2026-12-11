@@ -348,7 +348,7 @@ pub(super) fn opens_as_prose(data: &[u8]) -> bool {
     if (1..=6).contains(&hashes) {
         return first.get(hashes) == Some(&b' ');
     }
-    if [&b"<h1"[..], b"<p ", b"<p>", b"<div"]
+    if [&b"<h1"[..], b"<h2", b"<h3", b"<p ", b"<p>", b"<div"]
         .iter()
         .any(|tag| first.starts_with(tag))
     {

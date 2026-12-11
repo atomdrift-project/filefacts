@@ -264,3 +264,13 @@ fn indented_example_readmes_are_not_javascript() {
         assert!(!opens_as_prose(opening.as_bytes()), "{opening}");
     }
 }
+
+/// Sponsor banners open some READMEs with a lower heading level.
+#[test]
+fn sponsor_banner_readme_is_not_javascript() {
+    let code = "\n\n```js\nconst axios = require('axios');\naxios.get('/user').then(function (r) { console.log(r); });\nmodule.exports = axios;\n```\n";
+    let doc = format!("<h3 align=\"center\">\n   Platinum sponsors\n</h3>{code}");
+    assert!(opens_as_prose(doc.as_bytes()));
+    let id = FileId::from_path_and_bytes(Path::new("README.md"), doc.as_bytes());
+    assert_eq!(id.file_type(), FileType::Markdown);
+}
