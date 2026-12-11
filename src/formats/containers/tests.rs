@@ -369,3 +369,25 @@ fn svg_closing_tag_is_case_insensitive_and_last_wins() {
     let claims: Vec<_> = svg(doc).claims.iter().map(|c| (c.start, c.end)).collect();
     assert_eq!(claims, vec![(0, end as u64)]);
 }
+
+#[test]
+fn rf64_sizes_come_from_ds64() {
+    let data = vec![0x80u8; 512];
+    let mut tail = Vec::from(*b"data");
+    tail.extend_from_slice(&u32::MAX.to_le_bytes());
+    tail.extend_from_slice(&data);
+    let riff_size = 4 + 8 + 28 + tail.len() as u64;
+    let mut out = Vec::from(*b"RF64");
+    out.extend_from_slice(&u32::MAX.to_le_bytes());
+    out.extend_from_slice(b"WAVEds64");
+    out.extend_from_slice(&28u32.to_le_bytes());
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    out.extend_from_slice(&[0; 12]);
+    out.extend_from_slice(&tail);
+
+    let cov = riff(&out);
+    assert_eq!(cov.container, Some("wav"));
+    assert!(cov.problems.is_empty(), "{:?}", cov.problems);
+    assert_eq!(cov.declared_len, Some(out.len() as u64));
+}

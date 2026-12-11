@@ -25,13 +25,22 @@ const MAX_ICON_IMAGES: usize = 512;
 
 /// RIFF: `RIFF` + u32 little-endian payload length + a 4-byte form type,
 /// then `id`/`size` chunks. Used by `.wav`, `.webp` and `.avi`. `RIFX` is
-/// the same layout with every size big-endian.
+/// the same layout with every size big-endian. `RF64` and `BW64` are the
+/// little-endian layout with 64-bit sizes held in a leading `ds64` chunk.
 pub(crate) fn riff(bytes: &[u8]) -> Coverage {
     let Some(head) = bytes.first_chunk::<12>() else {
         return header_truncated();
     };
+    let mut sizes64 = None;
     let read_size: fn([u8; 4]) -> u32 = match &head[..4] {
         b"RIFF" => u32::from_le_bytes,
+        b"RF64" | b"BW64" => {
+            sizes64 = ds64_sizes(bytes);
+            if sizes64.is_none() {
+                return header_truncated();
+            }
+            u32::from_le_bytes
+        }
         b"RIFX" => u32::from_be_bytes,
         _ => return Coverage::unrecognized(),
     };
@@ -48,7 +57,18 @@ pub(crate) fn riff(bytes: &[u8]) -> Coverage {
         form,
         read_size,
         &[b"LIST", b"INFO", b"XMP ", b"EXIF", b"ID3 "],
+        sizes64,
     )
+}
+
+/// The 64-bit `RIFF` and `data` sizes from the `ds64` chunk an `RF64` file
+/// must open with.
+fn ds64_sizes(bytes: &[u8]) -> Option<(u64, u64)> {
+    let (id, rest) = bytes.get(12..)?.split_first_chunk::<4>()?;
+    let (_len, rest) = rest.split_first_chunk::<4>()?;
+    let (riff, rest) = rest.split_first_chunk::<8>()?;
+    let data = rest.first_chunk::<8>()?;
+    (id == b"ds64").then(|| (u64::from_le_bytes(*riff), u64::from_le_bytes(*data)))
 }
 
 /// IFF: `FORM` + u32 big-endian length + form type, then `id`/`size` chunks.
@@ -72,6 +92,7 @@ pub(crate) fn iff(bytes: &[u8]) -> Coverage {
         form,
         u32::from_be_bytes,
         &[b"NAME", b"AUTH", b"ANNO", b"(c) "],
+        None,
     )
 }
 
@@ -91,10 +112,14 @@ fn walk_chunks(
     form: &'static str,
     read_size: fn([u8; 4]) -> u32,
     freeform: &[&[u8; 4]],
+    sizes64: Option<(u64, u64)>,
 ) -> Coverage {
     let mut cov = Coverage::new(form, 12);
     // The declared length covers everything after the 8-byte header.
-    let declared = u64::from(read_size([head[4], head[5], head[6], head[7]]));
+    let declared = sizes64.map_or_else(
+        || u64::from(read_size([head[4], head[5], head[6], head[7]])),
+        |(riff, _)| riff,
+    );
     cov.declared_len = Some(declared.saturating_add(8));
     if declared.saturating_add(8) > bytes.len() as u64 {
         cov.problem("declared size exceeds file");
@@ -112,7 +137,14 @@ fn walk_chunks(
         && seen < MAX_REGIONS
     {
         let id = [i0, i1, i2, i3];
-        let size = crate::bytes::sat_usize(read_size([s0, s1, s2, s3]));
+        let mut size = crate::bytes::sat_usize(read_size([s0, s1, s2, s3]));
+        // An all-ones `data` size defers to the `ds64` value.
+        if let Some((_, data)) = sizes64
+            && &id == b"data"
+            && read_size([s0, s1, s2, s3]) == u32::MAX
+        {
+            size = crate::bytes::sat_usize(data);
+        }
         let body = at + 8;
         let Some(end) = body.checked_add(size) else {
             cov.problem("chunk size overflows");

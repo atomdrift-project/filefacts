@@ -795,7 +795,9 @@ fn first_byte_signature(p: &Probe<'_, '_>) -> Option<Found> {
                 // this line. REGEDIT4 is the Windows 9x/NT4 spelling; the
                 // Windows 2000+ one is handled in the `W` arm below.
                 Some((FileType::Reg, DetectionSource::Magic))
-            } else if (data.starts_with(b"RIFF") || data.starts_with(b"RIFX")) && data.len() >= 12 {
+            } else if matches!(data.first_chunk::<4>(), Some(b"RIFF" | b"RIFX" | b"RF64"))
+                && data.len() >= 12
+            {
                 // RIFF container: `RIFF` + u32 length + form type. WAVE, WEBP,
                 // AVI and animated cursors (`ACON`) share the wrapper, so the
                 // form type at offset 8 decides.
