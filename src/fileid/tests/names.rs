@@ -366,3 +366,20 @@ fn gcc_specs_section_identifies_extensionless_text() {
     let binary = detect(Path::new("specs"), b"\x7fELF\x02\x01\x01\0*self_spec:\n");
     assert!(binary.is_none() || binary.unwrap().file_type != FileType::Text);
 }
+
+#[test]
+fn insta_snapshot_text_is_not_a_snap_package_mismatch() {
+    let snapshot = b"---\nsource: crates/ruff_db/src/diagnostic/render/github.rs\nexpression: env.render_diagnostics(&diagnostics)\n---\n::error title=ty (invalid-syntax),file=/syntax_errors.py,line=1,endLine=2::syntax_errors.py:1:15: invalid-syntax: Expected one or more symbol names after import\n";
+    let det = detect(
+        Path::new("render__github__tests__syntax_errors.snap"),
+        snapshot,
+    )
+    .unwrap();
+    assert_eq!(det.file_type, FileType::Text);
+    assert!(!det.extension_mismatch());
+
+    let other = b"plain notes that happen to be named like a snap package\nsecond line of text\n";
+    let det = detect(Path::new("notes.snap"), other).unwrap();
+    assert_eq!(det.file_type, FileType::Text);
+    assert!(det.extension_mismatch());
+}

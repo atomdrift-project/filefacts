@@ -539,3 +539,47 @@ fn utf16_arguments_and_their_base64_payload_reach_text() {
         "decoded downloader missing from text"
     );
 }
+
+#[test]
+fn arguments_length_counts_characters() {
+    let (_, m) = run(&lnk_with_arguments("/c notepad.exe"));
+    assert_eq!(m.get("lnk.arguments_length"), Some(14.0));
+}
+
+#[test]
+fn arguments_max_base64_run_measures_the_longest_encoded_token() {
+    let (_, m) = run(&lnk_with_arguments("-nop -enc SQBFAFgAIAAoAGkAcgBtACkA -w hidden"));
+    assert_eq!(m.get("lnk.arguments_max_base64_run"), Some(24.0));
+    let (_, m) = run(&lnk_with_arguments(r"/c C:\Tools\backup.cmd"));
+    assert_eq!(m.get("lnk.arguments_max_base64_run"), Some(6.0), "words, not payloads");
+}
+
+#[test]
+fn trailing_bytes_measure_data_after_terminal_block() {
+    let mut lnk = lnk_with_arguments("/c notepad.exe");
+    lnk.extend_from_slice(&0u32.to_le_bytes());
+    let (_, m) = run(&lnk);
+    assert_eq!(m.get("lnk.trailing_bytes"), Some(0.0));
+
+    lnk.extend(std::iter::repeat_n(b'A', 1000));
+    let (_, m) = run(&lnk);
+    assert_eq!(m.get("lnk.trailing_bytes"), Some(1000.0));
+}
+
+#[test]
+fn trailing_bytes_absent_without_terminal_block() {
+    let (_, m) = run(&lnk_with_arguments("/c notepad.exe"));
+    assert_eq!(m.get("lnk.trailing_bytes"), None);
+}
+
+#[test]
+fn trailing_bytes_of_padded_lure_specimen() {
+    let Some(sample) = crate::test_corpus::sample("lnk/ukraine_eu_lure.lnk.zst") else {
+        return;
+    };
+    let (_, m) = run(&sample);
+    // 1.4 MB of Base64 junk follows the TerminalBlock at 0xb0a.
+    assert_eq!(m.get("lnk.trailing_bytes"), Some(1_436_441.0));
+    assert_eq!(m.get("lnk.arguments_length"), Some(961.0));
+    assert!(m.get("lnk.arguments_max_base64_run").unwrap() > 800.0);
+}

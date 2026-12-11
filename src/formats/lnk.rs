@@ -215,7 +215,7 @@ pub(super) fn extract(
                     // past the visible end of the properties dialog —
                     // detection traits consume these metric fields.
                     if flag == FLAG_HAS_ARGUMENTS {
-                        emit_argument_whitespace_metrics(metrics, &value);
+                        emit_argument_metrics(metrics, &value);
                     }
                     put_str(values, key, value);
                     // Anchor the fact to its StringData body (2 bytes of
@@ -241,22 +241,26 @@ pub(super) fn extract(
 
     // ExtraData blocks.
     let mut blocks: Vec<&'static str> = Vec::new();
+    // Where the shortcut's own structure ends: just past its TerminalBlock.
+    let mut terminal_end: Option<usize> = None;
     while offset + 8 <= bytes.len() {
         let Some(block_size) = crate::bytes::u32_le(bytes, offset).map(crate::bytes::sat_usize)
         else {
             break;
         };
         // A size under 4 is the TerminalBlock that ends the list.
+        if block_size < 4 {
+            terminal_end = Some(offset + 4);
+            break;
+        }
         if block_size < 8 {
-            if block_size >= 4 {
-                tracing::debug!(
-                    target: "filefacts::lnk",
-                    stage = "extra-data",
-                    offset,
-                    len = block_size,
-                    "ExtraData block too short for its signature; walk stopped"
-                );
-            }
+            tracing::debug!(
+                target: "filefacts::lnk",
+                stage = "extra-data",
+                offset,
+                len = block_size,
+                "ExtraData block too short for its signature; walk stopped"
+            );
             break;
         }
         let Some(block) = offset
@@ -360,6 +364,22 @@ pub(super) fn extract(
     if !blocks.is_empty() {
         values.insert_key(value_key!("lnk.blocks"), JsonValue::from(blocks));
     }
+    // The walk stops before reading a TerminalBlock in the last 4..8 bytes.
+    if terminal_end.is_none()
+        && bytes.len().checked_sub(offset) == Some(4)
+        && crate::bytes::u32_le(bytes, offset).is_some_and(|v| v < 4)
+    {
+        terminal_end = Some(offset + 4);
+    }
+    // Bytes the shell never reads, appended after the TerminalBlock. Lures
+    // pad shortcuts with megabytes here to defeat size-capped scanners and
+    // sandboxes; the shell itself produces none.
+    if let Some(end) = terminal_end {
+        metrics.insert(
+            metric!("lnk.trailing_bytes"),
+            bytes.len().saturating_sub(end) as f64,
+        );
+    }
     metrics.insert(metric!("lnk.file_size"), f64::from(file_size));
 }
 
@@ -382,20 +402,30 @@ fn block_name(signature: u32) -> Option<&'static str> {
     })
 }
 
-/// Compute whitespace-obfuscation counts over an LNK argument
-/// string and emit them under `lnk.arguments_*`. Trait rules read these
-/// raw counts and pick their own thresholds (e.g. the CVE-2025-9491
-/// "interpreter padding" composite uses
-/// `arguments_max_whitespace_run >= 50` plus
-/// `arguments_whitespace_count >= 100`). No derived decisions live here.
-fn emit_argument_whitespace_metrics(metrics: &mut Metrics, args: &str) {
+/// Measure an LNK argument string in one pass and emit the counts under
+/// `lnk.arguments_*`: whitespace padding (CVE-2025-9491 hides a command
+/// past the visible field), length (the Properties dialog shows only the
+/// first 259 characters of target plus arguments) and the longest Base64
+/// run (an encoded command or payload, whatever decodes it). Trait rules
+/// pick their own thresholds; no derived decisions live here.
+fn emit_argument_metrics(metrics: &mut Metrics, args: &str) {
     let mut leading_spaces = 0usize;
     let mut leading_tabs = 0usize;
     let mut total_whitespace = 0usize;
     let mut current_run = 0usize;
     let mut max_run = 0usize;
     let mut in_leading = true;
+    let mut length = 0usize;
+    let mut base64_run = 0usize;
+    let mut max_base64_run = 0usize;
     for c in args.chars() {
+        length += 1;
+        if c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=') {
+            base64_run += 1;
+            max_base64_run = max_base64_run.max(base64_run);
+        } else {
+            base64_run = 0;
+        }
         if c.is_whitespace() {
             total_whitespace += 1;
             current_run += 1;
@@ -423,6 +453,11 @@ fn emit_argument_whitespace_metrics(metrics: &mut Metrics, args: &str) {
         total_whitespace as f64,
     );
     metrics.insert(metric!("lnk.arguments_max_whitespace_run"), max_run as f64);
+    metrics.insert(metric!("lnk.arguments_length"), length as f64);
+    metrics.insert(
+        metric!("lnk.arguments_max_base64_run"),
+        max_base64_run as f64,
+    );
 }
 
 /// Map the SHLLINK `ShowCommand` value to its Windows `SW_*`

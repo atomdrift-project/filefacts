@@ -642,6 +642,14 @@ const CONVENTIONS: &[(&str, Holds)] = &[
             && c.content == FileType::JavaScript
             && (c.name_ends_ci(".wsf") || c.name_ends_ci(".wsc"))
     }),
+    // Rust `insta` test snapshots are readable text named `.snap`, which is
+    // also the snap package suffix. The snapshot front matter is required;
+    // other text named `.snap` still disagrees with the package format.
+    ("insta_snapshot", |c| {
+        c.ext == Some(FileType::Snap)
+            && c.content == FileType::Text
+            && c.sniff.data.starts_with(b"---\nsource: ")
+    }),
     // XHTML served with a `.html` extension but parsed as XML.
     ("xhtml", |c| {
         let head = c.sniff.data.get(..4096).unwrap_or(c.sniff.data);
