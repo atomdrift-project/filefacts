@@ -511,3 +511,31 @@ fn digit_hotkeys_name_the_digit() {
     assert_eq!(format_hotkey(0x0530), "shift+alt+0");
     assert_eq!(format_hotkey(0x0641), "ctrl+alt+A");
 }
+
+/// A spear-phishing shortcut whose UTF-16 arguments run a Base64 PowerShell
+/// downloader. The command line must reach the text tier, and its decoded
+/// downloader with it, so rules can see the stage it hides.
+#[test]
+fn utf16_arguments_and_their_base64_payload_reach_text() {
+    let Some(sample) = crate::test_corpus::sample("lnk/ukraine_eu_lure.lnk.zst") else {
+        return;
+    };
+    let mut v = Values::new();
+    let mut s = Strings::default();
+    let mut m = Metrics::new();
+    extract(&sample, &mut v, &mut s, &mut m);
+    let rows = s.text.rows();
+    assert!(
+        rows.iter()
+            .any(|r| r.method == stng::StringMethod::WideString
+                && r.value.contains("FromBase64String")),
+        "UTF-16 arguments missing from text"
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.method == stng::StringMethod::Base64Decode
+                && r.value.contains("DownloadFile")
+                && r.value.contains("Update.vbs")),
+        "decoded downloader missing from text"
+    );
+}
