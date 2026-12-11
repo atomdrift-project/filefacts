@@ -1206,3 +1206,18 @@ fn quoted_use_strict_directive_is_javascript() {
     let pl = b"use strict;\nuse warnings;\nmy $x = 1;\n";
     assert_eq!(detect_from_content(pl), Some(FileType::Perl));
 }
+
+#[test]
+fn identifier_ending_in_var_is_not_javascript() {
+    let data = b"Function should return true in found_var if all prerequirements are\n\
+met; found_var and config_file are described below.\n";
+    assert_eq!(detect_from_content(data), None);
+}
+
+#[test]
+fn wrapped_package_prose_is_not_kotlin() {
+    let data = b"Tests do not require compilation as a non binary file can be used for\n\
+package content but sometimes an executable has to be created; run\n\
+package generators from the command line.\n";
+    assert_eq!(detect_from_content(data), None);
+}

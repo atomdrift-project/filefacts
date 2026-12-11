@@ -1268,12 +1268,18 @@ fn language_score(sniff: &Sniff<'_>) -> Option<Detection> {
     // README examples score as JavaScript. Text that cannot even begin a
     // program is not a script renamed `.md`.
     if matches!(file_type, FileType::JavaScript | FileType::TypeScript)
-        && sniff.ext_type() == Some(FileType::Markdown)
+        && (sniff.ext_type() == Some(FileType::Markdown) || is_bare_readme(sniff.path))
         && markdown::opens_as_prose(sniff.data)
     {
         return None;
     }
     Some(Detection::heuristic(sniff, file_type))
+}
+
+/// A README with no extension is prose under the same rule as a Markdown one.
+fn is_bare_readme(path: &std::path::Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("README"))
 }
 
 /// Content has had the first chance to identify the body. An exact filename

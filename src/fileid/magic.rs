@@ -1418,8 +1418,9 @@ pub(crate) fn looks_like_dib_header(dib: &[u8]) -> bool {
 }
 
 /// Windows icon and cursor headers share their first four bytes with a classic
-/// Mac resource fork whose data starts at offset 256. Require the first entry
-/// whose nonempty image lies after the directory. A named .ico or .cur still
+/// Mac resource fork whose data starts at offset 256, and with 16-bit mesh
+/// index buffers (0, 1, 2, ...). Require a first entry whose image lies after
+/// the directory and opens as a bitmap header or a PNG. A named .ico or .cur still
 /// reaches the format parser by extension when its directory is damaged.
 fn has_icon_directory(data: &[u8]) -> bool {
     let &[0, 0, 1 | 2, 0, low, high, ..] = data else {
@@ -1435,7 +1436,20 @@ fn has_icon_directory(data: &[u8]) -> bool {
     };
     let size = u64::from(bytes::u32_le(entry, 8).unwrap_or(0));
     let offset = u64::from(bytes::u32_le(entry, 12).unwrap_or(0));
-    size != 0 && offset >= directory_end as u64 && offset + size <= data.len() as u64
+    size != 0
+        && offset >= directory_end as u64
+        && offset + size <= data.len() as u64
+        && usize::try_from(offset)
+            .ok()
+            .and_then(|at| data.get(at..))
+            .is_some_and(is_icon_image)
+}
+
+/// The two encodings an icon or cursor image can take: a DIB header, named
+/// by its own size, or a whole PNG.
+fn is_icon_image(image: &[u8]) -> bool {
+    image.starts_with(b"\x89PNG\r\n\x1a\n")
+        || matches!(bytes::u32_le(image, 0), Some(12 | 40 | 52 | 56 | 108 | 124))
 }
 
 #[cfg(test)]

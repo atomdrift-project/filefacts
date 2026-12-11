@@ -274,3 +274,63 @@ fn sponsor_banner_readme_is_not_javascript() {
     let id = FileId::from_path_and_bytes(Path::new("README.md"), doc.as_bytes());
     assert_eq!(id.file_type(), FileType::Markdown);
 }
+
+/// A linked logo written as an HTML image is a badge line too.
+#[test]
+fn linked_html_logo_is_a_preamble_line() {
+    let doc = "[<img src=\"logo.svg\" alt=\"keyv\">](https://example.com)\n\n# cache-manager\n";
+    assert!(opens_as_prose(doc.as_bytes()));
+    assert!(opens_as_prose(b"> High performance caching\n"));
+}
+
+#[test]
+fn inline_code_in_the_introduction_is_not_source_evidence() {
+    let doc = b"argparse\n========\n\nCLI arguments parser for node.js.\n\n\
+- Pass options instead: `new ArgumentParser({ description: 'example', add_help: true })`.\n\
+- Use string names: `.add_argument('-b', { type: 'int', help: 'help' })`.\n\n\
+## Install\n\n```sh\nnpm install argparse\n```\n";
+    assert!(document_structure(doc));
+}
+
+/// Eigen's benchmark `README` has no extension and a plain-words title.
+#[test]
+fn bare_readme_that_opens_as_prose_is_not_javascript() {
+    let doc = b"Bench Template Library\n\n****\nIntroduction :\n\n\
+function names, templates and `new` instances are compared.\n\n  $ mkdir build\n  $ cd build\n";
+    let id = FileId::from_path_and_bytes(Path::new("README"), doc);
+    assert_ne!(id.file_type(), FileType::JavaScript);
+}
+
+#[test]
+fn html_logo_block_precedes_untitled_prose_with_fences() {
+    let doc = b"<p align=\"center\">\n<a href=\"https://example.com\"><img src=\"logo.png\"></a>\n</p>\n\n\
+thing is an easy-to-use Python wrapper for the Thing library.\n\n## Sample code\n\n\
+```python\nimport thing\n```\n\nSave the result to a file:\n\n```python\nthing.save()\n```\n";
+    let id = FileId::from_path_and_bytes(Path::new("README.md"), doc);
+    assert_eq!(id.file_type(), FileType::Markdown);
+}
+
+#[test]
+fn readme_openings_that_are_not_javascript() {
+    for opening in [
+        "<img align=\"right\" width=\"160\" src=\"https://example.com/logo.png\">",
+        "[RFC6265](https://tools.ietf.org/html/rfc6265) Cookies for Node.js",
+        "The [UNIX command](http://en.wikipedia.org/wiki/Rm_(Unix)) `rm -rf` for node.",
+        "`jju` - a set of utilities to work with JSON documents",
+        "<!--\n  -- This file is auto-generated.\n  -->\n\n# uuid",
+        "<br/>\n\n<p align=\"center\">",
+        "[Back to the main page](../../README.md)",
+        "<a href=\"https://marked.js.org\">",
+    ] {
+        assert!(opens_as_prose(opening.as_bytes()), "{opening}");
+    }
+    for source in [
+        "const doc = '[x](http://example.com)';",
+        "x = `[x](http://example.com)`;",
+        "// see [x](http://example.com)",
+        "<!--\nvar a = 1;\n-->\nrequire('fs');",
+        "`template`.length;",
+    ] {
+        assert!(!opens_as_prose(source.as_bytes()), "{source}");
+    }
+}

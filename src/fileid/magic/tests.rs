@@ -81,6 +81,13 @@ fn icon_magic_requires_an_image_outside_the_directory() {
         detect_from_content(path, &icon),
         Some((FileType::Ico, DetectionSource::Magic))
     );
+    // A glTF index buffer has a plausible directory but no image behind it.
+    let mut indices = icon.clone();
+    indices[22..26].copy_from_slice(&0x0002_0001u32.to_le_bytes());
+    assert!(!matches!(
+        detect_from_content(path, &indices),
+        Some((FileType::Ico, _))
+    ));
     icon[18..22].copy_from_slice(&6u32.to_le_bytes());
     assert!(!matches!(
         detect_from_content(path, &icon),

@@ -504,16 +504,23 @@ fn recover_single_byte_add(
 
     // 4d. Script/source shifts: `#!` shebang OR mode-byte aligned to `' '` / `'\n'`.
     let mode = lane_mode_byte(sample, 1, 0);
+    // `#` alone is one byte of evidence: any run of digits opening with `-`
+    // would decode to a shell "comment", so the `!` has to agree.
+    let shebang = Some(first.wrapping_sub(b'#'))
+        .filter(|shift| data.get(1).is_some_and(|b| b.wrapping_sub(*shift) == b'!'));
     let text_shifts = [
-        first.wrapping_sub(b'#'),
-        mode.wrapping_sub(b' '),
-        mode.wrapping_sub(b'\n'),
+        shebang,
+        Some(mode.wrapping_sub(b' ')),
+        Some(mode.wrapping_sub(b'\n')),
     ];
-    for (idx, &shift) in text_shifts.iter().enumerate() {
+    for (idx, &candidate) in text_shifts.iter().enumerate() {
+        let Some(shift) = candidate else {
+            continue;
+        };
         if shift == 0
             || text_shifts
                 .get(..idx)
-                .is_some_and(|prev| prev.contains(&shift))
+                .is_some_and(|prev| prev.contains(&candidate))
         {
             continue;
         }
@@ -1463,6 +1470,14 @@ mod tests {
             FileType::Shell,
             &[b"\x42".as_slice(), b"\x03".as_slice()],
         );
+    }
+
+    #[test]
+    fn digit_runs_are_not_shifted_comments() {
+        // A compression fuzz seed: shifting by 10 turns `-` into `#` and the
+        // digits into `&`, which is not a script.
+        let seed = b"-0000000000000004000050001000400020070002500090000201007100009100000000000000";
+        assert!(detect_encoded_payload(seed).is_none());
     }
 
     #[test]

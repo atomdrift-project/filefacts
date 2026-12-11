@@ -158,10 +158,9 @@ pub(super) fn document_structure(data: &[u8]) -> bool {
             // executable source and a triple-quoted string with fence lines.
             // Source evidence before the examples must still win.
             let before = line.as_ptr() as usize - head.as_ptr() as usize;
-            if head
-                .get(document_start..before)
-                .is_none_or(|prefix| super::heuristics::detect_from_content(prefix).is_some())
-            {
+            if head.get(document_start..before).is_none_or(|prefix| {
+                super::heuristics::detect_from_content(&without_inline_code(prefix)).is_some()
+            }) {
                 return false;
             }
             fence = Some((marker, width));
@@ -175,7 +174,18 @@ pub(super) fn document_structure(data: &[u8]) -> bool {
 // by more prose, so a source file quoting one example does not qualify.
 fn prose_fences(head: &[u8]) -> bool {
     let mut lines = head.split(|b| *b == b'\n').map(|line| line.trim_ascii());
-    let Some(first) = lines.find(|line| !line.is_empty() && !is_preamble_line(line)) else {
+    // A README may open with a centred HTML logo block; it ends at a blank line.
+    let mut in_html = false;
+    let Some(first) = lines.find(|line| {
+        in_html |= [&b"<p "[..], b"<p>", b"<div "]
+            .iter()
+            .any(|tag| line.starts_with(tag));
+        if in_html {
+            in_html = !line.is_empty();
+            return false;
+        }
+        !line.is_empty() && !is_preamble_line(line)
+    }) else {
         return false;
     };
     if !first.first().is_some_and(u8::is_ascii_alphabetic)
@@ -337,10 +347,20 @@ fn is_html_comment_line(line: &[u8]) -> bool {
 pub(super) fn opens_as_prose(data: &[u8]) -> bool {
     let data = super::strip_utf8_bom(data);
     let head = data.get(..WINDOW).unwrap_or(data);
+    // An HTML comment block, such as a "generated file" notice, precedes the
+    // title in many READMEs and may span several lines.
+    let mut in_comment = false;
     let Some(first) = head
         .split(|b| *b == b'\n')
         .map(<[u8]>::trim_ascii)
-        .find(|line| !line.is_empty() && !is_html_comment_line(line) && !is_preamble_line(line))
+        .find(|line| {
+            if in_comment {
+                in_comment = !line.ends_with(b"-->");
+                return false;
+            }
+            in_comment = line.starts_with(b"<!--") && !line.windows(3).any(|w| w == b"-->");
+            !(in_comment || line.is_empty() || is_html_comment_line(line) || is_preamble_line(line))
+        })
     else {
         return false;
     };
@@ -348,14 +368,38 @@ pub(super) fn opens_as_prose(data: &[u8]) -> bool {
     if (1..=6).contains(&hashes) {
         return first.get(hashes) == Some(&b' ');
     }
-    if [&b"<h1"[..], b"<h2", b"<h3", b"<p ", b"<p>", b"<div"]
-        .iter()
-        .any(|tag| first.starts_with(tag))
+    // No statement opens with `>`, so a blockquote is prose.
+    if first.starts_with(b"> ") {
+        return true;
+    }
+    if [
+        &b"<h1"[..],
+        b"<h2",
+        b"<h3",
+        b"<p ",
+        b"<p>",
+        b"<div",
+        b"<img ",
+        b"<a href=",
+    ]
+    .iter()
+    .any(|tag| first.starts_with(tag))
     {
         return true;
     }
+    if has_prose_link(first) {
+        return true;
+    }
+    // A title may open with a code-spanned name: "`name` - what it does".
+    let text = first
+        .strip_prefix(b"`")
+        .and_then(|rest| {
+            let end = rest.iter().position(|b| *b == b'`')?;
+            rest.get(end + 1..)?.strip_prefix(b" - ")
+        })
+        .unwrap_or(first);
     // Two adjacent words are a syntax error unless one of them is a keyword.
-    let mut words = first.split(|b| *b == b' ');
+    let mut words = text.split(|b| *b == b' ');
     let (Some(one), Some(two)) = (words.next(), words.next()) else {
         return false;
     };
@@ -393,14 +437,35 @@ pub(super) fn opens_as_prose(data: &[u8]) -> bool {
         && !AFTER_OPERAND.contains(&two)
 }
 
+/// A Markdown inline link to a web address or relative path. `(https:…)`,
+/// `(../…)` and `(./…)` are syntax errors in JavaScript, unless a quote,
+/// assignment, call or comment before it puts the link inside a string or
+/// comment.
+fn has_prose_link(line: &[u8]) -> bool {
+    let targets: [&[u8]; 3] = [b"](http", b"](../", b"](./"];
+    let Some(at) = (0..line.len()).find(|&i| {
+        line.get(i..)
+            .is_some_and(|rest| targets.iter().any(|t| rest.starts_with(t)))
+    }) else {
+        return false;
+    };
+    line.first()
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'[')
+        && line.get(..at).is_some_and(|before| {
+            !before
+                .iter()
+                .any(|b| matches!(b, b'"' | b'\'' | b'=' | b'(' | b'/'))
+        })
+}
+
 /// Header furniture before the first text of a README: a logo or status badge,
 /// the `<br>` between badge rows, and the link definitions they use.
 fn is_preamble_line(line: &[u8]) -> bool {
     let line = line.trim_ascii();
-    if line.starts_with(b"![") || line.starts_with(b"[![") {
+    if line.starts_with(b"![") || line.starts_with(b"[![") || line.starts_with(b"[<img ") {
         return line.ends_with(b")") || line.ends_with(b"]");
     }
-    if line == b"<br>" {
+    if matches!(line, b"<br>" | b"<br/>" | b"<br />") {
         return true;
     }
     line.strip_prefix(b"[")

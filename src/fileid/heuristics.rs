@@ -488,6 +488,21 @@ static SCANNER: LazyLock<AhoCorasick> = LazyLock::new(|| {
         .expect("heuristic patterns are a valid Aho-Corasick set")
 });
 
+/// Whether the text after `package ` is a dotted name that ends its statement.
+fn is_package_name_line(rest: &[u8]) -> bool {
+    let line = rest
+        .split(|&b| b == b'\n' || b == b'\r')
+        .next()
+        .unwrap_or_default()
+        .trim_ascii();
+    let name_len = line
+        .iter()
+        .position(|&b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'`')))
+        .unwrap_or(line.len());
+    let after = line.get(name_len..).unwrap_or_default().trim_ascii_start();
+    name_len > 0 && (after.is_empty() || after.starts_with(b";") || after.starts_with(b"/"))
+}
+
 /// Single-pass scan using Aho-Corasick. Returns per-language scores.
 fn scan_scores(data: &[u8]) -> Scores {
     let mut scores = Scores::default();
@@ -577,7 +592,7 @@ fn scan_scores(data: &[u8]) -> Scores {
         if matches!(
             m,
             b"let " | b"var " | b"const " | b"def " | b"except " | b"self." | b"val "
-        ) && prev.is_some_and(|b| b.is_ascii_alphanumeric())
+        ) && prev.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
             continue;
         }
@@ -592,6 +607,11 @@ fn scan_scores(data: &[u8]) -> Scores {
                 .iter()
                 .all(|b| matches!(b, b' ' | b'\t'))
         {
+            continue;
+        }
+        // The header names one dotted identifier. Wrapped prose also starts
+        // lines with "package", followed by more words.
+        if m == b"package " && !is_package_name_line(rest) {
             continue;
         }
         if m == b"let " {
