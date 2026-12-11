@@ -24,7 +24,7 @@ pub(super) fn document_structure(data: &[u8]) -> bool {
     };
     // REUSE/SPDX license headers precede the title as one-line HTML
     // comments; they are not part of the document's first block.
-    while is_html_comment_line(first) {
+    while is_html_comment_line(first) || is_preamble_line(first) {
         let Some(next) = lines.find(|line| !line.trim_ascii().is_empty()) else {
             return false;
         };
@@ -73,7 +73,13 @@ pub(super) fn document_structure(data: &[u8]) -> bool {
     let first = first.trim_ascii();
     let hashes = first.iter().take_while(|b| **b == b'#').count();
     let atx = (1..=6).contains(&hashes) && first.get(hashes).is_some_and(u8::is_ascii_whitespace);
-    if !atx {
+    // GitHub READMEs often title the page with HTML to center a logo.
+    let html_title = first.starts_with(b"<h1")
+        && first
+            .get(3)
+            .is_some_and(|b| *b == b'>' || b.is_ascii_whitespace())
+        && first.ends_with(b"</h1>");
+    if !atx && !html_title {
         let Some(underline) = lines.next() else {
             return false;
         };
@@ -169,7 +175,7 @@ pub(super) fn document_structure(data: &[u8]) -> bool {
 // by more prose, so a source file quoting one example does not qualify.
 fn prose_fences(head: &[u8]) -> bool {
     let mut lines = head.split(|b| *b == b'\n').map(|line| line.trim_ascii());
-    let Some(first) = lines.find(|line| !line.is_empty()) else {
+    let Some(first) = lines.find(|line| !line.is_empty() && !is_preamble_line(line)) else {
         return false;
     };
     if !first.first().is_some_and(u8::is_ascii_alphabetic)
@@ -324,4 +330,79 @@ mod tests;
 fn is_html_comment_line(line: &[u8]) -> bool {
     let line = line.trim_ascii();
     line.starts_with(b"<!--") && line.ends_with(b"-->") && line.len() >= 7
+}
+
+/// Whether the first text line is a heading, an HTML title block or plain
+/// words: none of these can begin a JavaScript program.
+pub(super) fn opens_as_prose(data: &[u8]) -> bool {
+    let data = super::strip_utf8_bom(data);
+    let head = data.get(..WINDOW).unwrap_or(data);
+    let Some(first) = head
+        .split(|b| *b == b'\n')
+        .map(<[u8]>::trim_ascii)
+        .find(|line| !line.is_empty() && !is_html_comment_line(line) && !is_preamble_line(line))
+    else {
+        return false;
+    };
+    let hashes = first.iter().take_while(|b| **b == b'#').count();
+    if (1..=6).contains(&hashes) {
+        return first.get(hashes) == Some(&b' ');
+    }
+    if [&b"<h1"[..], b"<p ", b"<p>", b"<div"]
+        .iter()
+        .any(|tag| first.starts_with(tag))
+    {
+        return true;
+    }
+    // Two adjacent words are a syntax error unless one of them is a keyword.
+    let mut words = first.split(|b| *b == b' ');
+    let (Some(one), Some(two)) = (words.next(), words.next()) else {
+        return false;
+    };
+    let word = |w: &[u8]| {
+        w.first().is_some_and(u8::is_ascii_alphabetic)
+            && w.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    };
+    const BEFORE_OPERAND: [&[u8]; 20] = [
+        b"abstract",
+        b"async",
+        b"await",
+        b"case",
+        b"class",
+        b"const",
+        b"declare",
+        b"delete",
+        b"enum",
+        b"export",
+        b"function",
+        b"import",
+        b"interface",
+        b"let",
+        b"new",
+        b"return",
+        b"throw",
+        b"type",
+        b"typeof",
+        b"var",
+    ];
+    const AFTER_OPERAND: [&[u8]; 5] = [b"as", b"in", b"instanceof", b"of", b"satisfies"];
+    word(one)
+        && word(two)
+        && !BEFORE_OPERAND.contains(&one)
+        && !matches!(one, b"else" | b"namespace" | b"module" | b"void" | b"yield")
+        && !AFTER_OPERAND.contains(&two)
+}
+
+/// Header furniture before the first text of a README: a logo or status badge,
+/// the `<br>` between badge rows, and the link definitions they use.
+fn is_preamble_line(line: &[u8]) -> bool {
+    let line = line.trim_ascii();
+    if line.starts_with(b"![") || line.starts_with(b"[![") {
+        return line.ends_with(b")") || line.ends_with(b"]");
+    }
+    if line == b"<br>" {
+        return true;
+    }
+    line.strip_prefix(b"[")
+        .is_some_and(|rest| rest.windows(7).any(|w| w == b"]: http"))
 }

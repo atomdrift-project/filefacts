@@ -1265,6 +1265,14 @@ fn language_score(sniff: &Sniff<'_>) -> Option<Detection> {
         return None;
     }
     let file_type = sniff.scored_type()?;
+    // README examples score as JavaScript. Text that cannot even begin a
+    // program is not a script renamed `.md`.
+    if matches!(file_type, FileType::JavaScript | FileType::TypeScript)
+        && sniff.ext_type() == Some(FileType::Markdown)
+        && markdown::opens_as_prose(sniff.data)
+    {
+        return None;
+    }
     Some(Detection::heuristic(sniff, file_type))
 }
 

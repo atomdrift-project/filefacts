@@ -50,6 +50,8 @@ const MAX_CANDIDATE_PERIODS: usize = 8;
 
 /// Minimum file size considered for repeating-XOR recovery.
 const MIN_FILE_LEN: usize = 32;
+/// Fewest bytes per key position for a recovered text key to be believable.
+const MIN_LANE_SAMPLES: usize = 12;
 
 /// Sample Shannon entropy ceiling above which generic repeating-XOR recovery is
 /// skipped. Compressed and cipher-encrypted blobs measure ~7.9+ on 4 KiB,
@@ -1033,7 +1035,9 @@ fn recover_text_key_for_period(sample: &[u8], period: usize, out_key: &mut [u8])
             *slot = b;
             n += 1;
         }
-        if n < 4 {
+        // Each lane takes the best of 256 key bytes, so a few samples fit
+        // almost any short text; demand enough to make the fit meaningful.
+        if n < MIN_LANE_SAMPLES {
             return false;
         }
         let Some(lane_slice) = lane.get(..n) else {
@@ -1686,5 +1690,11 @@ mod tests {
             })
             .collect();
         assert!(detect_encoded_payload(&random).is_none());
+    }
+    /// A list of file names was once "recovered" as PHP under a 10-byte key.
+    #[test]
+    fn short_text_with_a_long_key_is_not_a_script() {
+        let list = b"Nemotron-3-Super-120B-A12B-BF16.yaml\nNemotron-3-Super-120B-A12B-FP8.yaml\n";
+        assert!(recover_generic(list).is_none());
     }
 }

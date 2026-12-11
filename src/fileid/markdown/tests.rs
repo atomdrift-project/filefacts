@@ -182,3 +182,85 @@ fn spdx_comment_header_before_heading_is_markdown() {
     // A comment line alone does not make source a document.
     assert!(!document_structure(b"<!-- x -->\n<?php\necho 1;\n"));
 }
+
+/// GitHub READMEs often open with an HTML title instead of `#`.
+#[test]
+fn html_title_precedes_fenced_document() {
+    let doc =
+        b"<h1 align=\"center\"><img src=\"https://example.com/logo.svg\" alt=\"kv\"></h1>\n\n\
+> Simple key-value storage with support for multiple backends\n\n\
+## Usage\n\n\
+```js\n\
+const Keyv = require('keyv');\n\
+const keyv = new Keyv();\n\
+await keyv.set('foo', 'expires in 1 second', 1000);\n\
+```\n";
+    assert!(document_structure(doc));
+    let id = FileId::from_path_and_bytes(Path::new("README.md"), doc);
+    assert_eq!(id.file_type(), FileType::Markdown);
+}
+
+#[test]
+fn leading_badge_precedes_fenced_document() {
+    let doc = b"[![Component](./assets/logo.png)](https://example.com)\n\n\
+React component for the specification, also available as a Web Component.\n\n\
+## Installation\n\n\
+```bash\n\
+npm install example-component\n\
+```\n\n\
+Then import the component and render it in your application.\n\n\
+```js\n\
+import Component from \"example-component\";\n\
+ReactDOM.render(<Component />, document.getElementById(\"root\"));\n\
+```\n";
+    assert!(document_structure(doc));
+    let id = FileId::from_path_and_bytes(Path::new("README.md"), doc);
+    assert_eq!(id.file_type(), FileType::Markdown);
+}
+
+#[test]
+fn reference_badges_precede_fenced_document() {
+    let doc = b"[![Build][ci-image]][ci-url]\n\
+<br>\n\
+[![npm][npm-image]][npm-url]\n\n\
+[ci-image]: https://example.com/ci.svg\n\
+[ci-url]: https://example.com/ci\n\
+[npm-image]: https://example.com/npm.svg\n\
+[npm-url]: https://example.com/npm\n\n\
+# Example JavaScript API\n\n\
+```\n\
+$ npm install --save @example/web3.js\n\
+```\n\n\
+```js\n\
+const web3 = require('@example/web3.js');\n\
+```\n";
+    assert!(document_structure(doc));
+    let id = FileId::from_path_and_bytes(Path::new("README.md"), doc);
+    assert_eq!(id.file_type(), FileType::Markdown);
+}
+
+/// Older READMEs indent their examples and have a single heading or none.
+#[test]
+fn indented_example_readmes_are_not_javascript() {
+    let code = "\n\n    var abbrev = require(\"abbrev\");\n    var out = abbrev(\"foo\", \"fool\");\n    console.log(out);\n    module.exports = function (x) { return x; };\n";
+    for opening in [
+        "# abbrev-js\n\nUsage:",
+        "node-asn1 is a library for ASN.1 data.",
+    ] {
+        let doc = format!("{opening}{code}");
+        let id = FileId::from_path_and_bytes(Path::new("README.md"), doc.as_bytes());
+        assert_eq!(id.file_type(), FileType::Markdown, "{opening}");
+    }
+    // A script renamed `.md` opens with code and keeps its language.
+    let script = "var cp = require(\"child_process\");\ncp.exec(\"whoami\", function (e, o) { console.log(o); });\nmodule.exports = cp;\n";
+    assert!(!opens_as_prose(script.as_bytes()));
+    for opening in [
+        "const x = 1;",
+        "await main();",
+        "key in map",
+        "// build step",
+        "#!/usr/bin/env node",
+    ] {
+        assert!(!opens_as_prose(opening.as_bytes()), "{opening}");
+    }
+}
