@@ -384,15 +384,17 @@ pub(crate) fn extract(
             ooxml::extract_text(archive, ctx.values, ctx.strings);
             vba::extract_from_zip(archive, ctx.values, ctx.metrics, ctx.symbols, ctx.errors);
         }),
+        // A compound file cfb cannot open still falls through to the byte
+        // scan below: its streams are unreadable, its strings are not.
         FileType::OleDoc | FileType::Msi => {
-            let mut comp = ole2::open(bytes)?;
-            ole2::extract(&mut comp, ctx.values, ctx.metrics, ctx.errors);
-            // VBA module source-text extraction. A doc without macros just
-            // leaves `office.vba.*` unpopulated; a broken project is
-            // recorded in `errors`. MSI rarely carries VBA; the call is
-            // still cheap and keeps the OLE2 extract path uniform.
-            vba::extract(&mut comp, ctx.values, ctx.metrics, ctx.symbols, ctx.errors);
-            Ok(())
+            ole2::open(bytes, ctx.metrics, ctx.errors).map(|mut comp| {
+                ole2::extract(&mut comp, ctx.values, ctx.metrics, ctx.errors);
+                // VBA module source-text extraction. A doc without macros just
+                // leaves `office.vba.*` unpopulated; a broken project is
+                // recorded in `errors`. MSI rarely carries VBA; the call is
+                // still cheap and keeps the OLE2 extract path uniform.
+                vba::extract(&mut comp, ctx.values, ctx.metrics, ctx.symbols, ctx.errors);
+            })
         }
         FileType::Jar => zip_package(bytes, ctx.reborrow(), |archive, ctx| {
             jar::extract_from_archive(archive, ctx.values, ctx.metrics, ctx.errors);

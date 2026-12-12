@@ -32,6 +32,7 @@
 //!   `office.xlm_sheet_count`, `office.hidden_sheet_count` — metrics.
 
 use crate::metric;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Seek};
 
@@ -68,14 +69,103 @@ const MAX_WORKBOOK_BYTES: u64 = 32 << 20;
 
 /// Open `bytes` as a compound file, once for [`extract`] and the VBA layer.
 ///
+/// `cfb` refuses a file whose FAT describes sectors past the end of the
+/// file, though Office opens it: no chain reaches them. Such entries are
+/// freed in a copy and the copy is opened, with the defect recorded in
+/// `errors` so the malformation stays visible.
+///
 /// # Errors
 ///
 /// A file carrying the OLE2 signature that `cfb` cannot open loses the
 /// whole `office.*` view, and a malformed compound file is itself an
 /// evasion shape, so the failure is reported rather than passed as an
 /// empty document.
-pub(super) fn open(bytes: &[u8]) -> Result<cfb::CompoundFile<Cursor<&[u8]>>, Error> {
-    cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|e| Error::malformed_caused_by("ole2", e))
+pub(super) fn open<'a>(
+    bytes: &'a [u8],
+    metrics: &mut Metrics,
+    errors: &mut Errors,
+) -> Result<cfb::CompoundFile<Cursor<Cow<'a, [u8]>>>, Error> {
+    let err = match cfb::CompoundFile::open(Cursor::new(Cow::Borrowed(bytes))) {
+        Ok(comp) => return Ok(comp),
+        Err(err) => err,
+    };
+    if let Some((repaired, freed)) = free_fat_entries_past_eof(bytes)
+        && let Ok(comp) = cfb::CompoundFile::open(Cursor::new(Cow::Owned(repaired)))
+    {
+        metrics.insert(metric!("office.fat_entries_past_eof"), freed as f64);
+        errors.record_malformed(
+            Stage::Ole2Parse,
+            format!("{err}; FAT entries past end of file ignored"),
+        );
+        return Ok(comp);
+    }
+    Err(Error::malformed_caused_by("ole2", err))
+}
+
+/// A copy of `bytes` with every FAT entry for a sector past the end of
+/// the file set free, and how many there were; `None` when there is none.
+fn free_fat_entries_past_eof(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
+    const FREE: u32 = 0xFFFF_FFFF;
+    const END: u32 = 0xFFFF_FFFE;
+    let u32_at = |off: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(
+            bytes.get(off..off + 4)?.try_into().ok()?,
+        ))
+    };
+    let shift = u16::from_le_bytes(bytes.get(30..32)?.try_into().ok()?);
+    if shift != 9 && shift != 12 {
+        return None;
+    }
+    let sector = 1usize << shift;
+    let per_sector = sector / 4;
+    // As `cfb` counts: the header occupies the first sector.
+    let num_sectors = bytes.len().div_ceil(sector).checked_sub(1)?;
+    let num_fat = usize::try_from(u32_at(44)?).ok()?;
+    if num_fat > num_sectors {
+        return None;
+    }
+
+    let mut fat_sectors: Vec<u32> = (0..109)
+        .map_while(|i| u32_at(76 + i * 4))
+        .take(num_fat)
+        .collect();
+    let mut difat = u32_at(68)?;
+    let mut hops = 0;
+    while fat_sectors.len() < num_fat && difat != END && difat != FREE && hops < num_sectors {
+        let base = (usize::try_from(difat).ok()? + 1) * sector;
+        for i in 0..per_sector - 1 {
+            if fat_sectors.len() == num_fat {
+                break;
+            }
+            fat_sectors.push(u32_at(base + i * 4)?);
+        }
+        difat = u32_at(base + (per_sector - 1) * 4)?;
+        hops += 1;
+    }
+
+    let mut out: Option<Vec<u8>> = None;
+    let mut freed = 0;
+    for (pos, &fat_sector) in fat_sectors.iter().enumerate() {
+        let Ok(fat_sector) = usize::try_from(fat_sector) else {
+            continue;
+        };
+        if fat_sector >= num_sectors {
+            continue;
+        }
+        let base = (fat_sector + 1) * sector;
+        for j in 0..per_sector {
+            let index = pos * per_sector + j;
+            let off = base + j * 4;
+            if index < num_sectors || u32_at(off)? == FREE {
+                continue;
+            }
+            let buf = out.get_or_insert_with(|| bytes.to_vec());
+            buf.get_mut(off..off + 4)?
+                .copy_from_slice(&FREE.to_le_bytes());
+            freed += 1;
+        }
+    }
+    out.map(|out| (out, freed))
 }
 
 pub(super) fn extract<R: Read + Seek>(
@@ -174,6 +264,22 @@ pub(super) fn extract<R: Read + Seek>(
 
     let kind = detect_kind(&streams);
     put_str(values, value_key!("office.kind"), kind);
+    // The root storage's timestamp: the only date an encrypted package,
+    // which has no readable property sets, still shows.
+    if let Some(secs) = comp
+        .root_entry()
+        .modified()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .filter(|&secs| secs > 0)
+    {
+        put_str(
+            values,
+            value_key!("office.storage_modified"),
+            crate::time::iso8601_utc(secs),
+        );
+    }
     // The MSI database's own tables; returns at once when there is no
     // string pool, so every other compound file pays one name lookup.
     msi::extract(comp, values, errors);
@@ -303,6 +409,9 @@ pub(super) fn extract<R: Read + Seek>(
     {
         features.push("encryption");
         metrics.insert(metric!("office.is_encrypted"), 1.0);
+    }
+    if had_encryption_info || had_encrypted_package {
+        encryption::extract(comp, values, metrics, &mut limits, errors);
     }
     let embedded = embedded::scan(comp, &stream_entries);
     if embedded.len() >= embedded::MAX_EMBEDDED {
@@ -1171,6 +1280,7 @@ fn detect_kind(streams: &[String]) -> &'static str {
 }
 
 mod embedded;
+mod encryption;
 mod msi;
 
 #[cfg(test)]

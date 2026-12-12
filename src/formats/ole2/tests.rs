@@ -4,7 +4,7 @@ use crate::output::{Metrics, Values};
 fn run(bytes: &[u8]) -> (Values, Metrics) {
     let mut v = Values::new();
     let mut m = Metrics::new();
-    if let Ok(mut comp) = open(bytes) {
+    if let Ok(mut comp) = open(bytes, &mut Metrics::new(), &mut Errors::new()) {
         extract(&mut comp, &mut v, &mut m, &mut Errors::new());
     }
     (v, m)
@@ -17,7 +17,7 @@ fn unopenable_compound_file_is_reported() {
     let mut bytes = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1".to_vec();
     bytes.resize(1024, 0xAB);
     assert!(
-        open(&bytes).is_err(),
+        open(&bytes, &mut Metrics::new(), &mut Errors::new()).is_err(),
         "malformed compound file must not pass"
     );
 
@@ -58,7 +58,7 @@ fn unreadable_stream_is_recorded() {
     cut_stream_chain(&mut bytes);
     let mut errors = Errors::new();
     let mut v = Values::new();
-    let mut comp = open(&bytes).unwrap();
+    let mut comp = open(&bytes, &mut Metrics::new(), &mut errors).unwrap();
     extract(&mut comp, &mut v, &mut Metrics::new(), &mut errors);
     assert_eq!(v.get("office.kind").and_then(|x| x.as_str()), Some("doc"));
     assert!(
@@ -66,6 +66,63 @@ fn unreadable_stream_is_recorded() {
             .iter()
             .any(|e| e.message.contains("WordDocument") && e.stage == Stage::Ole2Parse),
         "{errors:?}"
+    );
+}
+
+/// A FAT entry for a sector past the end of the file, reached by no
+/// chain, does not cost the document: it opens, and the defect is
+/// recorded.
+#[test]
+fn fat_entry_past_eof_is_recorded_not_fatal() {
+    let mut bytes = build_cfb(&[("/WordDocument", &[0x5A; 8 * 1024])]);
+    let sector = 1usize << u16::from_le_bytes(bytes[30..32].try_into().unwrap());
+    let fat_sector = u32::from_le_bytes(bytes[76..80].try_into().unwrap()) as usize;
+    let off = (fat_sector + 2) * sector - 4;
+    bytes[off..off + 4].copy_from_slice(&0xFFFF_E2E2u32.to_le_bytes());
+    assert!(cfb::CompoundFile::open(Cursor::new(&bytes[..])).is_err());
+
+    let mut errors = Errors::new();
+    let mut v = Values::new();
+    let mut m = Metrics::new();
+    let mut comp = open(&bytes, &mut m, &mut errors).unwrap();
+    extract(&mut comp, &mut v, &mut Metrics::new(), &mut errors);
+    assert_eq!(v.get("office.kind").and_then(|x| x.as_str()), Some("doc"));
+    assert_eq!(m.get("office.fat_entries_past_eof"), Some(1.0));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.stage == Stage::Ole2Parse && e.message.contains("past end of file")),
+        "{errors:?}"
+    );
+}
+
+/// An encrypted OOXML package reports how it is locked and how large the
+/// hidden document is, without a read-cap entry for the ciphertext.
+#[test]
+fn encrypted_package_reports_its_protection() {
+    let mut info = vec![4, 0, 4, 0, 0x40, 0, 0, 0];
+    info.extend_from_slice(
+        br#"<?xml version="1.0" encoding="UTF-8"?><encryption xmlns="http://schemas.microsoft.com/office/2006/encryption"><keyData keyBits="256" cipherAlgorithm="AES" cipherChaining="ChainingModeCBC" hashAlgorithm="SHA512"/><keyEncryptors><keyEncryptor uri="http://schemas.microsoft.com/office/2006/keyEncryptor/certificate"/></keyEncryptors></encryption>"#,
+    );
+    let mut package = 4321u64.to_le_bytes().to_vec();
+    package.resize(8 * 1024, 0xA5);
+    let bytes = build_cfb(&[("/EncryptionInfo", &info), ("/EncryptedPackage", &package)]);
+    let (v, m) = run(&bytes);
+    assert_eq!(m.get("office.is_encrypted"), Some(1.0));
+    assert_eq!(m.get("office.encrypted_package_size"), Some(4321.0));
+    assert_eq!(m.get("office.encryption.key_bits"), Some(256.0));
+    assert_eq!(m.get("office.encryption.default_password"), None);
+    let get = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_owned);
+    assert_eq!(get("office.encryption.method").as_deref(), Some("agile"));
+    assert_eq!(get("office.encryption.version").as_deref(), Some("4.4"));
+    assert_eq!(
+        v.get("office.encryption.key_encryptors"),
+        Some(&serde_json::json!(["certificate"]))
+    );
+    assert!(
+        v.get("office.limits").is_none(),
+        "{:?}",
+        v.get("office.limits")
     );
 }
 
