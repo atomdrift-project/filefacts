@@ -73,3 +73,12 @@ fn target_and_recipe_must_be_related_text() {
         b"title:\n\x00\x01\x02\x03\x04\x05\x06\x07\n\tcommand\n"
     ));
 }
+
+/// A MASM listing's `LABEL:` followed by a tab-indented instruction is not a
+/// make target with a recipe.
+#[test]
+fn assembler_listing_is_not_a_makefile() {
+    let listing = b"DATA_1E\t\tEQU\t4\nCODE_SEG\tSEGMENT\n\t\tASSUME\tCS:CODE_SEG\nSTART:\n\t\tJMP\tDECRYPT\n";
+    assert!(!looks_like_makefile(listing));
+    assert!(looks_like_makefile(b"all:\n\tcc main.c\n"));
+}

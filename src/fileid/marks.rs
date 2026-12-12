@@ -122,6 +122,21 @@ fn looks_like_makefile(head: &[u8]) -> bool {
     if is_binary(head, Controls::Text) {
         return false;
     }
+    // MASM/TASM listings put labels in column zero and tab-indented
+    // instructions after them, the same shape as a target and its recipe.
+    // Their `EQU`, `SEGMENT` and `ASSUME` directives are not make syntax.
+    let assembler_directive = head.split(|&byte| byte == b'\n').any(|line| {
+        line.split(|byte| byte.is_ascii_whitespace())
+            .filter(|word| !word.is_empty())
+            .any(|word| {
+                [b"EQU".as_slice(), b"SEGMENT", b"ASSUME"]
+                    .iter()
+                    .any(|directive| word.eq_ignore_ascii_case(directive))
+            })
+    });
+    if assembler_directive {
+        return false;
+    }
     let mut assignments = 0usize;
     let mut shell_functions = 0usize;
     let mut include_directives = 0usize;
