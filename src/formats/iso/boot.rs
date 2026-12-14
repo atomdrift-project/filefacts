@@ -123,12 +123,15 @@ pub(super) fn emit_boot(
             // needs to carve the image out.
             "offset": u64::from(load_rba) * SECTOR as u64,
         }));
-        if load_rba >= pvd.volume_space_sectors {
-            tally.anomalies.push("boot-image-out-of-range");
-        }
         // El Torito counts a boot image in 512-byte virtual sectors even
         // though it is placed on a 2048-byte boundary.
         let image_start = u64::from(load_rba) * SECTOR as u64;
+        // Hybrid images can place an EFI partition after the ISO 9660
+        // volume. Its catalog entry still addresses the complete image.
+        let load_end = image_start + u64::from(sectors.max(1)) * 512;
+        if load_end > bytes.len() as u64 {
+            tally.anomalies.push("boot-image-out-of-range");
+        }
         let image_len = u64::from(sectors).saturating_mul(512).max(SECTOR as u64);
         tally
             .claimed

@@ -13,7 +13,7 @@
 //! This module reads a small number of named streams and surfaces an `office.*`
 //! schema for trait rules:
 //!
-//! - `office.kind` — `"docx" | "xlsx" | "pptx" | "ooxml"` from the
+//! - `office.kind` — `"docx" | "xlsx" | "xlsm" | "pptx" | "ooxml"` from the
 //!   `[Content_Types].xml` document-type declaration.
 //! - `office.{title, creator, last_modified_by, created, modified,
 //!   subject, description, keywords, category}` — Dublin Core fields
@@ -833,6 +833,10 @@ fn detect_kind(index: &OoxmlIndex) -> Option<&'static str> {
             || content_type.contains("ms-word.template")
         {
             return Some("docx");
+        }
+        if content_type.eq_ignore_ascii_case("application/vnd.ms-excel.sheet.macroEnabled.main+xml")
+        {
+            return Some("xlsm");
         }
         if content_type.contains("spreadsheetml.sheet")
             || content_type.contains("spreadsheetml.template")

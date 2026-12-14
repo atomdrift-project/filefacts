@@ -572,6 +572,18 @@ fn strong_source_heuristics_override_signatureless_image_extensions() {
     }
 }
 
+#[test]
+fn windows_el_torito_boot_image_is_not_dos_com() {
+    let mut boot = vec![0; 4096];
+    boot[..8].copy_from_slice(&[0xfa, 0x33, 0xc0, 0x8e, 0xd0, 0xbc, 0x00, 0x7c]);
+    let names = b"SETUPLDR.BINBOOTMGRBOOTFIX.BIN";
+    boot[1964..1964 + names.len()].copy_from_slice(names);
+    boot[4094..].copy_from_slice(&[0x55, 0xaa]);
+    assert_detect("etfsboot.com", &boot, FileType::Data);
+    boot[1964] = b'X';
+    assert_detect("etfsboot.com", &boot, FileType::DosCom);
+}
+
 // ── TIFF and AVIF ────────────────────────────────────────────────
 
 const TIFF: &[u8] = include_bytes!("../testdata/tiny-tiff.tif");

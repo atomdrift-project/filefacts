@@ -189,3 +189,16 @@ fn pyinstaller_reports_the_cookie_python_version() {
     emit(&data, &[], &mut values);
     assert_eq!(values.get("binary.installer.python_version"), None);
 }
+
+#[test]
+fn outer_nsis_header_precedes_inner_inno_banner() {
+    let mut data = pe_stub();
+    data.extend_from_slice(b"NSIS Error");
+    data.resize(512, 0);
+    data.extend_from_slice(&0u32.to_le_bytes());
+    data.extend_from_slice(NSIS_DEADBEEF);
+    data.extend_from_slice(b"NullsoftInst");
+    data.resize(1024, 0);
+    data.extend_from_slice(INNO_MARKER);
+    assert_eq!(detect(&data, &[]), Some(("nsis", Some(516))));
+}

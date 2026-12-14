@@ -7,7 +7,8 @@
 //! * **OCI image layout** — an `index.json` (the
 //!   [image index](https://github.com/opencontainers/image-spec)) listing
 //!   manifest descriptors by digest, with the human-readable tag in the
-//!   `org.opencontainers.image.ref.name` annotation.
+//!   `org.opencontainers.image.ref.name` annotation. Containerd-exported
+//!   indexes can also preserve the qualified image name.
 //! * **`docker save` bundle** — a `manifest.json` array, each element naming
 //!   a config blob, the `RepoTags` it was saved under, and its layer blobs.
 //!
@@ -111,12 +112,15 @@ fn emit_oci_index(index: &JsonValue, values: &mut Values, metrics: &mut Metrics)
         if let Some(d) = m.get("digest").and_then(JsonValue::as_str) {
             digests.insert(d.to_string());
         }
-        if let Some(r) = m
-            .get("annotations")
-            .and_then(|a| a.get("org.opencontainers.image.ref.name"))
-            .and_then(JsonValue::as_str)
-        {
-            refs.insert(r.to_string());
+        if let Some(annotations) = m.get("annotations") {
+            for key in [
+                "org.opencontainers.image.ref.name",
+                "io.containerd.image.name",
+            ] {
+                if let Some(reference) = annotations.get(key).and_then(JsonValue::as_str) {
+                    refs.insert(reference.to_string());
+                }
+            }
         }
     }
     insert_set(values, value_key!("oci.manifest.digest"), digests);

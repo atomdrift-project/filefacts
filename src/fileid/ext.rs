@@ -532,6 +532,12 @@ fn detect_from_extension(path: &Path) -> Option<Claim> {
         // content-score as Kotlin. Treat as text so C2/protocol traits can still
         // match without source-language misclassification.
         "proto" => return Some(Claim::text_language()),
+        // Nix expressions have no dedicated parser. Keep their imports and
+        // embedded test scripts available as text without guessing Kotlin.
+        "nix" => return Some(Claim::text_language()),
+        // Haskell import lists can resemble JavaScript dynamic import calls.
+        // Keep Haskell sources on the generic text analysis path.
+        "hs" | "lhs" | "hsc" | "hs-boot" => return Some(Claim::text_language()),
         // YARA rule sources. No dedicated analyzer; `rule X { strings: ... }`
         // with `$`-prefixed identifiers content-scores as PHP, Kotlin, Python or
         // shell, so a shipped rule set would be read as those languages when
@@ -762,7 +768,7 @@ fn detect_from_extension(path: &Path) -> Option<Claim> {
         // Includes opaque payload blobs, Java serialized object streams, and
         // common database filenames; content signatures still take precedence
         // over this path-based fallback.
-        "dat" | "bin" | "db" | "payload" | "raw" | "ser" => FileType::Data,
+        "dat" | "bin" | "db" | "payload" | "raw" | "rom" | "ser" => FileType::Data,
         _ => return None,
     };
     Some(Claim::of(file_type))

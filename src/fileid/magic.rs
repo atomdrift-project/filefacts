@@ -143,6 +143,8 @@ const RULES: &[fn(&Probe<'_, '_>) -> Option<Found>] = &[
     asar,
     lzma_alone,
     fat_boot_sector,
+    legacy_pci_option_rom,
+    windows_el_torito_boot_image,
 ];
 
 /// The signature stage: the first content rule that claims the bytes.
@@ -1156,6 +1158,39 @@ fn lzma_alone(p: &Probe<'_, '_>) -> Option<Found> {
 fn fat_boot_sector(p: &Probe<'_, '_>) -> Option<Found> {
     super::dos::looks_like_fat_boot_sector(p.data)
         .then_some((FileType::FatBootSector, DetectionSource::Heuristic))
+}
+
+/// A legacy PCI option ROM is firmware even if its real-mode code resembles
+/// a DOS program. Validate the pointed-to PCI header and image extent.
+fn legacy_pci_option_rom(p: &Probe<'_, '_>) -> Option<Found> {
+    let data = p.data;
+    if !data.starts_with(&[0x55, 0xAA]) {
+        return None;
+    }
+    let pcir = usize::from(bytes::u16_le(data, 0x18)?);
+    let header = data.get(pcir..pcir + 0x18)?;
+    if pcir < 0x1a || !header.starts_with(b"PCIR") || header.get(0x14) != Some(&0) {
+        return None;
+    }
+    let header_len = usize::from(bytes::u16_le(header, 0x0a)?);
+    let image_len = usize::from(bytes::u16_le(header, 0x10)?) * 512;
+    (header_len >= 0x18 && pcir + header_len <= image_len && image_len <= data.len())
+        .then_some((FileType::Data, DetectionSource::Heuristic))
+}
+
+/// Microsoft's BIOS CD boot image uses real-mode code and has no DOS header.
+/// Require its boot stack initialization, signature and loader filename table.
+fn windows_el_torito_boot_image(p: &Probe<'_, '_>) -> Option<Found> {
+    let data = p.data;
+    let boot_stack_setup = [0xfa, 0x33, 0xc0, 0x8e, 0xd0, 0xbc, 0x00, 0x7c];
+    let loader_names = b"SETUPLDR.BINBOOTMGRBOOTFIX.BIN";
+    (data.len() == 4096
+        && data.starts_with(&boot_stack_setup)
+        && data.ends_with(&[0x55, 0xaa])
+        && data
+            .windows(loader_names.len())
+            .any(|window| window == loader_names))
+    .then_some((FileType::Data, DetectionSource::Heuristic))
 }
 
 /// Magic numbers for Python versions whose bytecode layout is handled by

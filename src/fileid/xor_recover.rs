@@ -1237,6 +1237,22 @@ fn validate_decoded_script(decoded_head: &[u8]) -> Option<FileType> {
     if matches!(ft, FileType::Text | FileType::Data | FileType::Unknown) {
         return None;
     }
+    // A speculative decode can turn a resource bundle into one long line
+    // whose punctuation scores as shell. Confirm the syntax of a candidate
+    // that lacks both a shebang and a complete line in the sample.
+    if ft == FileType::Shell
+        && det.source == DetectionSource::Heuristic
+        && !decoded_head.contains(&b'\n')
+    {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_bash::LANGUAGE.into())
+            .ok()?;
+        let tree = parser.parse(decoded_head, None)?;
+        if tree.root_node().has_error() {
+            return None;
+        }
+    }
     ft.is_text_content().then_some(ft)
 }
 
@@ -1478,6 +1494,36 @@ mod tests {
         // digits into `&`, which is not a script.
         let seed = b"-0000000000000004000050001000400020070002500090000201007100009100000000000000";
         assert!(detect_encoded_payload(seed).is_none());
+    }
+
+    #[test]
+    fn unicode_escaped_properties_do_not_decode_as_shell() {
+        let properties = concat!(
+            r"spelling=",
+            r"\u1796\u17B7\u1793\u17B7\u178F\u17D2\u1799\u200B\u179C\u17C1",
+            r"\u1799\u17D2\u1799\u17B6\u1780\u179A\u178E\u17CD",
+            "\n",
+            r"hlp_grammar=",
+            r"\u1796\u17B7\u1793\u17B7\u178F\u17D2\u1799\u200B\u1798\u17BE",
+            r"\u179B\u200B\u1780\u17C6\u17A0\u17BB\u179F\u200B\u179C\u17C1",
+            r"\u1799\u17D2\u1799\u1780\u17B6\u179A\u200B\u1794\u1793\u17D2",
+            r"\u1790\u17C2\u1798\u200B\u1791\u17C0\u178F\u00A0\u17D4",
+            "\n",
+            r"grammar=",
+            r"\u1780\u17C6\u17A0\u17BB\u179F\u200B\u178A\u17C2\u179B\u200B",
+            r"\u17A2\u17B6\u1785\u200B\u1798\u17B6\u1793",
+            "\n",
+            r"hlp_cap=",
+            r"\u1796\u17B7\u1793\u17B7\u178F\u17D2\u1799\u200B\u1798\u17BE",
+            r"\u179B\u200B\u17A2\u1780\u17D2\u179F\u179A\u200B\u1792\u17C6",
+            r"\u200B\u178A\u17BE\u1798\u200B\u1794\u17D2\u179A\u1799\u17C4",
+            r"\u1782\u200B\u178A\u17C2\u179B\u200B\u1794\u17B6\u178F\u17CB",
+            r"\u00A0\u17D4",
+            "\n",
+        );
+        let id = FileId::from_path_and_bytes(Path::new("labels.properties"), properties.as_bytes());
+        assert_eq!(id.file_type(), FileType::Text);
+        assert!(id.xor_payload().is_none());
     }
 
     #[test]

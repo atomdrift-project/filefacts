@@ -6,6 +6,37 @@ fn is_com(data: &[u8]) -> bool {
 }
 
 #[test]
+fn legacy_pci_option_rom_is_not_classified_as_dos_com() {
+    use std::path::Path;
+
+    let mut data = [0u8; 512];
+    data[..6].copy_from_slice(&[0x55, 0xAA, 1, 0xE9, 0x3A, 0]);
+    data[0x18..0x1a].copy_from_slice(&0x20u16.to_le_bytes());
+    data[0x20..0x24].copy_from_slice(b"PCIR");
+    data[0x2a..0x2c].copy_from_slice(&0x18u16.to_le_bytes());
+    data[0x30..0x32].copy_from_slice(&1u16.to_le_bytes());
+    data[0x40..0x44].copy_from_slice(&[0xB4, 0x4C, 0xCD, 0x21]);
+
+    for (name, mismatch) in [("adapter.rom", false), ("adapter.com", true)] {
+        let detection = super::super::detect(Path::new(name), &data).unwrap();
+        assert_eq!(detection.file_type, crate::FileType::Data);
+        assert_eq!(detection.extension_mismatch(), mismatch);
+    }
+    assert_ne!(
+        super::super::detect(Path::new("adapter.com"), &data[..0x40])
+            .map(|result| result.file_type),
+        Some(crate::FileType::Data)
+    );
+    data[0x18] = 0;
+    assert_eq!(
+        super::super::detect(Path::new("adapter.com"), &data)
+            .unwrap()
+            .file_type,
+        crate::FileType::DosCom
+    );
+}
+
+#[test]
 fn headerless_bios_disk_bootstrap_uses_the_existing_entry_decoder() {
     // Argument setup separates AX from the BIOS call. No DOS syscall or
     // filename extension is needed to recognize this real-mode program.

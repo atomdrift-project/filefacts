@@ -39,6 +39,43 @@ fn surfaces_itsf_header() {
 }
 
 #[test]
+fn system_record_codes_distinguish_topics_and_display_metadata() {
+    let mut data = 3u32.to_le_bytes().to_vec();
+    for (code, payload) in [
+        (0u16, b"contents.hhc\0".as_slice()),
+        (1, b"index.hhk\0"),
+        (2, b"/welcome.htm\0"),
+        (3, b"Example Help\0"),
+        (4, &[0x12, 0x04, 0, 0, 1, 0, 0, 0]),
+        (5, b"main\0"),
+        (10, &[42, 0, 0, 0]),
+        (12, &[3, 0, 0, 0]),
+    ] {
+        data.extend_from_slice(&code.to_le_bytes());
+        data.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        data.extend_from_slice(payload);
+    }
+
+    let mut values = Values::default();
+    let summary = emit_system(&data, &mut values);
+    assert_eq!(summary.default_topic.as_deref(), Some("/welcome.htm"));
+    assert_eq!(summary.title.as_deref(), Some("Example Help"));
+    assert_eq!(summary.infotype_count, 3);
+    assert_eq!(
+        values.get("chm.system"),
+        Some(&json!({
+            "contents_file": "contents.hhc",
+            "index_file": "index.hhk",
+            "default_topic": "/welcome.htm",
+            "title": "Example Help",
+            "locale_id": 1042,
+            "default_window": "main",
+            "timestamp": 42,
+        }))
+    );
+}
+
+#[test]
 fn encint_decodes_single_and_multi_byte() {
     // Single-byte ENCINT (high bit clear).
     assert_eq!(read_encint(&[0x42]), Some((0x42, 1)));

@@ -165,6 +165,34 @@ fn reads_header_facts_of_a_clean_model() {
 }
 
 #[test]
+fn vocabulary_only_file_ends_without_tensor_alignment() {
+    let b = Builder::new()
+        .string("general.architecture", "phi3")
+        .strings("tokenizer.ggml.tokens", &["a", "b"]);
+    let header_end = 24 + b.kv.len();
+    let padded = b.header(0);
+    assert!(header_end < padded.len());
+    let metadata = &padded[..header_end];
+    let (v, m) = run(metadata);
+    assert!(v.lookup(value_key!("gguf.truncated")).is_none());
+    assert_eq!(
+        v.lookup(value_key!("gguf.data_end")),
+        Some(&json!(header_end))
+    );
+    assert_eq!(layout(metadata).unwrap().data_offset, header_end as u64);
+    assert_eq!(metric(&m, &metric!("gguf.trailing_bytes")), None);
+
+    let mut with_tail = metadata.to_vec();
+    with_tail.extend_from_slice(b"tail");
+    let (_, m) = run(&with_tail);
+    assert_eq!(
+        metric(&m, &metric!("gguf.trailing_nonzero_bytes")),
+        Some(4.0)
+    );
+    assert_eq!(metric(&m, &metric!("gguf.padding_nonzero_bytes")), None);
+}
+
+#[test]
 fn chat_template_offset_and_length_address_the_template_bytes() {
     let file = model().build(&[]);
     let (v, _) = run(&file);

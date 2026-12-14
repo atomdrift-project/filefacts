@@ -896,12 +896,18 @@ fn lua_after_long_literal(sniff: &Sniff<'_>) -> Option<Detection> {
 }
 
 /// A Core Metadata header describes the file even when its long description
-/// contains prose that resembles a programming language. Require the canonical
-/// name and all three mandatory fields; a script merely named METADATA must
-/// still reach content-based detection.
+/// contains prose that resembles a programming language. For suffixed artifact
+/// names, require a checksum suffix and all three mandatory fields.
 fn python_core_metadata(sniff: &Sniff<'_>) -> Option<Detection> {
     let name = sniff.path.file_name()?.to_str()?;
-    if !name.eq_ignore_ascii_case("METADATA") && !name.eq_ignore_ascii_case("PKG-INFO") {
+    let canonical_name =
+        |base: &str| base.eq_ignore_ascii_case("METADATA") || base.eq_ignore_ascii_case("PKG-INFO");
+    let checksum_suffixed = name.rsplit_once('.').is_some_and(|(base, suffix)| {
+        canonical_name(base)
+            && matches!(suffix.len(), 12 | 64)
+            && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+    });
+    if !canonical_name(name) && !checksum_suffixed {
         return None;
     }
     let head = sniff.data.get(..sniff.data.len().min(8192))?;

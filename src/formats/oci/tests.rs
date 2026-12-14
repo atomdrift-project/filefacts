@@ -95,7 +95,10 @@ fn oci_index_emits_digest_and_ref() {
         "manifests": [{
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
             "digest": "sha256:".to_string() + &"cd".repeat(32),
-            "annotations": { "org.opencontainers.image.ref.name": "v1.0.0" }
+            "annotations": {
+                "org.opencontainers.image.ref.name": "v1.0.0",
+                "io.containerd.image.name": "docker.io/library/example:v1.0.0"
+            }
         }]
     });
     let mut values = Values::new();
@@ -107,7 +110,7 @@ fn oci_index_emits_digest_and_ref() {
     );
     assert_eq!(metrics.get("oci.manifest_count"), Some(1.0));
     let refs = values.get("oci.ref").and_then(JsonValue::as_array).unwrap();
-    assert_eq!(refs[0].as_str(), Some("v1.0.0"));
+    assert_eq!(refs, &["docker.io/library/example:v1.0.0", "v1.0.0"]);
 }
 
 #[test]

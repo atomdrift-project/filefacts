@@ -39,6 +39,46 @@ fn one_file_image(trailing: &[u8]) -> Vec<u8> {
     image
 }
 
+#[test]
+fn el_torito_boot_image_is_bounded_by_the_complete_image() {
+    let mut image = one_file_image(&[0; SECTOR]);
+    let pvd = Pvd::parse(&image[16 * SECTOR..17 * SECTOR]).unwrap();
+    let mut boot_record = [0; SECTOR];
+    boot_record[7..16].copy_from_slice(b"EL TORITO");
+    boot_record[71..75].copy_from_slice(&19u32.to_le_bytes());
+    let catalog = &mut image[19 * SECTOR..20 * SECTOR];
+    catalog.fill(0);
+    catalog[0] = 1;
+    catalog[1] = 0xef;
+    catalog[30..32].copy_from_slice(&[0x55, 0xaa]);
+    catalog[32] = 0x88;
+    catalog[38..40].copy_from_slice(&4u16.to_le_bytes());
+    catalog[40..44].copy_from_slice(&20u32.to_le_bytes());
+
+    let (mut values, mut metrics, mut members) = (Values::new(), Metrics::new(), Vec::new());
+    let boot = emit_boot(
+        &image,
+        &boot_record,
+        &pvd,
+        &mut values,
+        &mut metrics,
+        &mut members,
+    );
+    assert!(boot.anomalies.is_empty());
+    assert_eq!(members[0].offsets.data, Some(20 * SECTOR as u64));
+
+    image.pop();
+    let boot = emit_boot(
+        &image,
+        &boot_record,
+        &pvd,
+        &mut values,
+        &mut metrics,
+        &mut members,
+    );
+    assert_eq!(boot.anomalies, ["boot-image-out-of-range"]);
+}
+
 /// The tree's files feed the shared `archive.*` aggregates; a carved
 /// region is listed as a member but its synthetic name says nothing.
 #[test]

@@ -16,8 +16,11 @@
 //! (`name`, absolute `offset`, `stored_size`) from its stream table, which
 //! [`installshield`] decodes. An NSIS installer whose header decodes adds
 //! `script`: its install commands, rendered and by kind (see
-//! [`nsis::script`]).
+//! [`nsis::script`]). An Inno Setup installer whose setup header decodes
+//! adds `setup`: its version, product, password check, and any password the
+//! header itself carries (see [`inno::setup`]).
 
+pub(crate) mod inno;
 pub(crate) mod installshield;
 pub(crate) mod nsis;
 
@@ -58,6 +61,16 @@ pub(crate) fn emit(data: &[u8], embedded: &[EmbeddedBinary], values: &mut Values
         }
         if kind == "installshield" {
             installshield_values(data, offset, &mut obj);
+        }
+    }
+    if kind == "inno" {
+        match inno::setup(data) {
+            Ok(setup) => {
+                obj.insert("setup".into(), inno::values(&setup));
+            }
+            Err(error) => {
+                tracing::debug!(target: "filefacts::inno", %error, "Inno setup header not decoded");
+            }
         }
     }
     if kind == "nsis" {
@@ -122,6 +135,14 @@ pub(crate) fn detect(
     let outside = |marker: &[u8]| marker_outside(data, marker, embedded);
     if let Some(at) = installshield::find(data).filter(|&at| !inside_image(at, embedded)) {
         return Some(("installshield", Some(at)));
+    }
+    // A real outer NSIS header must take precedence over an Inno banner
+    // occurring inside one of its compressed members.
+    if let Some(header) = nsis::first_header(data)
+        && !inside_image(header, embedded)
+        && NSIS_STRINGS.iter().any(|s| outside(s).is_some())
+    {
+        return Some(("nsis", Some(header + 4)));
     }
     if let Some(at) = outside(INNO_MARKER) {
         return Some(("inno", Some(at)));

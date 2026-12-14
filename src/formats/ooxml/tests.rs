@@ -128,6 +128,20 @@ fn detects_xlsx_kind() {
 }
 
 #[test]
+fn detects_xlsm_kind_from_the_workbook_content_type() {
+    let content_types = CONTENT_TYPES_XLSX.replace(
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+        "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+    );
+    let z = build_ooxml(&[("[Content_Types].xml", content_types.as_bytes())]);
+    let (values, _) = run(&z);
+    assert_eq!(
+        values.get("office.kind").and_then(|value| value.as_str()),
+        Some("xlsm")
+    );
+}
+
+#[test]
 fn extracts_core_properties() {
     let z = build_ooxml(&[
         ("[Content_Types].xml", CONTENT_TYPES_DOCX.as_bytes()),
@@ -670,7 +684,7 @@ fn detects_macro_project_from_content_type_nonstandard_path() {
         ("xl/new_name.bin", b"macro"),
     ]);
     let (v, m) = run(&z);
-    assert_eq!(v.get("office.kind").and_then(|x| x.as_str()), Some("xlsx"));
+    assert_eq!(v.get("office.kind").and_then(|x| x.as_str()), Some("xlsm"));
     let macros = v.get("office.macros").and_then(|x| x.as_array()).unwrap();
     assert_eq!(macros[0].as_str(), Some("xl/new_name.bin"));
     assert_eq!(m.get("office.macro_count"), Some(1.0));

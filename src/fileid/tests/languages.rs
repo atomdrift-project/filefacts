@@ -267,6 +267,44 @@ message CommandMessage {
 }
 
 #[test]
+fn nix_test_expression_uses_text_instead_of_source_heuristics() {
+    let data = br#"import ./make-test-python.nix ({ pkgs, ... }: {
+  name = "sample";
+  nodes.machine = { ... }: { environment.systemPackages = [ pkgs.hello ]; };
+  testScript = ''
+    machine.succeed("hello")
+  '';
+})
+"#;
+    let det = detect(Path::new("sample.nix"), data).unwrap();
+    assert_eq!(det.file_type, FileType::Text);
+    assert!(!det.extension_mismatch());
+}
+
+#[test]
+fn haskell_import_lists_use_text_instead_of_javascript_heuristics() {
+    let data = br#"module Example (render) where
+
+import Data.List (intercalate)
+import Data.Maybe (fromMaybe)
+import qualified Data.Text as Text
+
+render :: [String] -> String
+render parts = intercalate ", " parts
+"#;
+    for name in [
+        "Example.hs",
+        "Example.lhs",
+        "Example.hsc",
+        "Example.hs-boot",
+    ] {
+        let result = detect(Path::new(name), data).unwrap();
+        assert_eq!(result.file_type, FileType::Text, "{name}");
+        assert!(!result.extension_mismatch(), "{name}");
+    }
+}
+
+#[test]
 fn shell_extension_with_shell_shebang_no_juke() {
     // .sh with bash shebang: not a juke, no override.
     let det = detect(Path::new("script.sh"), b"#!/bin/bash\necho hello\n").unwrap();

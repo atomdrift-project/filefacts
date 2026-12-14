@@ -12,58 +12,31 @@ const MAX_NODES: usize = 100_000;
 const CODE_PROBE: usize = 8;
 
 pub(crate) fn extract(bytes: &[u8], values: &mut Values) {
-    // The full PHP grammar treats bytes outside PHP tags as inline text.
-    // Gate the uncommon parse cheaply, including uppercase and short-echo tags.
-    if !bytes
-        .windows(3)
-        .any(|w| w == b"<?=" || w.eq_ignore_ascii_case(b"<?p"))
-    {
+    // Report a budget limit only when the file has a plausible PHP start.
+    // Short prefix fragments occur by chance in compressed audio and images.
+    // The source starts at the first such tag, skipping the media prefix.
+    let Some(source) = memchr::memmem::find_iter(bytes, b"<?")
+        .find(|&offset| is_php_open_tag_at(bytes, offset))
+        .and_then(|offset| bytes.get(offset..))
+    else {
         return;
-    }
+    };
     if bytes.len() > MAX_BYTES {
         values.insert_key(value_key!("media.php.analysis_limited"), Value::Bool(true));
         return;
     }
-    // The PHP grammar also accepts configuration-dependent bare <? tags.
-    // Normalize those away: these facts require a valid long or echo tag.
-    let mut normalized = bytes.to_vec();
-    let mut first_tag = None;
-    for (offset, pair) in bytes.windows(2).enumerate() {
-        if pair != b"<?" {
-            continue;
-        }
-        let Some(tag) = bytes.get(offset + 2..) else {
-            continue;
-        };
-        // A tag the interpreter could run is followed by code. In compressed
-        // media `<?=` turns up by chance, followed by binary bytes the PHP
-        // lexer rejects; parsing from there costs a full error-recovery pass.
-        let code_follows = tag
-            .iter()
-            .skip(1)
-            .take(CODE_PROBE)
-            .all(|&b| b == b'\t' || b == b'\n' || b == b'\r' || (b' '..=b'~').contains(&b));
-        if code_follows
-            && (tag.starts_with(b"=")
-                || (tag.get(..3).is_some_and(|p| p.eq_ignore_ascii_case(b"php"))
-                    && tag.get(3).is_some_and(u8::is_ascii_whitespace)))
+    // Mask configuration-dependent short tags.
+    let mut normalized = source.to_vec();
+    for offset in memchr::memmem::find_iter(source, b"<?") {
+        if !is_php_open_tag_at(source, offset)
+            && let Some(byte) = normalized.get_mut(offset + 1)
         {
-            first_tag.get_or_insert(offset);
-        } else if let Some(byte) = normalized.get_mut(offset + 1) {
             *byte = b' ';
         }
     }
-    let Some(first_tag) = first_tag else {
-        return;
-    };
-    // Binary prefixes can place arbitrary comment/string delimiters before
-    // the opening PHP tag. They are inline output, not PHP lexer context.
-    let Some(source) = normalized.get(first_tag..) else {
-        return;
-    };
     // The shared source parser counts work, not time, so the outcome (and
     // what the content-keyed cache keeps) never depends on load.
-    let parsed = TreeCache::parse(source, FileType::Php, None);
+    let parsed = TreeCache::parse(&normalized, FileType::Php, None);
     let Some(cache) = parsed.cache() else {
         tracing::debug!(
             target: "filefacts::embedded_php",
@@ -112,6 +85,25 @@ pub(crate) fn extract(bytes: &[u8], values: &mut Values) {
             Value::Array(calls.into_iter().map(Value::String).collect()),
         );
     }
+}
+
+/// Whether the `<?` at `offset` in `bytes` opens PHP code.
+fn is_php_open_tag_at(bytes: &[u8], offset: usize) -> bool {
+    bytes.get(offset + 2..).is_some_and(looks_like_php_open_tag)
+}
+
+fn looks_like_php_open_tag(tag: &[u8]) -> bool {
+    let has_opening = tag.starts_with(b"=")
+        || (tag
+            .get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"php"))
+            && tag.get(3).is_some_and(u8::is_ascii_whitespace));
+    has_opening
+        && tag
+            .iter()
+            .skip(1)
+            .take(CODE_PROBE)
+            .all(|&byte| matches!(byte, b'\t' | b'\n' | b'\r' | b' '..=b'~'))
 }
 
 fn request_call(node: Node<'_>, bytes: &[u8], has_namespace: bool) -> Option<String> {

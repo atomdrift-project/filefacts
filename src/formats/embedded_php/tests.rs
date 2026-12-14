@@ -75,6 +75,16 @@ fn embedded_php_byte_budget_is_explicit() {
     assert!(values.get("media.php.request_calls").is_none());
 }
 
+#[test]
+fn large_media_with_partial_tag_has_no_php_budget_warning() {
+    let mut source = vec![0xff; MAX_BYTES + 1];
+    source[..4].copy_from_slice(b"<?p\xff");
+    source[100..104].copy_from_slice(b"<?=\xff");
+    let mut values = Values::default();
+    extract(&source, &mut values);
+    assert!(values.get("media.php.analysis_limited").is_none());
+}
+
 /// The parse runs under the shared, load-independent source parse budget,
 /// so its outcome, which the content-keyed cache stores, never depends on
 /// how busy the machine is.

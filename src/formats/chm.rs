@@ -14,10 +14,9 @@
 //!
 //! Schema:
 //!
-//! - `chm.itsf.{version, timestamp_counter, lcid}` — ITSF header
-//!   (the LCID here is the locale of the *compiling* machine, more
-//!   honest than `chm.system.locale_id`).
-//! - `chm.system.{title, default_topic, default_window,
+//! - `chm.itsf.{version, timestamp_counter, lcid}` — ITSF header, including
+//!   the locale of the compiling machine.
+//! - `chm.system.{title, contents_file, index_file, default_topic, default_window,
 //!   default_font, compiler_version, chm_filename, locale_id,
 //!   timestamp}` — `#SYSTEM` records.
 //! - `chm.content_sections[]` — names from `::DataSpace/NameList`.
@@ -249,7 +248,7 @@ pub(super) fn extract(bytes: &[u8], ctx: ExtractCtx<'_>) {
         f64::from(summary.infotype_count),
     );
     if let Some(topic) = summary.default_topic.as_deref() {
-        let topic_lower = topic.to_ascii_lowercase();
+        let topic_lower = topic.trim_start_matches('/').to_ascii_lowercase();
         let missing = !user_names_lower.iter().any(|n| n == &topic_lower);
         metrics.insert(
             metric!("chm.default_topic_missing"),
@@ -581,35 +580,45 @@ fn emit_system(data: &[u8], values: &mut Values) -> SystemSummary {
     {
         match code {
             0 => {
-                if let Some(v) = insert_cstr(&mut sys, "default_topic", payload) {
-                    summary.default_topic = Some(v);
-                }
+                insert_cstr(&mut sys, "contents_file", payload);
             }
             1 => {
-                insert_cstr(&mut sys, "default_window", payload);
+                insert_cstr(&mut sys, "index_file", payload);
             }
             2 => {
-                if let Some(v) = insert_cstr(&mut sys, "title", payload) {
-                    summary.title = Some(v);
+                if let Some(topic) = insert_cstr(&mut sys, "default_topic", payload) {
+                    summary.default_topic = Some(topic);
                 }
             }
             3 => {
+                if let Some(title) = insert_cstr(&mut sys, "title", payload) {
+                    summary.title = Some(title);
+                }
+            }
+            4 => {
                 if let Some(lcid) = bytes::u32_le(payload, 0) {
                     sys.insert("locale_id".into(), json!(lcid));
                 }
             }
-            4 => {
-                if let Some(ts) = bytes::u32_le(payload, 4) {
-                    sys.insert("timestamp".into(), json!(ts));
-                }
+            5 => {
+                insert_cstr(&mut sys, "default_window", payload);
             }
-            5 => summary.infotype_count = summary.infotype_count.saturating_add(1),
             6 => {
                 insert_cstr(&mut sys, "chm_filename", payload);
             }
             9 => {
                 if insert_cstr(&mut sys, "compiler_version", payload).is_some() {
                     summary.has_compiler_version = true;
+                }
+            }
+            10 => {
+                if let Some(timestamp) = bytes::u32_le(payload, 0) {
+                    sys.insert("timestamp".into(), json!(timestamp));
+                }
+            }
+            12 => {
+                if let Some(count) = bytes::u32_le(payload, 0) {
+                    summary.infotype_count = count;
                 }
             }
             16 => {

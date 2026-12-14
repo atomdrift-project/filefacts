@@ -44,12 +44,26 @@ pub fn archive_magic(bytes: &[u8]) -> Option<&'static str> {
 /// The archive a program's overlay holds: its kind, where it starts in
 /// `overlay`, and where it ends when that is known short of the overlay's
 /// end. An overlay that starts with an [`archive_magic`] format names it at
-/// offset 0; failing that, a zip whose end record closes the overlay (behind
-/// a PAR::Packer program's libraries, say) is located by its directory.
+/// offset 0. A 7-Zip SFX configuration can precede its archive, and a zip
+/// behind other data can be located by its directory.
 #[must_use]
 pub(crate) fn overlay_archive(overlay: &[u8]) -> Option<(&'static str, usize, Option<usize>)> {
     if let Some(kind) = archive_magic(overlay) {
         return Some((kind, 0, None));
+    }
+    const SFX_START: &[u8] = b";!@Install@!UTF-8!";
+    const SFX_END: &[u8] = b";!@InstallEnd@!";
+    let config = overlay.strip_prefix(b"\xef\xbb\xbf").unwrap_or(overlay);
+    if config.starts_with(SFX_START)
+        && let Some(end) = overlay.windows(SFX_END.len()).position(|w| w == SFX_END)
+    {
+        let mut start = end + SFX_END.len();
+        while overlay.get(start).is_some_and(u8::is_ascii_whitespace) {
+            start += 1;
+        }
+        if overlay.get(start..).and_then(archive_magic) == Some("7z") {
+            return Some(("7z", start, Some(overlay.len())));
+        }
     }
     let (start, end) = super::zip::embedded_zip_extent(overlay)?;
     Some(("zip", start, Some(end)))
@@ -136,6 +150,25 @@ mod tests {
         overlay.extend_from_slice(b"\x00\x00\x00\x00CACHE\x00\x00\x00\x00\nPAR.pm\n");
         assert_eq!(overlay_archive(&overlay), Some(("zip", start, Some(end))));
         assert_eq!(overlay_archive(&[1u8; 128]), None);
+    }
+
+    #[test]
+    fn overlay_archive_finds_7z_after_sfx_config() {
+        let mut overlay = b";!@Install@!UTF-8!\r\nProgress=\"no\"\r\n;!@InstallEnd@!\r\n".to_vec();
+        let start = overlay.len();
+        overlay.extend_from_slice(b"7z\xBC\xAF\x27\x1Crest");
+        assert_eq!(
+            overlay_archive(&overlay),
+            Some(("7z", start, Some(overlay.len())))
+        );
+        overlay[start] = b'X';
+        assert_eq!(overlay_archive(&overlay), None);
+        assert_eq!(overlay_archive(b"prefix 7z\xBC\xAF\x27\x1Crest"), None);
+
+        let mut bom = b"\xef\xbb\xbf;!@Install@!UTF-8!\n;!@InstallEnd@!\n".to_vec();
+        let start = bom.len();
+        bom.extend_from_slice(b"7z\xBC\xAF\x27\x1Crest");
+        assert_eq!(overlay_archive(&bom), Some(("7z", start, Some(bom.len()))));
     }
 
     #[test]

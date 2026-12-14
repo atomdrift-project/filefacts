@@ -25,7 +25,8 @@
 //!   where a payload can ride in a field no runtime reads; and the
 //!   `gguf.largest_metadata_string` metric, the longest such value in bytes
 //! - `gguf.data_offset` and `gguf.data_end`: where tensor data starts and
-//!   where the last tensor ends, when every tensor type is known
+//!   where the last tensor ends, when every tensor type is known. Both point
+//!   to the end of the metadata table when the file contains no tensors.
 //! - `gguf.truncated`: the input ends before `gguf.data_end` (a header-only
 //!   carve, or a partial download)
 //! - `gguf.trailing_bytes` and `gguf.trailing_nonzero_bytes` (metrics): the
@@ -327,7 +328,13 @@ fn walk(data: &[u8]) -> Option<Header<'_>> {
     }
     h.index_end = Some(r.pos);
     let index_end = u64::try_from(r.pos).ok()?;
-    h.data_offset = index_end.checked_next_multiple_of(h.alignment);
+    h.data_offset = if h.tensor_count == 0 {
+        // Vocabulary-only files end at the metadata table. With no tensor
+        // to align, any following bytes are trailing data rather than padding.
+        Some(index_end)
+    } else {
+        index_end.checked_next_multiple_of(h.alignment)
+    };
     h.data_end = h
         .data_offset
         .zip(data_size)

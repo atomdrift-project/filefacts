@@ -50,3 +50,34 @@ fn malformed_document_is_a_parse_error() {
     let mut metrics = Metrics::new();
     assert!(extract(b"not json", &mut values, &mut metrics).is_err());
 }
+
+#[test]
+fn provenance_envelope_uses_only_the_normalized_record() {
+    let doc = br#"{
+        "record": {
+            "ecosystem": "npm",
+            "name": "xterm-headless",
+            "version": "5.3.0",
+            "downloads_recent": 1855874
+        },
+        "sources": [{
+            "body": {"name": "unrelated", "downloads_recent": 0}
+        }]
+    }"#;
+    let mut values = Values::new();
+    let mut metrics = Metrics::new();
+    extract(doc, &mut values, &mut metrics).expect("parse envelope");
+    assert_eq!(
+        values.get("registry.name").and_then(|value| value.as_str()),
+        Some("xterm-headless")
+    );
+    assert_eq!(metrics.get("registry.downloads_recent"), Some(1_855_874.0));
+    assert!(
+        extract(
+            br#"{"record": {"name": "missing-ecosystem"}}"#,
+            &mut values,
+            &mut metrics
+        )
+        .is_err()
+    );
+}

@@ -128,6 +128,18 @@ fn core_metadata_description_cannot_override_header_with_language_prose() {
 }
 
 #[test]
+fn checksum_suffixed_python_core_metadata_requires_headers() {
+    let data = b"Metadata-Version: 1.0\nName: fixture\nVersion: 1.7\n";
+    assert_detect("PKG-INFO.012345abcdef", data, FileType::PkgInfo);
+    assert_detect(
+        "PKG-INFO.012345abcdef",
+        b"#!/bin/sh\necho hello\n",
+        FileType::Shell,
+    );
+    assert_detect("PKG-INFO.txt", data, FileType::Text);
+}
+
+#[test]
 fn arch_package_metadata_files_are_text() {
     assert_detect(".PKGINFO", b"pkgname = wasm-pkg-tools\n", FileType::Text);
     assert_detect(".BUILDINFO", b"format = 2\n", FileType::Text);
