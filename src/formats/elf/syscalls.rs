@@ -50,7 +50,10 @@ pub(super) fn emit(
     }
 
     if !unique.is_empty() {
-        let direct = unique.iter().filter(|f| f.via.is_none()).count();
+        let direct = unique
+            .iter()
+            .filter(|f| matches!(f.via, None | Some("socketcall")))
+            .count();
         let arr = unique.iter().map(|f| site_json(f)).collect();
         values.insert_key(value_key!("elf.syscalls_direct"), JsonValue::Array(arr));
         if let Some(label) = arch.and_then(arch_label) {
@@ -81,8 +84,9 @@ pub(super) fn emit(
 fn endpoints(facts: &[&SyscallFact]) -> Vec<JsonValue> {
     let mut out = Vec::new();
     for fact in facts {
-        for arg in &fact.args {
-            let Some(JsonValue::Object(mut decoded)) = decode_sockaddr(0, arg) else {
+        for (index, arg) in fact.args.iter().enumerate() {
+            let Some(JsonValue::Object(mut decoded)) = decode_site_sockaddr(fact, index, arg)
+            else {
                 continue;
             };
             decoded.remove("arg");
@@ -109,7 +113,7 @@ fn arch_label(arch: binform::Arch) -> Option<&'static str> {
 }
 
 /// `{ "name", "number", "offset", "args": [<u64|null>, …] }`, plus `"via"` for
-/// a libc-wrapper call and `"decoded"` for a `sockaddr` argument. Consumers
+/// a libc wrapper or `socketcall` and `"decoded"` for a `sockaddr` argument. Consumers
 /// index `args` positionally (arg 0 = the first syscall argument), read
 /// `number` against `elf.syscalls_arch`, and treat `offset` as a file offset.
 fn site_json(fact: &SyscallFact) -> JsonValue {
@@ -147,12 +151,30 @@ fn site_json(fact: &SyscallFact) -> JsonValue {
         .args
         .iter()
         .enumerate()
-        .filter_map(|(i, arg)| decode_sockaddr(i, arg))
+        .filter_map(|(i, arg)| decode_site_sockaddr(fact, i, arg))
         .collect();
     if !decoded.is_empty() {
         object.insert("decoded".into(), JsonValue::Array(decoded));
     }
     record
+}
+
+/// A multiplexed syscall contains a sockaddr only at specific input positions.
+/// This also excludes the packed argument vector of an unresolved selector.
+fn decode_site_sockaddr(
+    fact: &SyscallFact,
+    index: usize,
+    arg: &binform::Value,
+) -> Option<JsonValue> {
+    if fact.via == Some("socketcall")
+        && !matches!(
+            (fact.name, index),
+            (Some("bind" | "connect"), 1) | (Some("sendto"), 4)
+        )
+    {
+        return None;
+    }
+    decode_sockaddr(index, arg)
 }
 
 /// Decode a `sockaddr_in` or `sockaddr_in6` behind a pointer argument into

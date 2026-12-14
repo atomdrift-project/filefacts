@@ -43,18 +43,25 @@ pub enum RefLocator {
 /// groups by, and it gates fetch selection: a [`Repository`](RefKind::Repository)
 /// is identity and an [`Undefined`](RefKind::Undefined) is unclassified, so
 /// neither is fetched.
+///
+/// Serialized as `dep`, `cmd`, `url`, `repository`, `local` or `undefined`.
+/// The long spellings of the first three (`dependency`, `command`,
+/// `url_fetch`) are still read: caches and fetch logs keep them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RefKind {
     /// A dependency declared in a manifest or lockfile (package.json deps,
     /// `.SRCINFO` `depends`/`source`, Cargo.lock).
+    #[serde(rename = "dep", alias = "dependency")]
     Dependency,
     /// A package named by a package-manager command invocation
     /// (`npm install foo`, `pip install bar`, `bun add baz`).
+    #[serde(rename = "cmd", alias = "command")]
     Command,
     /// A direct URL retrieval — an install-hook `curl`/`wget`, or a second
     /// stage named in a binary or script.
+    #[serde(rename = "url", alias = "url_fetch")]
     UrlFetch,
     /// The artifact's own source repository — identity, not a fetch target.
     Repository,

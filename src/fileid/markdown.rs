@@ -130,7 +130,11 @@ pub(super) fn document_structure(data: &[u8]) -> bool {
                     return true;
                 }
             }
-            if trimmed.first().is_some_and(u8::is_ascii_alphabetic)
+            // A prose paragraph can begin with an emphasized label.
+            if trimmed
+                .iter()
+                .find(|b| !matches!(b, b'*' | b'_'))
+                .is_some_and(u8::is_ascii_alphabetic)
                 && trimmed.iter().filter(|b| **b == b' ').count() >= 4
                 && !trimmed.contains(&b'=')
                 && !trimmed.contains(&b';')

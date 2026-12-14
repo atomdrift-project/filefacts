@@ -17,7 +17,7 @@ use crate::output::Metrics;
 /// The disk-cache key's part for function recovery. Bump it whenever the
 /// binform commit in Cargo.lock, or what filefacts takes from it, changes:
 /// either changes what a cached extraction holds.
-pub(crate) const POLICY: &str = "binform=v10";
+pub(crate) const POLICY: &str = "binform=v11";
 
 /// Recovered functions, and names for the call targets that are no
 /// recovered function (an import's slot or stub).
@@ -41,8 +41,10 @@ pub(crate) struct Native {
 
 /// One syscall site: a raw `syscall`/`svc` instruction, or a call to the libc
 /// `syscall()` wrapper with a constant number (`via = Some("syscall")`). The
-/// name is resolved against the binary's architecture; `args` are in syscall
-/// order (arg 0 first), each a constant or a pointer with the bytes behind it.
+/// name is resolved against the binary's architecture. For a known socketcall
+/// operation, the record keeps the kernel syscall number and carries the
+/// operation name and its unpacked arguments. Each argument is a constant or
+/// a pointer with the bytes behind it.
 #[derive(Clone, Debug)]
 pub(crate) struct SyscallFact {
     pub(crate) addr: u64,
@@ -126,6 +128,12 @@ fn syscall_facts(image: &binform::Binary<'_>, recovery: &binform::Recovery) -> V
         let import = |index: usize| image.imports().get(index).map(|i| i.name.as_str());
         let (number, name, via, args) = match call.target {
             Target::Syscall(Some(number)) => (number, image.syscall(number), None, call.args),
+            Target::Socketcall { number, operation } => (
+                number,
+                operation.or(Some("socketcall")),
+                Some("socketcall"),
+                call.args,
+            ),
             // A direct call to the connect wrapper: the socket syscall it
             // issues, with the caller's arguments (the sockaddr among them).
             Target::Addr(to) if wrappers.contains(&to) => (

@@ -222,3 +222,48 @@ fn nothing_published_without_sites() {
     assert!(values.get("elf.syscalls_direct").is_none());
     assert!(values.get("elf.syscalls_arch").is_none());
 }
+
+#[test]
+fn socketcall_reports_only_input_sockaddrs() {
+    let mut connect = fact(
+        0x10,
+        102,
+        Some("connect"),
+        vec![Value::Unknown, mem(KIMWOLF_SOCKADDR), Value::Int(16)],
+    );
+    connect.via = Some("socketcall");
+    let mut recv = fact(
+        0x20,
+        102,
+        Some("recv"),
+        vec![Value::Unknown, mem(KIMWOLF_SOCKADDR)],
+    );
+    recv.via = Some("socketcall");
+    let mut unresolved = fact(
+        0x30,
+        102,
+        Some("socketcall"),
+        vec![Value::Unknown, mem(KIMWOLF_SOCKADDR)],
+    );
+    unresolved.via = Some("socketcall");
+    assert!(site_json(&recv).get("decoded").is_none());
+    assert!(site_json(&unresolved).get("decoded").is_none());
+
+    let mut values = Values::default();
+    let mut metrics = Metrics::default();
+    emit(
+        &[connect, recv, unresolved],
+        Some(binform::Arch::Arm),
+        false,
+        &mut values,
+        &mut metrics,
+    );
+    let endpoints = values
+        .get("elf.network_endpoints")
+        .and_then(|v| v.as_array())
+        .expect("connect endpoint");
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0]["syscall"], "connect");
+    assert_eq!(endpoints[0]["via"], "socketcall");
+    assert_eq!(metrics.get("elf.direct_syscall_count"), Some(3.0));
+}

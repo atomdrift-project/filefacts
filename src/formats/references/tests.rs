@@ -1,6 +1,51 @@
 use super::*;
 use crate::{DependencyScope, OpenOptions};
 
+#[test]
+fn npm_node_script_paths_carry_the_declaring_hook() {
+    let manifest = br#"{
+        "scripts": {
+            "start": "node init && server",
+            "dev": "node -- ./scripts/bootstrap.mjs",
+            "prebuild": "nodejs \"./tools/setup build.cjs\""
+        }
+    }"#;
+    let refs = derive(FileType::PackageJson, manifest, &Values::new());
+    for (hook, path) in [
+        ("start", "init"),
+        ("dev", "./scripts/bootstrap.mjs"),
+        ("prebuild", "./tools/setup build.cjs"),
+    ] {
+        assert!(
+            refs.iter().any(|reference| {
+                reference.kind == RefKind::Local
+                    && reference.source == format!("package.json:scripts.{hook}")
+                    && reference.locator == RefLocator::Path(path.to_owned())
+            }),
+            "{hook}: {refs:?}"
+        );
+    }
+}
+
+#[test]
+fn npm_node_script_paths_skip_ambiguous_commands() {
+    for command in [
+        "echo node ./script.js",
+        "node -e 'console.log(1)'",
+        "node --require helper ./script.js",
+        "node $ENTRY",
+        "node './a'.js",
+        "node ../other/script.js",
+        "node /absolute/script.js",
+        "node .",
+        "node ./directory/",
+        "node ./scripts/*.js",
+        "cd tools && node ./script.js",
+    ] {
+        assert_eq!(leading_node_entry(command), None, "{command}");
+    }
+}
+
 fn npm_values(repo: Option<&str>) -> Values {
     let mut v = Values::new();
     if let Some(r) = repo {

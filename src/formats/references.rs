@@ -936,6 +936,7 @@ fn npm(values: &Values, out: &mut Refs<'_>) {
         npm_manifest_deps(&manifest, out);
     }
     npm_local_refs(&manifest, out);
+    npm_node_script_refs(&manifest, out);
     vscode_extension_deps(&manifest, out);
 }
 
@@ -1036,6 +1037,67 @@ fn npm_local_refs<'m>(manifest: &'m JsonValue, out: &mut Refs<'_>) {
         }
         _ => {}
     }
+}
+
+/// Record a literal Node entry point from the leading command of an npm script.
+/// npm runs scripts relative to the directory containing their manifest.
+/// Shell expressions or options that may change the entry point are left unresolved.
+fn npm_node_script_refs(manifest: &JsonValue, out: &mut Refs<'_>) {
+    let Some(scripts) = manifest.get("scripts").and_then(JsonValue::as_object) else {
+        return;
+    };
+    for (hook, command) in scripts {
+        if let Some(command) = command.as_str()
+            && let Some(path) = leading_node_entry(command)
+        {
+            out.push(
+                RefLocator::Path(path.to_owned()),
+                RefKind::Local,
+                format!("package.json:scripts.{hook}"),
+                command,
+                None,
+            );
+        }
+    }
+}
+
+fn leading_node_entry(command: &str) -> Option<&str> {
+    let command = command.trim_start_matches([' ', '\t']);
+    let (program, rest) = command.split_once([' ', '\t'])?;
+    if !matches!(program, "node" | "nodejs") {
+        return None;
+    }
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let rest = rest
+        .strip_prefix("-- ")
+        .or_else(|| rest.strip_prefix("--\t"))
+        .unwrap_or(rest)
+        .trim_start_matches([' ', '\t']);
+    let is_boundary = |c: char| c.is_ascii_whitespace() || matches!(c, ';' | '&' | '|' | '<' | '>');
+    let (path, quoted) = if let Some(quote @ ('\'' | '"')) = rest.chars().next() {
+        let (path, tail) = rest[1..].split_once(quote)?;
+        if tail.chars().next().is_some_and(|c| !is_boundary(c)) {
+            return None;
+        }
+        (path, true)
+    } else {
+        (rest.split(is_boundary).next()?, false)
+    };
+    let relative = path.strip_prefix("./").unwrap_or(path);
+    if relative.is_empty()
+        || relative.starts_with(['/', '-'])
+        || relative.ends_with('/')
+        || !relative
+            .split('/')
+            .any(|part| !part.is_empty() && part != ".")
+        || relative.split('/').any(|part| part == "..")
+        || !relative
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b) || (quoted && b == b' '))
+    {
+        return None;
+    }
+    Some(path)
 }
 
 /// Collect every relative-path string leaf (`./…`) from an `exports` value,
