@@ -307,6 +307,12 @@ pub(crate) fn recover_generic(data: &[u8]) -> Option<XorPayload> {
         return Some(payload);
     }
 
+    // Plain text can be classified as opaque when a later line is very long.
+    // Do not reinterpret its readable beginning as a whole-file XOR script.
+    if has_readable_text_head(data) {
+        return None;
+    }
+
     // 2. Fast 4 KiB head-sample entropy gate (~1.5 us): immediately rejects
     //    random, compressed, and cipher-encrypted payloads.
     let sample = data.get(..data.len().min(SAMPLE_LEN))?;
@@ -624,6 +630,18 @@ pub(crate) fn has_normal_text_whitespace(data: &[u8]) -> bool {
     let newlines = head.iter().filter(|&&b| b == b'\n').count();
     let spaces = head.iter().filter(|&&b| matches!(b, b' ' | b'\t')).count();
     newlines >= 2 && spaces * 20 >= head.len()
+}
+
+fn has_readable_text_head(data: &[u8]) -> bool {
+    let head = data.get(..data.len().min(1024)).unwrap_or(data);
+    let printable = head
+        .iter()
+        .filter(|&&b| matches!(b, 0x20..=0x7e | b'\n' | b'\r' | b'\t'))
+        .count();
+    let spaces = head.iter().filter(|&&b| matches!(b, b' ' | b'\t')).count();
+    head.iter().filter(|&&b| b == b'\n').count() >= 2
+        && spaces * 25 >= head.len()
+        && printable * 100 >= head.len() * 95
 }
 
 /// Fast direct recovery of 1..=8-byte repeating-XOR ELF images from `EI_PAD`
@@ -1629,6 +1647,18 @@ mod tests {
             assert_eq!(id.file_type(), FileType::Text, "{name}");
             assert!(id.xor_payload().is_none(), "{name}");
         }
+    }
+
+    #[test]
+    fn rejects_long_structured_log_as_xor_payload() {
+        let line = format!(
+            "[2026-09-22T16:22:16-05:00] DEBUG [RouteGroup rAddr:{}] LegState: peer marked leg 1 standby app_name=client extra context here\n",
+            "0123456789abcdef".repeat(12)
+        );
+        let mut log = line.repeat(4).into_bytes();
+        log.extend(std::iter::repeat_n(b'A', 60_000));
+        assert!(has_readable_text_head(&log));
+        assert!(recover_generic(&log).is_none());
     }
 
     /// Real in-the-wild 4-byte repeating-XOR (`Jv42`) XMRig 6.26.0 ELF specimen
