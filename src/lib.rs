@@ -451,6 +451,7 @@ impl<'a> ParsedFile<'a> {
             .then(|| self.values());
         let page =
             matches!(file_type, FileType::Html | FileType::Svg).then_some((self.bytes, file_type));
+        let pickle_bytes = (file_type == FileType::Pickle).then_some(self.bytes);
         embedded_sources::github_actions(actions)
             .chain(embedded_sources::ci_yaml(yaml))
             .chain(embedded_sources::msbuild_xml(xml))
@@ -463,6 +464,17 @@ impl<'a> ParsedFile<'a> {
                 std::iter::once_with(move || {
                     guarded("embedded_sources", || {
                         embedded_sources::html::inline_scripts(page).collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+                })
+                .flatten(),
+            )
+            .chain(
+                std::iter::once_with(move || {
+                    guarded("embedded_sources", || {
+                        pickle_bytes
+                            .map(formats::pickle::embedded_sources)
+                            .unwrap_or_default()
                     })
                     .unwrap_or_default()
                 })

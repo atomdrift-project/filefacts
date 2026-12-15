@@ -60,6 +60,8 @@ pub enum LiteralMethod {
     /// Text a document shows its reader, decoded from its own structure: a
     /// PDF page's text through its fonts, an OOXML document's body text.
     DocumentText,
+    /// A string operand decoded from a Python pickle opcode stream.
+    PickleString,
 }
 
 impl LiteralMethod {
@@ -79,6 +81,7 @@ impl LiteralMethod {
             Self::ScptRot13Base64 => "scpt-rot13-base64",
             Self::NibString => "nib-string",
             Self::DocumentText => "document-text",
+            Self::PickleString => "pickle-string",
         }
     }
 }

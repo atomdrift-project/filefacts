@@ -90,7 +90,7 @@ mod pdf;
 mod pe;
 pub(crate) mod people;
 pub(crate) mod phar;
-mod pickle;
+pub(crate) mod pickle;
 mod pkg_arch;
 mod pkgmeta;
 mod plist_guard;

@@ -8,24 +8,37 @@
 //!
 //! - `pickle.protocol` — PROTO byte (0..5).
 //! - `pickle.modules[]` — distinct `(module)` names from GLOBAL and
-//!   statically resolved STACK_GLOBAL operands, as Python imports them
-//!   (a protocol 0–2 `__builtin__` is `builtins`).
+//!   statically resolved STACK_GLOBAL / import / getattr / sys.modules operands,
+//!   as Python imports them (a protocol 0–2 `__builtin__` is `builtins`).
+//! - `pickle.globals[]` — resolved `module.attr` callable names.
 //! - `pickle.opcodes[]` — sorted set of opcode names seen.
 //! - `pickle.dangerous_opcodes[]` — Pike-style flag array of
 //!   the canonical-RCE opcode family (`reduce`, `build`, `inst`,
 //!   `obj`, `newobj`, `newobj_ex`, `stack_global`, `global`,
 //!   `persid`, `binpersid`, `ext1`, `ext2`, `ext4`).
+//! - Clean string operands in `strings.literals` (`LiteralMethod::PickleString`),
+//!   exact byte offsets on `Symbol::Import`, `Symbol::Call` facts for REDUCE /
+//!   INST / OBJ / NEWOBJ / NEWOBJ_EX / BUILD invocations, and
+//!   [`embedded_sources`] for code/command strings (including bounded
+//!   zlib/gzip/lzma/base64-decoded payloads) passed to known execution callables.
 
-use crate::metric;
-use crate::value_key;
-use serde_json::Value as JsonValue;
-use std::collections::{BTreeSet, HashMap, HashSet};
-
+use crate::FileType;
+use crate::embedded_sources::{EmbeddedSource, Origin, ScriptScope};
+use crate::formats::bounded::{OnError, inflate_capped, xz_decoder};
 use crate::formats::common::{XorScan, extract_binary_strings, put_str};
-use crate::output::{Metrics, Strings, Values};
+use crate::metric;
+use crate::output::{
+    Arg as SymbolArg, Literal, LiteralMethod, Metrics, Strings, Symbol, Symbols, Values,
+};
+use crate::value_key;
+use base64::Engine as _;
+use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+use serde_json::Value as JsonValue;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod compat;
-pub(super) mod ops;
+pub(crate) mod ops;
 
 use ops::{Arg, Op};
 
@@ -34,41 +47,182 @@ use ops::{Arg, Op};
 /// (multi-GB joblib/pytorch).
 const MAX_BYTES_SCANNED: usize = 8 * 1024 * 1024;
 
-/// A text operand on the pickle stack: the scan offset of the opcode that
-/// pushed it, and its text, borrowed from the scan so DUP and memo GET of a
-/// multi-megabyte string copy a pointer, not the string. The offset names the
-/// operand however many times it is copied.
-#[derive(Clone, Copy)]
-struct Operand<'a> {
-    at: usize,
-    text: &'a str,
+/// Maximum concatenated pickle streams walked when subsequent streams open
+/// with an explicit `PROTO 2..=5` header.
+const MAX_CONCAT_STREAMS: usize = 8;
+
+/// Cap on parsed string literals emitted into `strings.literals`.
+const MAX_LITERALS: usize = 8192;
+/// Cap on cumulative bytes of parsed string literals.
+const MAX_LITERAL_BYTES: usize = 2 * 1024 * 1024;
+
+/// Cap on synthesized/unescaped strings kept in the VM arena.
+const MAX_OWNED_STRINGS: usize = 2048;
+/// Cap on cumulative bytes of synthesized/unescaped strings in the VM arena.
+const MAX_OWNED_BYTES: usize = 1024 * 1024;
+/// Maximum length of a single string produced by `operator.add` / `join` / decode.
+const MAX_SYNTH_STRING_LEN: usize = 256 * 1024;
+
+/// Cap on owned byte buffers (decompressed / base64-decoded payloads) in the VM arena.
+const MAX_OWNED_BLOBS: usize = 128;
+/// Cap on cumulative bytes of owned byte buffers in the VM arena.
+const MAX_OWNED_BLOB_BYTES: usize = 1024 * 1024;
+/// Maximum bytes produced by a single decompress/decode operation.
+const MAX_DECODE_OUTPUT: usize = 256 * 1024;
+
+/// Cap on sequence (tuple/list) containers tracked by the VM.
+const MAX_CONTAINERS: usize = 2048;
+/// Cap on elements retained per sequence container.
+const MAX_CONTAINER_ITEMS: usize = 16;
+
+/// Cap on dict containers tracked by the VM (for BUILD / NEWOBJ_EX kwargs).
+const MAX_DICTS: usize = 512;
+/// Cap on key-value entries retained per dict.
+const MAX_DICT_ENTRIES: usize = 16;
+
+/// Cap on `Symbol::Call` facts emitted per pickle.
+const MAX_CALLS: usize = 1024;
+/// Cap on a single call argument string copied into `Symbol::Call`.
+const MAX_CALL_ARG_BYTES: usize = 64 * 1024;
+
+/// Cap on embedded code/command leaves emitted from a pickle.
+const MAX_EMBEDDED_SOURCES: usize = 32;
+/// Cap on total bytes across embedded code/command leaves.
+const MAX_EMBEDDED_BYTES: usize = 1024 * 1024;
+/// Minimum length of an embedded code/command string worth carving.
+const MIN_EMBEDDED_LEN: usize = 4;
+
+/// Identifier for deduplicating STACK_GLOBAL operands without copying strings.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum TextId {
+    Borrowed(usize),
+    Owned(usize),
 }
 
-/// A pickle stack entry.
+/// A text operand on the pickle stack, borrowed from the scan when unmodified
+/// or stored in `PickleStack::owned_strings` when unescaped/synthesized.
+#[derive(Clone, Copy)]
+enum TextRef<'a> {
+    Borrowed {
+        at: usize,
+        text: &'a str,
+        aligned: bool,
+    },
+    Owned {
+        at: usize,
+        id: usize,
+        aligned: bool,
+    },
+}
+
+impl<'a> TextRef<'a> {
+    fn id(self) -> TextId {
+        match self {
+            Self::Borrowed { at, .. } => TextId::Borrowed(at),
+            Self::Owned { id, .. } => TextId::Owned(id),
+        }
+    }
+
+    fn at(self) -> usize {
+        match self {
+            Self::Borrowed { at, .. } | Self::Owned { at, .. } => at,
+        }
+    }
+
+    fn aligned(self) -> bool {
+        match self {
+            Self::Borrowed { aligned, .. } | Self::Owned { aligned, .. } => aligned,
+        }
+    }
+}
+
+/// A byte buffer operand on the pickle stack (zero-copy when borrowed from
+/// `BINBYTES`/`SHORT_BINBYTES`/`BINBYTES8`/`BYTEARRAY8`).
+#[derive(Clone, Copy)]
+enum BytesRef<'a> {
+    Borrowed { at: usize, data: &'a [u8] },
+    Owned { at: usize, id: usize },
+}
+
+impl<'a> BytesRef<'a> {
+    fn at(self) -> usize {
+        match self {
+            Self::Borrowed { at, .. } | Self::Owned { at, .. } => at,
+        }
+    }
+}
+
+/// A resolved `module.attr` callable reference on the pickle stack.
+#[derive(Clone, Copy)]
+struct GlobalRef<'a> {
+    module: TextRef<'a>,
+    attr: TextRef<'a>,
+}
+
+/// A pickle stack entry (all variants are `Copy` so DUP and memo GET are O(1)).
 #[derive(Clone, Copy)]
 enum StackValue<'a> {
-    Text(Operand<'a>),
-    /// The callable a GLOBAL or STACK_GLOBAL resolved.
-    Global {
-        module: &'a str,
-        attr: &'a str,
+    Text(TextRef<'a>),
+    Bytes(BytesRef<'a>),
+    Int(i64),
+    Bool(bool),
+    NoneVal,
+    /// The callable a GLOBAL, STACK_GLOBAL, or static getattr resolved.
+    Global(GlobalRef<'a>),
+    /// A module returned by `builtins.__import__`, `importlib.import_module`,
+    /// or `operator.getitem(sys.modules, name)`.
+    Module(TextRef<'a>),
+    /// An `operator.attrgetter(name)` callable.
+    AttrGetter(TextRef<'a>),
+    /// An `operator.methodcaller(name, *bound_args)` callable.
+    MethodCaller {
+        name: TextRef<'a>,
+        args_seq: usize,
     },
+    /// A `functools.partial(global, *bound_args)` callable.
+    Partial {
+        func: GlobalRef<'a>,
+        args_seq: usize,
+    },
+    /// An object whose `__setstate__` or `__reduce__` was overwritten via BUILD.
+    CustomSetState(GlobalRef<'a>),
+    /// A file handle returned by `builtins.open(path, ...)` / `io.open(path, ...)`.
+    FileHandle(TextRef<'a>),
+    /// A bounded tuple or list stored in `PickleStack::containers`.
+    Seq(usize),
+    /// A bounded dict stored in `PickleStack::dicts`.
+    Dict(usize),
     Other,
     Mark,
 }
 
-/// Minimal inert pickle VM used only to resolve STACK_GLOBAL operands.
-///
-/// A rolling string window is incorrect here: STACK_GLOBAL consumes the two
-/// values on the pickle stack, and either value may have arrived through a
-/// memo GET long after it was declared.  We model stack depth, marks and memo
-/// traffic without importing a global or constructing an object.
+/// Captured executable payload candidate for [`embedded_sources`].
+struct ExtractedSource<'a> {
+    text: Cow<'a, str>,
+    offset: usize,
+    aligned: bool,
+    file_type: FileType,
+}
+
+/// Minimal inert pickle VM used to resolve STACK_GLOBAL operands, call
+/// arguments, bounded decoders/decompressors, and static attribute/method
+/// gadgets without executing any Python code.
 #[derive(Default)]
 struct PickleStack<'a> {
     values: Vec<StackValue<'a>>,
     memo: HashMap<usize, StackValue<'a>>,
-    /// STACK_GLOBAL operand pairs already admitted, by operand offset.
-    resolved: HashSet<(usize, usize)>,
+    /// Unescaped or synthesized strings referenced by `TextRef::Owned`.
+    owned_strings: Vec<String>,
+    owned_bytes: usize,
+    /// Decoded/decompressed byte buffers referenced by `BytesRef::Owned`.
+    owned_blobs: Vec<Vec<u8>>,
+    owned_blob_bytes: usize,
+    /// Bounded tuple/list contents referenced by `StackValue::Seq`.
+    containers: Vec<Vec<StackValue<'a>>>,
+    /// Bounded dict contents referenced by `StackValue::Dict`.
+    dicts: Vec<Vec<(TextRef<'a>, StackValue<'a>)>>,
+    /// STACK_GLOBAL operand pairs already admitted.
+    resolved: HashSet<(TextId, TextId)>,
     /// Bytes of STACK_GLOBAL operands admitted so far.
     resolved_bytes: usize,
 }
@@ -84,33 +238,292 @@ impl<'a> PickleStack<'a> {
         }
     }
 
-    fn pop_through_mark(&mut self) {
+    fn pop_through_mark(&mut self) -> Vec<StackValue<'a>> {
+        let mut items = Vec::new();
         while let Some(value) = self.values.pop() {
             if matches!(value, StackValue::Mark) {
-                return;
+                items.reverse();
+                return items;
+            }
+            if items.len() < MAX_CONTAINER_ITEMS {
+                items.push(value);
+            }
+        }
+        items.reverse();
+        items
+    }
+
+    fn memo_put(&mut self, index: usize) {
+        if let Some(&value) = self.values.last() {
+            self.memo.insert(index, value);
+        }
+    }
+
+    fn text_str<'s>(&'s self, text: TextRef<'a>) -> &'s str
+    where
+        'a: 's,
+    {
+        match text {
+            TextRef::Borrowed { text, .. } => text,
+            TextRef::Owned { id, .. } => self.owned_strings.get(id).map_or("", String::as_str),
+        }
+    }
+
+    fn text_cow(&self, text: TextRef<'a>) -> Cow<'a, str> {
+        match text {
+            TextRef::Borrowed { text, .. } => Cow::Borrowed(text),
+            TextRef::Owned { id, .. } => {
+                Cow::Owned(self.owned_strings.get(id).cloned().unwrap_or_default())
             }
         }
     }
 
-    fn memo_put(&mut self, index: usize) {
-        if let Some(value) = self.values.last() {
-            self.memo.insert(index, *value);
+    fn bytes_slice<'s>(&'s self, blob: BytesRef<'a>) -> &'s [u8]
+    where
+        'a: 's,
+    {
+        match blob {
+            BytesRef::Borrowed { data, .. } => data,
+            BytesRef::Owned { id, .. } => self.owned_blobs.get(id).map_or(&[], Vec::as_slice),
         }
     }
 
+    fn intern_owned(&mut self, at: usize, text: String, aligned: bool) -> Option<TextRef<'a>> {
+        if self.owned_strings.len() >= MAX_OWNED_STRINGS
+            || self.owned_bytes.saturating_add(text.len()) > MAX_OWNED_BYTES
+        {
+            return None;
+        }
+        let id = self.owned_strings.len();
+        self.owned_bytes += text.len();
+        self.owned_strings.push(text);
+        Some(TextRef::Owned { at, id, aligned })
+    }
+
+    fn intern_blob(&mut self, at: usize, data: Vec<u8>) -> Option<BytesRef<'a>> {
+        if self.owned_blobs.len() >= MAX_OWNED_BLOBS
+            || self.owned_blob_bytes.saturating_add(data.len()) > MAX_OWNED_BLOB_BYTES
+        {
+            return None;
+        }
+        let id = self.owned_blobs.len();
+        self.owned_blob_bytes += data.len();
+        self.owned_blobs.push(data);
+        Some(BytesRef::Owned { at, id })
+    }
+
+    fn push_seq(&mut self, mut items: Vec<StackValue<'a>>) -> StackValue<'a> {
+        if self.containers.len() >= MAX_CONTAINERS {
+            return StackValue::Other;
+        }
+        items.truncate(MAX_CONTAINER_ITEMS);
+        let id = self.containers.len();
+        self.containers.push(items);
+        StackValue::Seq(id)
+    }
+
+    fn seq_items(&self, val: StackValue<'a>) -> &[StackValue<'a>] {
+        match val {
+            StackValue::Seq(id) => self.containers.get(id).map_or(&[], Vec::as_slice),
+            _ => &[],
+        }
+    }
+
+    fn push_dict(&mut self, mut entries: Vec<(TextRef<'a>, StackValue<'a>)>) -> StackValue<'a> {
+        if self.dicts.len() >= MAX_DICTS {
+            return StackValue::Other;
+        }
+        entries.truncate(MAX_DICT_ENTRIES);
+        let id = self.dicts.len();
+        self.dicts.push(entries);
+        StackValue::Dict(id)
+    }
+
+    fn dict_get(&self, val: StackValue<'a>, key: &str) -> Option<StackValue<'a>> {
+        let StackValue::Dict(id) = val else {
+            return None;
+        };
+        let entries = self.dicts.get(id)?;
+        entries
+            .iter()
+            .rev()
+            .find(|(k, _)| self.text_str(*k) == key)
+            .map(|(_, v)| *v)
+    }
+
     /// Whether STACK_GLOBAL operands `module` and `attr` should be recorded.
-    /// Memo GETs let a few bytes of input name the same multi-megabyte
-    /// strings again, or pair many of them up. Recording a pair once, and
-    /// no more operand bytes than an honest pickle of the scanned size could
-    /// hold, keeps the scan linear and its output bounded.
-    fn admit_global(&mut self, module: Operand<'_>, attr: Operand<'_>) -> bool {
-        if !self.resolved.insert((module.at, attr.at)) {
+    fn admit_global(&mut self, module: TextRef<'a>, attr: TextRef<'a>) -> bool {
+        if !self.resolved.insert((module.id(), attr.id())) {
             return false;
         }
-        self.resolved_bytes = self
-            .resolved_bytes
-            .saturating_add(module.text.len() + attr.text.len());
+        let added = self.text_str(module).len() + self.text_str(attr).len();
+        self.resolved_bytes = self.resolved_bytes.saturating_add(added);
         self.resolved_bytes <= MAX_BYTES_SCANNED
+    }
+}
+
+/// Accumulated state while walking one pickle file.
+struct WalkState<'a, 'out> {
+    protocol: Option<u8>,
+    modules: BTreeSet<String>,
+    /// Fully-qualified `module.attr` -> first byte offset where declared.
+    globals: BTreeMap<String, usize>,
+    opcodes: BTreeSet<&'static str>,
+    stack: PickleStack<'a>,
+    literals: Option<&'out mut crate::output::Literals>,
+    literal_count: usize,
+    literal_bytes: usize,
+    calls: Option<&'out mut Symbols>,
+    call_count: usize,
+    embedded: Option<&'out mut Vec<ExtractedSource<'a>>>,
+    embedded_bytes: usize,
+}
+
+impl<'a, 'out> WalkState<'a, 'out> {
+    fn new(
+        literals: Option<&'out mut crate::output::Literals>,
+        calls: Option<&'out mut Symbols>,
+        embedded: Option<&'out mut Vec<ExtractedSource<'a>>>,
+    ) -> Self {
+        Self {
+            protocol: None,
+            modules: BTreeSet::new(),
+            globals: BTreeMap::new(),
+            opcodes: BTreeSet::new(),
+            stack: PickleStack::default(),
+            literals,
+            literal_count: 0,
+            literal_bytes: 0,
+            calls,
+            call_count: 0,
+            embedded,
+            embedded_bytes: 0,
+        }
+    }
+
+    fn record_literal(&mut self, text: &str, data_offset: usize) {
+        let Some(literals) = self.literals.as_deref_mut() else {
+            return;
+        };
+        if text.is_empty()
+            || self.literal_count >= MAX_LITERALS
+            || self.literal_bytes.saturating_add(text.len()) > MAX_LITERAL_BYTES
+        {
+            return;
+        }
+        self.literal_count += 1;
+        self.literal_bytes += text.len();
+        literals
+            .push(Literal::new(text, data_offset as u64).with_method(LiteralMethod::PickleString));
+    }
+
+    fn record_module_name(&mut self, module: &str) {
+        if !module.is_empty() {
+            self.modules.insert(module.to_owned());
+        }
+    }
+
+    fn record_global(&mut self, module: &str, attr: &str, at: usize) -> (String, String) {
+        let (module, attr) = compat::find_class(self.protocol, module, attr);
+        self.record_module_name(module);
+        if is_pickle_ident(module) && is_pickle_ident(attr) {
+            self.globals.entry(format!("{module}.{attr}")).or_insert(at);
+        }
+        (module.to_owned(), attr.to_owned())
+    }
+
+    fn record_call(&mut self, module: &str, attr: &str, args: &[StackValue<'a>], at: usize) {
+        if !is_pickle_ident(module) || !is_pickle_ident(attr) {
+            return;
+        }
+        let target = format!("{module}.{attr}");
+        if let Some(symbols) = self.calls.as_deref_mut()
+            && self.call_count < MAX_CALLS
+        {
+            self.call_count += 1;
+            let converted: Vec<SymbolArg> = args
+                .iter()
+                .take(MAX_CONTAINER_ITEMS)
+                .map(|val| stack_value_to_arg(&self.stack, *val))
+                .collect();
+            symbols.push(Symbol::Call {
+                target: Some(target.clone()),
+                args: converted,
+                offset: Some(at as u64),
+            });
+        }
+        self.maybe_record_embedded(&target, args);
+    }
+
+    fn maybe_record_embedded(&mut self, target: &str, args: &[StackValue<'a>]) {
+        let Some(embedded) = self.embedded.as_deref_mut() else {
+            return;
+        };
+        if embedded.len() >= MAX_EMBEDDED_SOURCES {
+            return;
+        }
+        let Some(first) = args.first().copied() else {
+            return;
+        };
+
+        let candidate =
+            if is_python_exec_target(target) {
+                match first {
+                    StackValue::Text(t) => Some((
+                        self.stack.text_cow(t),
+                        t.at(),
+                        t.aligned(),
+                        FileType::Python,
+                    )),
+                    StackValue::Bytes(b) => std::str::from_utf8(self.stack.bytes_slice(b))
+                        .ok()
+                        .map(|s| (Cow::Owned(s.to_owned()), b.at(), false, FileType::Python)),
+                    _ => None,
+                }
+            } else if is_shell_exec_target(target) {
+                match first {
+                    StackValue::Text(t) => {
+                        let s = self.stack.text_str(t);
+                        let ft = classify_command_file_type(target, s);
+                        Some((self.stack.text_cow(t), t.at(), t.aligned(), ft))
+                    }
+                    StackValue::Bytes(b) => std::str::from_utf8(self.stack.bytes_slice(b))
+                        .ok()
+                        .map(|s| {
+                            let ft = classify_command_file_type(target, s);
+                            (Cow::Owned(s.to_owned()), b.at(), false, ft)
+                        }),
+                    StackValue::Seq(_) => {
+                        let items = self.stack.seq_items(first);
+                        extract_argv_source(&self.stack, items)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+        let Some((text, offset, aligned, file_type)) = candidate else {
+            return;
+        };
+        if text.len() < MIN_EMBEDDED_LEN
+            || self.embedded_bytes.saturating_add(text.len()) > MAX_EMBEDDED_BYTES
+        {
+            return;
+        }
+        if embedded
+            .iter()
+            .any(|e| e.offset == offset && e.file_type == file_type && e.text == text)
+        {
+            return;
+        }
+        self.embedded_bytes += text.len();
+        embedded.push(ExtractedSource {
+            text,
+            offset,
+            aligned,
+            file_type,
+        });
     }
 }
 
@@ -119,103 +532,53 @@ pub(super) fn extract(
     values: &mut Values,
     strings: &mut Strings,
     metrics: &mut Metrics,
-    symbols: &mut crate::Symbols,
+    symbols: &mut Symbols,
 ) {
     extract_binary_strings(bytes, strings, XorScan::No);
     if bytes.is_empty() {
         return;
     }
     let scan = bytes.get(..MAX_BYTES_SCANNED).unwrap_or(bytes);
+    let mut state = WalkState::new(Some(&mut strings.literals), Some(symbols), None);
+    walk_streams(scan, &mut state);
 
-    let mut protocol: Option<u8> = None;
-    let mut modules: BTreeSet<String> = BTreeSet::new();
-    // Fully-qualified `module.attr` callable references resolved from GLOBAL
-    // and STACK_GLOBAL — the actual RCE targets, gated to Python-identifier
-    // shape so trait rules can match on e.g. `os.system` / `builtins.exec`.
-    let mut globals: BTreeSet<String> = BTreeSet::new();
-    let mut opcodes: BTreeSet<&'static str> = BTreeSet::new();
-    let mut stack = PickleStack::default();
-
-    // The legacy torch container begins with a fixed magic integer and
-    // serialization version, then carries three more pickles before raw
-    // storage bytes. Ordinary pickle readers stop at the first STOP.
-    let torch_legacy = crate::fileid::torch_protocol2_legacy_header(scan);
-    let mut streams_left = if torch_legacy { 5 } else { 1 };
-    let mut i = 0_usize;
-    while let Ok((op, next)) = ops::decode(scan, i) {
-        // Unsupported PROTO operands are not protocol declarations.
-        if matches!(op.arg, Arg::Int(p) if op.code == 0x80 && p > 5) {
-            break;
-        }
-        if let Some(name) = ops::name(op.code) {
-            opcodes.insert(name);
-        }
-        apply_side_effects(
-            &op,
-            i,
-            &mut protocol,
-            &mut modules,
-            &mut globals,
-            &mut stack,
-        );
-        i = next;
-        if op.code == b'.' {
-            streams_left -= 1;
-            if streams_left == 0 {
-                break;
-            }
-            stack = PickleStack::default();
-            // This bounded legacy variant uses protocol-2 headers for every
-            // pickle; a corrupt next frame is not a raw-storage opcode scan.
-            if scan.get(i..i + 2) != Some(&[0x80, 2]) {
-                break;
-            }
-        }
-    }
-
-    if streams_left > 0 && i < scan.len() {
-        tracing::debug!(
-            target: "filefacts::pickle",
-            stage = "opcodes",
-            offset = i,
-            len = scan.len(),
-            "opcode scan stopped at an unknown opcode or a truncated operand"
-        );
-    }
-    if opcodes.is_empty() && modules.is_empty() && protocol.is_none() {
+    if state.opcodes.is_empty() && state.modules.is_empty() && state.protocol.is_none() {
         return;
     }
 
-    if let Some(protocol) = protocol {
+    if let Some(protocol) = state.protocol {
         metrics.insert(metric!("pickle.protocol"), f64::from(protocol));
         put_str(values, value_key!("pickle.protocol"), protocol.to_string());
     }
-    if !modules.is_empty() {
+    if !state.modules.is_empty() {
         values.insert_key(
             value_key!("pickle.modules"),
-            JsonValue::Array(modules.into_iter().map(JsonValue::String).collect()),
+            JsonValue::Array(state.modules.into_iter().map(JsonValue::String).collect()),
         );
     }
     // Each resolved callable is what unpickling imports: `os.system` from `os`.
-    for global in &globals {
-        symbols.push(crate::Symbol::Import {
-            name: global.clone(),
-            library: global
-                .rsplit_once('.')
-                .map(|(module, _)| module.to_string()),
-            offset: None,
-            ordinal: None,
-            alias: None,
-        });
+    if let Some(symbols) = state.calls.as_deref_mut() {
+        for (global, &offset) in &state.globals {
+            symbols.push(Symbol::Import {
+                name: global.clone(),
+                library: global
+                    .rsplit_once('.')
+                    .map(|(module, _)| module.to_string()),
+                offset: Some(offset as u64),
+                ordinal: None,
+                alias: None,
+            });
+        }
     }
-    if !globals.is_empty() {
+    if !state.globals.is_empty() {
         values.insert_key(
             value_key!("pickle.globals"),
-            JsonValue::Array(globals.into_iter().map(JsonValue::String).collect()),
+            JsonValue::Array(state.globals.into_keys().map(JsonValue::String).collect()),
         );
     }
-    if !opcodes.is_empty() {
-        let dangerous: Vec<JsonValue> = opcodes
+    if !state.opcodes.is_empty() {
+        let dangerous: Vec<JsonValue> = state
+            .opcodes
             .iter()
             .filter(|name| is_dangerous(name))
             .map(|name| JsonValue::String(name.to_ascii_lowercase()))
@@ -229,11 +592,103 @@ pub(super) fn extract(
         values.insert_key(
             value_key!("pickle.opcodes"),
             JsonValue::Array(
-                opcodes
+                state
+                    .opcodes
                     .into_iter()
                     .map(|s| JsonValue::String(s.into()))
                     .collect(),
             ),
+        );
+    }
+}
+
+/// Code or command strings passed to executable callables (`os.system`,
+/// `subprocess.*`, `builtins.exec`, `builtins.eval`, etc.) in a pickle
+/// opcode stream. Ordinary pickled data strings are never emitted.
+pub(crate) fn embedded_sources(bytes: &[u8]) -> Vec<EmbeddedSource<'_>> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let scan = bytes.get(..MAX_BYTES_SCANNED).unwrap_or(bytes);
+    let mut extracted = Vec::new();
+    let mut state = WalkState::new(None, None, Some(&mut extracted));
+    walk_streams(scan, &mut state);
+    extracted
+        .into_iter()
+        .enumerate()
+        .map(|(idx, item)| EmbeddedSource {
+            pointer: format!("/pickle/calls/{idx}/arg0"),
+            source: item.text,
+            file_type: Some(item.file_type),
+            origin: Origin::Script {
+                offset: item.offset,
+                scope: ScriptScope::Classic,
+                aligned: item.aligned,
+            },
+        })
+        .collect()
+}
+
+fn walk_streams<'a>(scan: &'a [u8], state: &mut WalkState<'a, '_>) {
+    // NumPy `.npy` object arrays (`|O` dtype) store a standard pickle stream
+    // immediately after the `.npy` header.
+    let npy_start = crate::fileid::npy_pickle_offset(scan);
+    // The legacy torch container begins with a fixed magic integer and
+    // serialization version, then carries three more pickles before raw
+    // storage bytes. A damaged legacy torch magic header (matching the 10-byte
+    // LONG1 framing shape without the valid magic) stops after stream 1.
+    let torch_legacy = npy_start.is_none() && crate::fileid::torch_protocol2_legacy_header(scan);
+    let corrupt_torch_magic =
+        npy_start.is_none() && !torch_legacy && matches!(scan, [0x80, 2, 0x8a, 0x0a, ..]);
+    let mut streams_left = if torch_legacy {
+        5
+    } else if corrupt_torch_magic {
+        1
+    } else {
+        MAX_CONCAT_STREAMS
+    };
+    let mut i = npy_start.unwrap_or(0);
+    while let Ok((op, next)) = ops::decode(scan, i) {
+        // Unsupported PROTO operands are not protocol declarations.
+        if matches!(op.arg, Arg::Int(p) if op.code == 0x80 && p > 5) {
+            break;
+        }
+        if let Some(name) = ops::name(op.code) {
+            state.opcodes.insert(name);
+        }
+        apply_side_effects(&op, i, state);
+        i = next;
+        if op.code == b'.' {
+            streams_left -= 1;
+            if streams_left == 0 {
+                break;
+            }
+            state.stack = PickleStack::default();
+            if torch_legacy {
+                // This bounded legacy variant uses protocol-2 headers for every
+                // pickle; a corrupt next frame is not a raw-storage opcode scan.
+                if scan.get(i..i + 2) != Some(&[0x80, 2]) {
+                    break;
+                }
+            } else {
+                // Only continue into a concatenated stream when it opens with
+                // an explicit valid PROTO 2..=5 header (raw trailing bytes
+                // without a protocol header are never scanned as opcodes).
+                let next_hdr = scan.get(i..i + 2);
+                if !matches!(next_hdr, Some([0x80, 2..=5])) {
+                    break;
+                }
+            }
+        }
+    }
+
+    if streams_left > 0 && i < scan.len() {
+        tracing::debug!(
+            target: "filefacts::pickle",
+            stage = "opcodes",
+            offset = i,
+            len = scan.len(),
+            "opcode scan stopped at an unknown opcode or a truncated operand"
         );
     }
 }
@@ -262,9 +717,97 @@ fn is_dangerous(name: &str) -> bool {
     )
 }
 
+/// Callables whose first string/bytes argument is Python source code.
+fn is_python_exec_target(target: &str) -> bool {
+    matches!(
+        target,
+        "builtins.exec"
+            | "__builtin__.exec"
+            | "builtins.eval"
+            | "__builtin__.eval"
+            | "builtins.compile"
+            | "__builtin__.compile"
+            | "timeit.timeit"
+            | "cProfile.run"
+            | "profile.run"
+            | "pdb.run"
+            | "runpy._run_code"
+            | "code.InteractiveInterpreter"
+            | "code.InteractiveConsole"
+            | "code.compile_command"
+            | "doctest.debug_script"
+            | "doctest.debug_src"
+            | "bdb.Bdb.run"
+            | "bdb.Bdb.runeval"
+            | "bdb.Bdb.runctx"
+            | "trace.Trace.run"
+            | "trace.Trace.runctx"
+            | "pandas.eval"
+    )
+}
+
+/// Callables whose first argument is an OS command string or argv sequence.
+fn is_shell_exec_target(target: &str) -> bool {
+    matches!(
+        target,
+        "os.system"
+            | "os.popen"
+            | "os.startfile"
+            | "posix.system"
+            | "posix.popen"
+            | "nt.system"
+            | "nt.popen"
+            | "nt.startfile"
+            | "subprocess.getoutput"
+            | "subprocess.getstatusoutput"
+            | "subprocess.Popen"
+            | "subprocess.call"
+            | "subprocess.run"
+            | "subprocess.check_output"
+            | "subprocess.check_call"
+            | "commands.getoutput"
+            | "commands.getstatusoutput"
+            | "pty.spawn"
+            | "asyncio.create_subprocess_shell"
+            | "asyncio.create_subprocess_exec"
+            | "IPython.utils.process.system"
+            | "IPython.utils.process.getoutput"
+            | "_osx_support._read_output"
+            | "platform.popen"
+            | "uuid._get_command_stdout"
+    )
+}
+
+/// Route a command string passed to an OS command callable to the right
+/// interpreter file type (`PowerShell`, `Batch`, or `Shell`).
+fn classify_command_file_type(target: &str, cmd: &str) -> FileType {
+    if matches!(target, "nt.system" | "nt.popen" | "nt.startfile") {
+        return FileType::Batch;
+    }
+    let trimmed = cmd.trim_start();
+    let first_word = trimmed
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\''))
+        .find(|s| !s.is_empty())
+        .unwrap_or("")
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(
+        first_word.as_str(),
+        "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe"
+    ) {
+        return FileType::PowerShell;
+    }
+    if matches!(first_word.as_str(), "cmd" | "cmd.exe") {
+        return FileType::Batch;
+    }
+    FileType::Shell
+}
+
 /// Python-identifier shape (allowing dotted submodules), matching the gate
 /// used when forming `module.attr` callable references.
-fn is_pickle_ident(s: &str) -> bool {
+pub(crate) fn is_pickle_ident(s: &str) -> bool {
     !s.is_empty()
         && s.is_ascii()
         && s.chars()
@@ -272,7 +815,429 @@ fn is_pickle_ident(s: &str) -> bool {
         && s.starts_with(|c: char| c.is_alphabetic() || c == '_')
 }
 
-/// The text a Unicode-string opcode pushes.
+/// Extract a command or inline code body from an argv sequence like
+/// `["/bin/sh", "-c", "curl ..."]` or `["python3", "-c", "import ..."]`.
+fn extract_argv_source<'a>(
+    stack: &PickleStack<'a>,
+    items: &[StackValue<'a>],
+) -> Option<(Cow<'a, str>, usize, bool, FileType)> {
+    let mut texts: Vec<TextRef<'a>> = Vec::with_capacity(items.len());
+    for item in items {
+        let StackValue::Text(t) = *item else {
+            return None;
+        };
+        texts.push(t);
+    }
+    let first = *texts.first()?;
+    let prog = stack
+        .text_str(first)
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if let [_, flag_ref, body, ..] = texts.as_slice() {
+        let flag = stack.text_str(*flag_ref).to_ascii_lowercase();
+        let body = *body;
+        if matches!(
+            prog.as_str(),
+            "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash"
+        ) && flag == "-c"
+        {
+            return Some((
+                stack.text_cow(body),
+                body.at(),
+                body.aligned(),
+                FileType::Shell,
+            ));
+        }
+        if prog.starts_with("python") && flag == "-c" {
+            return Some((
+                stack.text_cow(body),
+                body.at(),
+                body.aligned(),
+                FileType::Python,
+            ));
+        }
+        if matches!(
+            prog.as_str(),
+            "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe"
+        ) && matches!(flag.as_str(), "-c" | "-command")
+        {
+            return Some((
+                stack.text_cow(body),
+                body.at(),
+                body.aligned(),
+                FileType::PowerShell,
+            ));
+        }
+        if matches!(prog.as_str(), "cmd" | "cmd.exe") && flag == "/c" {
+            return Some((
+                stack.text_cow(body),
+                body.at(),
+                body.aligned(),
+                FileType::Batch,
+            ));
+        }
+    }
+    if texts.len() >= 2 {
+        let joined: String = texts
+            .iter()
+            .map(|t| stack.text_str(*t))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let ft = classify_command_file_type("", &joined);
+        return Some((Cow::Owned(joined), first.at(), false, ft));
+    }
+    None
+}
+
+/// Convert a VM stack value into a `filefacts::Symbol::Call` argument.
+fn stack_value_to_arg<'a>(stack: &PickleStack<'a>, val: StackValue<'a>) -> SymbolArg {
+    match val {
+        StackValue::Text(t) => SymbolArg::String {
+            value: truncate_utf8(stack.text_str(t), MAX_CALL_ARG_BYTES),
+        },
+        StackValue::Bytes(b) => match std::str::from_utf8(stack.bytes_slice(b)) {
+            Ok(s) => SymbolArg::String {
+                value: truncate_utf8(s, MAX_CALL_ARG_BYTES),
+            },
+            Err(_) => SymbolArg::Expression,
+        },
+        StackValue::Int(n) => SymbolArg::Number {
+            text: n.to_string(),
+            value: n,
+            radix: 10,
+        },
+        StackValue::Bool(b) => SymbolArg::Bool { value: b },
+        StackValue::NoneVal => SymbolArg::Null,
+        StackValue::Global(g) => SymbolArg::Identifier {
+            name: format!("{}.{}", stack.text_str(g.module), stack.text_str(g.attr)),
+        },
+        StackValue::Module(m) => SymbolArg::Identifier {
+            name: stack.text_str(m).to_owned(),
+        },
+        StackValue::FileHandle(p) => SymbolArg::String {
+            value: truncate_utf8(stack.text_str(p), MAX_CALL_ARG_BYTES),
+        },
+        StackValue::Seq(_) => SymbolArg::Array,
+        StackValue::Dict(_) => SymbolArg::Object,
+        StackValue::AttrGetter(_)
+        | StackValue::MethodCaller { .. }
+        | StackValue::Partial { .. }
+        | StackValue::CustomSetState(_)
+        | StackValue::Other
+        | StackValue::Mark => SymbolArg::Expression,
+    }
+}
+
+fn truncate_utf8(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_owned();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) && end > 0 {
+        end -= 1;
+    }
+    s.get(..end).unwrap_or("").to_owned()
+}
+
+/// Decode a pickle string operand, returning `(decoded_text, payload_offset, aligned)`.
+fn decode_string_operand<'a>(op: &Op<'a>, op_offset: usize) -> Option<(Cow<'a, str>, usize, bool)> {
+    match (op.code, op.arg) {
+        // 1-byte opcode + 1-byte length
+        (0x8C | b'U', Arg::Bytes(bytes)) => {
+            let text = std::str::from_utf8(bytes).ok()?;
+            Some((Cow::Borrowed(text), op_offset + 2, true))
+        }
+        // 1-byte opcode + 4-byte length
+        (b'X' | b'T', Arg::Bytes(bytes)) => {
+            let text = std::str::from_utf8(bytes).ok()?;
+            Some((Cow::Borrowed(text), op_offset + 5, true))
+        }
+        // 1-byte opcode + 8-byte length
+        (0x8D, Arg::Bytes(bytes)) => {
+            let text = std::str::from_utf8(bytes).ok()?;
+            Some((Cow::Borrowed(text), op_offset + 9, true))
+        }
+        // Protocol 0 UNICODE: raw_unicode_escape line
+        (b'V', Arg::Line(bytes)) => {
+            let raw = std::str::from_utf8(bytes).ok()?;
+            let (decoded, changed) = decode_raw_unicode_escape(raw);
+            Some((decoded, op_offset + 1, !changed))
+        }
+        // Protocol 0 STRING: Python repr-quoted line
+        (b'S', Arg::Line(bytes)) => {
+            let raw = std::str::from_utf8(bytes).ok()?;
+            let (decoded, quote_shift, changed) = decode_python_repr_string(raw)?;
+            Some((decoded, op_offset + 1 + quote_shift, !changed))
+        }
+        _ => None,
+    }
+}
+
+/// Decode a pickle bytes operand (`BINBYTES`, `SHORT_BINBYTES`, `BINBYTES8`, `BYTEARRAY8`).
+fn decode_bytes_operand<'a>(op: &Op<'a>, op_offset: usize) -> Option<(&'a [u8], usize)> {
+    match (op.code, op.arg) {
+        (b'C', Arg::Bytes(bytes)) => Some((bytes, op_offset + 2)),
+        (b'B', Arg::Bytes(bytes)) => Some((bytes, op_offset + 5)),
+        (0x8E | 0x96, Arg::Bytes(bytes)) => Some((bytes, op_offset + 9)),
+        _ => None,
+    }
+}
+
+/// Decode Python protocol-0 `UNICODE` (`raw_unicode_escape`) escapes like `\u000a`.
+fn decode_raw_unicode_escape(raw: &str) -> (Cow<'_, str>, bool) {
+    if !raw.contains('\\') {
+        return (Cow::Borrowed(raw), false);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    let mut changed = false;
+    while i < bytes.len() {
+        if bytes.get(i) == Some(&b'\\')
+            && let Some(&next_byte) = bytes.get(i + 1)
+        {
+            match next_byte {
+                b'u' if i + 6 <= bytes.len() => {
+                    if let Some(hex) = raw.get(i + 2..i + 6)
+                        && let Some(ch) = parse_hex_char(hex)
+                    {
+                        out.push(ch);
+                        i += 6;
+                        changed = true;
+                        continue;
+                    }
+                }
+                b'U' if i + 10 <= bytes.len() => {
+                    if let Some(hex) = raw.get(i + 2..i + 10)
+                        && let Some(ch) = parse_hex_char(hex)
+                    {
+                        out.push(ch);
+                        i += 10;
+                        changed = true;
+                        continue;
+                    }
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 2;
+                    changed = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(ch) = raw.get(i..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if changed {
+        (Cow::Owned(out), true)
+    } else {
+        (Cow::Borrowed(raw), false)
+    }
+}
+
+/// Decode a Python protocol-0 `STRING` repr literal (`'...'` or `"..."`).
+fn decode_python_repr_string(raw: &str) -> Option<(Cow<'_, str>, usize, bool)> {
+    let quote = raw.as_bytes().first().copied()?;
+    if !matches!(quote, b'\'' | b'"') || raw.len() < 2 || raw.as_bytes().last() != Some(&quote) {
+        return None;
+    }
+    let inner = raw.get(1..raw.len() - 1)?;
+    if !inner.contains('\\') {
+        return Some((Cow::Borrowed(inner), 1, false));
+    }
+    let mut out = String::with_capacity(inner.len());
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes.get(i) == Some(&b'\\')
+            && let Some(&next_byte) = bytes.get(i + 1)
+        {
+            match next_byte {
+                b'n' => {
+                    out.push('\n');
+                    i += 2;
+                    continue;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 2;
+                    continue;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 2;
+                    continue;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 2;
+                    continue;
+                }
+                b'\'' => {
+                    out.push('\'');
+                    i += 2;
+                    continue;
+                }
+                b'"' => {
+                    out.push('"');
+                    i += 2;
+                    continue;
+                }
+                b'x' if i + 4 <= bytes.len() => {
+                    if let Some(hex) = inner.get(i + 2..i + 4)
+                        && let Some(ch) = parse_hex_char(hex)
+                    {
+                        out.push(ch);
+                        i += 4;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(ch) = inner.get(i..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some((Cow::Owned(out), 1, true))
+}
+
+fn parse_hex_char(hex: &str) -> Option<char> {
+    let cp = u32::from_str_radix(hex, 16).ok()?;
+    char::from_u32(cp)
+}
+
+/// Bounded zlib/deflate/gzip decompression following Python `zlib.decompress` `wbits`.
+fn decompress_zlib(data: &[u8], wbits: Option<i64>) -> Option<Vec<u8>> {
+    if data.is_empty() || data.len() > MAX_DECODE_OUTPUT {
+        return None;
+    }
+    let cap = MAX_DECODE_OUTPUT as u64;
+    let res = match wbits {
+        Some(w) if w < 0 => inflate_capped(DeflateDecoder::new(data), cap, OnError::Discard).ok(),
+        Some(w) if w >= 32 => inflate_capped(ZlibDecoder::new(data), cap, OnError::Discard)
+            .ok()
+            .or_else(|| inflate_capped(GzDecoder::new(data), cap, OnError::Discard).ok()),
+        Some(w) if w >= 16 => inflate_capped(GzDecoder::new(data), cap, OnError::Discard).ok(),
+        _ => inflate_capped(ZlibDecoder::new(data), cap, OnError::Discard).ok(),
+    }?;
+    (!res.truncated && !res.bytes.is_empty()).then_some(res.bytes)
+}
+
+/// Bounded gzip decompression (`gzip.decompress`).
+fn decompress_gzip(data: &[u8]) -> Option<Vec<u8>> {
+    if data.is_empty() || data.len() > MAX_DECODE_OUTPUT {
+        return None;
+    }
+    let res = inflate_capped(
+        GzDecoder::new(data),
+        MAX_DECODE_OUTPUT as u64,
+        OnError::Discard,
+    )
+    .ok()?;
+    (!res.truncated && !res.bytes.is_empty()).then_some(res.bytes)
+}
+
+/// Bounded XZ/LZMA decompression (`lzma.decompress`).
+fn decompress_xz(data: &[u8]) -> Option<Vec<u8>> {
+    if !data.starts_with(b"\xFD7zXZ\x00") || data.len() > MAX_DECODE_OUTPUT {
+        return None;
+    }
+    let res = inflate_capped(xz_decoder(data), MAX_DECODE_OUTPUT as u64, OnError::Discard).ok()?;
+    (!res.truncated && !res.bytes.is_empty()).then_some(res.bytes)
+}
+
+/// Bounded Base64 decoding (standard or URL-safe, stripping ASCII whitespace).
+fn decode_base64_bytes(input: &[u8], urlsafe: bool) -> Option<Vec<u8>> {
+    if input.is_empty() || input.len() > MAX_DECODE_OUTPUT * 2 {
+        return None;
+    }
+    let cleaned: Vec<u8> = input
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let decoded = if urlsafe {
+        base64::engine::general_purpose::URL_SAFE
+            .decode(&cleaned)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&cleaned))
+            .ok()?
+    } else {
+        base64::engine::general_purpose::STANDARD
+            .decode(&cleaned)
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&cleaned))
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(&cleaned))
+            .ok()?
+    };
+    (decoded.len() <= MAX_DECODE_OUTPUT).then_some(decoded)
+}
+
+/// Bounded hexadecimal decoding (`binascii.unhexlify`, `bytes.fromhex`, `base64.b16decode`).
+fn decode_hex_bytes(input: &[u8]) -> Option<Vec<u8>> {
+    let cleaned: Vec<u8> = input
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty()
+        || !cleaned.len().is_multiple_of(2)
+        || cleaned.len() / 2 > MAX_DECODE_OUTPUT
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity(cleaned.len() / 2);
+    for pair in cleaned.as_chunks::<2>().0 {
+        let s = std::str::from_utf8(pair).ok()?;
+        let byte = u8::from_str_radix(s, 16).ok()?;
+        out.push(byte);
+    }
+    Some(out)
+}
+
+/// Known stdlib constant strings used in pickle character-indexing gadgets.
+fn known_string_constant(module: &str, attr: &str) -> Option<&'static str> {
+    if module != "string" {
+        return None;
+    }
+    match attr {
+        "ascii_lowercase" => Some("abcdefghijklmnopqrstuvwxyz"),
+        "ascii_uppercase" => Some("ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        "ascii_letters" => Some("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        "digits" => Some("0123456789"),
+        "hexdigits" => Some("0123456789abcdefABCDEF"),
+        "punctuation" => Some("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"),
+        "printable" => Some(
+            "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~ \t\n\r\x0b\x0c",
+        ),
+        _ => None,
+    }
+}
+
+/// Bounded ROT13 helper for `codecs.decode(s, 'rot_13')`.
+fn rot13(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'a'..='m' | 'A'..='M' => char::from_u32(u32::from(c) + 13).unwrap_or(c),
+            'n'..='z' | 'N'..='Z' => char::from_u32(u32::from(c) - 13).unwrap_or(c),
+            _ => c,
+        })
+        .collect()
+}
+
+/// The text a Unicode-string opcode pushes (used by `renpy_pycode_sources`).
 fn unicode_operand<'a>(op: &Op<'a>) -> Option<&'a str> {
     match (op.code, op.arg) {
         (0x8C | b'X' | 0x8D, Arg::Bytes(bytes)) | (b'V', Arg::Line(bytes)) => {
@@ -323,10 +1288,7 @@ pub(crate) fn renpy_pycode_sources(bytes: &[u8]) -> Vec<String> {
     let mut pos = 0usize;
     let mut walk = PyCodeWalk::Idle;
     let mut age = 0usize;
-    let mut stack = PickleStack::default();
-    let mut protocol = None;
-    let mut modules = BTreeSet::new();
-    let mut globals = BTreeSet::new();
+    let mut state = WalkState::new(None, None, None);
     while let Ok((decoded, next)) = ops::decode(scan, pos) {
         let op = decoded.code;
         if !matches!(walk, PyCodeWalk::Idle) {
@@ -335,23 +1297,15 @@ pub(crate) fn renpy_pycode_sources(bytes: &[u8]) -> Vec<String> {
                 walk = PyCodeWalk::Idle;
             }
         }
-        apply_side_effects(
-            &decoded,
-            pos,
-            &mut protocol,
-            &mut modules,
-            &mut globals,
-            &mut stack,
-        );
+        apply_side_effects(&decoded, pos, &mut state);
         // GLOBAL, STACK_GLOBAL and the memo GETs each push one value, so
         // the top is what this opcode resolved.
         let pycode_global = matches!(op, b'c' | 0x93 | b'g' | b'h' | b'j')
             && matches!(
-                stack.values.last(),
-                Some(StackValue::Global {
-                    module: "renpy.ast",
-                    attr: "PyCode"
-                })
+                state.stack.values.last(),
+                Some(StackValue::Global(g))
+                    if state.stack.text_str(g.module) == "renpy.ast"
+                        && state.stack.text_str(g.attr) == "PyCode"
             );
         walk = match walk {
             PyCodeWalk::Idle if pycode_global => {
@@ -387,34 +1341,411 @@ pub(crate) fn renpy_pycode_sources(bytes: &[u8]) -> Vec<String> {
     out
 }
 
-/// Record the global a pickle at `protocol` names as `module.attr`, as the
-/// name Python imports for it (see [`compat::find_class`]).
-fn record_global(
-    module: &str,
-    attr: &str,
-    protocol: Option<u8>,
-    modules: &mut BTreeSet<String>,
-    globals: &mut BTreeSet<String>,
-) {
-    let (module, attr) = compat::find_class(protocol, module, attr);
-    if !module.is_empty() {
-        modules.insert(module.to_owned());
-    }
-    if is_pickle_ident(module) && is_pickle_ident(attr) {
-        globals.insert(format!("{module}.{attr}"));
+/// Extract raw bytes and origin offset from a `Bytes` or `Text` stack value.
+fn extract_input_bytes<'s, 'a: 's>(
+    stack: &'s PickleStack<'a>,
+    val: StackValue<'a>,
+) -> Option<(&'s [u8], usize)> {
+    match val {
+        StackValue::Bytes(b) => Some((stack.bytes_slice(b), b.at())),
+        StackValue::Text(t) => Some((stack.text_str(t).as_bytes(), t.at())),
+        _ => None,
     }
 }
 
-/// Model one opcode's effect on the stack, recording the globals it names.
+/// Evaluate a bounded, inert callable invocation (`REDUCE`, `NEWOBJ`, `BUILD`
+/// `__setstate__`, `MethodCaller`, `Partial`).
+fn eval_call<'a>(
+    func: StackValue<'a>,
+    args: &[StackValue<'a>],
+    at: usize,
+    state: &mut WalkState<'a, '_>,
+) -> StackValue<'a> {
+    match func {
+        StackValue::Global(g) => {
+            let raw_mod = state.stack.text_str(g.module).to_owned();
+            let raw_attr = state.stack.text_str(g.attr).to_owned();
+            let (norm_mod, norm_attr) = compat::find_class(state.protocol, &raw_mod, &raw_attr);
+            let module = norm_mod.to_owned();
+            let attr = norm_attr.to_owned();
+            state.record_call(&module, &attr, args, at);
+
+            match (module.as_str(), attr.as_str(), args) {
+                // `operator.add(str_a, str_b)` -> concatenated string
+                ("operator", "add", [StackValue::Text(a), StackValue::Text(b)]) => {
+                    let sa = state.stack.text_str(*a);
+                    let sb = state.stack.text_str(*b);
+                    if sa.len() + sb.len() <= MAX_SYNTH_STRING_LEN {
+                        let combined = format!("{sa}{sb}");
+                        if let Some(t) = state.stack.intern_owned(a.at(), combined, false) {
+                            return StackValue::Text(t);
+                        }
+                    }
+                }
+                // `operator.getitem(sys.modules, mod_name)` -> Module
+                ("operator", "getitem", [StackValue::Global(cg), StackValue::Text(mod_ref)])
+                    if state.stack.text_str(cg.module) == "sys"
+                        && state.stack.text_str(cg.attr) == "modules" =>
+                {
+                    let name = state.stack.text_str(*mod_ref).to_owned();
+                    if is_pickle_ident(&name) {
+                        state.record_module_name(&name);
+                        return StackValue::Module(*mod_ref);
+                    }
+                }
+                // `operator.getitem(seq_or_const, idx)` -> single-char string
+                ("operator", "getitem", [container, StackValue::Int(idx)]) => {
+                    let source_str: Option<(&str, usize)> = match *container {
+                        StackValue::Text(t) => Some((state.stack.text_str(t), t.at())),
+                        StackValue::Global(cg) => {
+                            let cm = state.stack.text_str(cg.module);
+                            let ca = state.stack.text_str(cg.attr);
+                            known_string_constant(cm, ca).map(|s| (s, cg.module.at()))
+                        }
+                        _ => None,
+                    };
+                    if let Some((s, origin_at)) = source_str
+                        && let Ok(len) = i64::try_from(s.chars().count())
+                    {
+                        let resolved_idx = if *idx < 0 { len + *idx } else { *idx };
+                        if let Ok(u) = usize::try_from(resolved_idx)
+                            && let Some(ch) = s.chars().nth(u)
+                            && let Some(t) =
+                                state.stack.intern_owned(origin_at, ch.to_string(), false)
+                        {
+                            return StackValue::Text(t);
+                        }
+                    }
+                }
+                // `builtins.chr(codepoint)` -> 1-char string
+                ("builtins" | "__builtin__", "chr", [StackValue::Int(cp)]) => {
+                    if let Ok(u) = u32::try_from(*cp)
+                        && let Some(ch) = char::from_u32(u)
+                        && let Some(t) = state.stack.intern_owned(at, ch.to_string(), false)
+                    {
+                        return StackValue::Text(t);
+                    }
+                }
+                // `builtins.__import__(mod)` / `importlib.import_module(mod)` -> Module
+                ("builtins" | "__builtin__", "__import__", [StackValue::Text(m), ..])
+                | ("importlib", "import_module", [StackValue::Text(m), ..]) => {
+                    let name = state.stack.text_str(*m).to_owned();
+                    if is_pickle_ident(&name) {
+                        state.record_module_name(&name);
+                        return StackValue::Module(*m);
+                    }
+                }
+                // `builtins.open(path, ...)` / `io.open(path, ...)` -> FileHandle
+                ("builtins" | "__builtin__" | "io", "open", [StackValue::Text(path), ..]) => {
+                    return StackValue::FileHandle(*path);
+                }
+                // `builtins.getattr(module_or_global, attr)` -> Global
+                (
+                    "builtins" | "__builtin__",
+                    "getattr",
+                    [target_obj, StackValue::Text(attr_ref), ..],
+                ) => {
+                    let attr_name = state.stack.text_str(*attr_ref).to_owned();
+                    let mod_ref = match *target_obj {
+                        StackValue::Module(m) => Some(m),
+                        StackValue::Global(pg) => {
+                            let combined = format!(
+                                "{}.{}",
+                                state.stack.text_str(pg.module),
+                                state.stack.text_str(pg.attr)
+                            );
+                            state.stack.intern_owned(pg.module.at(), combined, false)
+                        }
+                        _ => None,
+                    };
+                    if let Some(m_ref) = mod_ref {
+                        let mod_name = state.stack.text_str(m_ref).to_owned();
+                        if is_pickle_ident(&mod_name) && is_pickle_ident(&attr_name) {
+                            state.record_global(&mod_name, &attr_name, at);
+                            return StackValue::Global(GlobalRef {
+                                module: m_ref,
+                                attr: *attr_ref,
+                            });
+                        }
+                    }
+                }
+                // `operator.attrgetter(attr)` -> AttrGetter
+                ("operator", "attrgetter", [StackValue::Text(a)]) => {
+                    return StackValue::AttrGetter(*a);
+                }
+                // `operator.methodcaller(name, *bound_args)` -> MethodCaller
+                ("operator", "methodcaller", [StackValue::Text(name), rest @ ..]) => {
+                    if let StackValue::Seq(args_seq) = state.stack.push_seq(rest.to_vec()) {
+                        return StackValue::MethodCaller {
+                            name: *name,
+                            args_seq,
+                        };
+                    }
+                }
+                // `functools.partial(global, *bound_args)` -> Partial
+                ("functools", "partial", [StackValue::Global(fg), rest @ ..]) => {
+                    if let StackValue::Seq(args_seq) = state.stack.push_seq(rest.to_vec()) {
+                        return StackValue::Partial {
+                            func: *fg,
+                            args_seq,
+                        };
+                    }
+                }
+                // `zlib.decompress(data[, wbits])` -> Bytes
+                ("zlib", "decompress", [data_val, rest @ ..]) => {
+                    let wbits = rest.first().and_then(|v| match *v {
+                        StackValue::Int(w) => Some(w),
+                        _ => None,
+                    });
+                    if let Some((raw, origin_at)) = extract_input_bytes(&state.stack, *data_val)
+                        && let Some(inflated) = decompress_zlib(raw, wbits)
+                        && let Some(blob) = state.stack.intern_blob(origin_at, inflated)
+                    {
+                        return StackValue::Bytes(blob);
+                    }
+                }
+                // `gzip.decompress(data)` -> Bytes
+                ("gzip", "decompress", [data_val, ..]) => {
+                    if let Some((raw, origin_at)) = extract_input_bytes(&state.stack, *data_val)
+                        && let Some(inflated) = decompress_gzip(raw)
+                        && let Some(blob) = state.stack.intern_blob(origin_at, inflated)
+                    {
+                        return StackValue::Bytes(blob);
+                    }
+                }
+                // `lzma.decompress(data)` -> Bytes
+                ("lzma", "decompress", [data_val, ..]) => {
+                    if let Some((raw, origin_at)) = extract_input_bytes(&state.stack, *data_val)
+                        && let Some(inflated) = decompress_xz(raw)
+                        && let Some(blob) = state.stack.intern_blob(origin_at, inflated)
+                    {
+                        return StackValue::Bytes(blob);
+                    }
+                }
+                // `base64.b64decode` / `urlsafe_b64decode` / `standard_b64decode` / `binascii.a2b_base64`
+                (
+                    "base64",
+                    b_attr @ ("b64decode" | "standard_b64decode" | "urlsafe_b64decode"),
+                    [data_val, ..],
+                )
+                | ("binascii", b_attr @ "a2b_base64", [data_val, ..]) => {
+                    let urlsafe = b_attr == "urlsafe_b64decode";
+                    if let Some((raw, origin_at)) = extract_input_bytes(&state.stack, *data_val)
+                        && let Some(decoded) = decode_base64_bytes(raw, urlsafe)
+                        && let Some(blob) = state.stack.intern_blob(origin_at, decoded)
+                    {
+                        return StackValue::Bytes(blob);
+                    }
+                }
+                // `base64.b16decode` / `binascii.unhexlify` / `a2b_hex` / `bytes.fromhex`
+                ("base64", "b16decode", [data_val, ..])
+                | ("binascii", "unhexlify" | "a2b_hex", [data_val, ..])
+                | ("builtins" | "__builtin__", "bytes.fromhex", [data_val, ..]) => {
+                    if let Some((raw, origin_at)) = extract_input_bytes(&state.stack, *data_val)
+                        && let Some(decoded) = decode_hex_bytes(raw)
+                        && let Some(blob) = state.stack.intern_blob(origin_at, decoded)
+                    {
+                        return StackValue::Bytes(blob);
+                    }
+                }
+                // `codecs.decode(data, encoding)` -> Text or Bytes
+                ("codecs", "decode", [data_val, StackValue::Text(enc), ..]) => {
+                    let enc_name = state.stack.text_str(*enc).to_ascii_lowercase();
+                    match enc_name.as_str() {
+                        "rot_13" | "rot13" => {
+                            if let StackValue::Text(s) = *data_val {
+                                let raw = state.stack.text_str(s);
+                                if raw.len() <= MAX_SYNTH_STRING_LEN {
+                                    let decoded = rot13(raw);
+                                    if let Some(t) =
+                                        state.stack.intern_owned(s.at(), decoded, false)
+                                    {
+                                        return StackValue::Text(t);
+                                    }
+                                }
+                            }
+                        }
+                        "base64" | "base64_codec" => {
+                            if let Some((raw, origin_at)) =
+                                extract_input_bytes(&state.stack, *data_val)
+                                && let Some(decoded) = decode_base64_bytes(raw, false)
+                                && let Some(blob) = state.stack.intern_blob(origin_at, decoded)
+                            {
+                                return StackValue::Bytes(blob);
+                            }
+                        }
+                        "hex" | "hex_codec" => {
+                            if let Some((raw, origin_at)) =
+                                extract_input_bytes(&state.stack, *data_val)
+                                && let Some(decoded) = decode_hex_bytes(raw)
+                                && let Some(blob) = state.stack.intern_blob(origin_at, decoded)
+                            {
+                                return StackValue::Bytes(blob);
+                            }
+                        }
+                        "zlib" | "zip" => {
+                            if let Some((raw, origin_at)) =
+                                extract_input_bytes(&state.stack, *data_val)
+                                && let Some(inflated) = decompress_zlib(raw, None)
+                                && let Some(blob) = state.stack.intern_blob(origin_at, inflated)
+                            {
+                                return StackValue::Bytes(blob);
+                            }
+                        }
+                        "utf-8" | "utf8" | "utf_8" | "ascii" | "latin-1" | "latin1" => {
+                            if let StackValue::Bytes(b) = *data_val
+                                && let Ok(s) = std::str::from_utf8(state.stack.bytes_slice(b))
+                                && s.len() <= MAX_SYNTH_STRING_LEN
+                                && let Some(t) =
+                                    state.stack.intern_owned(b.at(), s.to_owned(), false)
+                            {
+                                return StackValue::Text(t);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // `builtins.bytes.decode(bytes_val)` -> Text
+                ("builtins" | "__builtin__", "bytes.decode", [StackValue::Bytes(b), ..]) => {
+                    if let Ok(s) = std::str::from_utf8(state.stack.bytes_slice(*b))
+                        && s.len() <= MAX_SYNTH_STRING_LEN
+                        && let Some(t) = state.stack.intern_owned(b.at(), s.to_owned(), false)
+                    {
+                        return StackValue::Text(t);
+                    }
+                }
+                _ => {}
+            }
+            StackValue::Other
+        }
+        // `operator.attrgetter(attr)(module)` -> Global
+        StackValue::AttrGetter(attr_ref) => {
+            if let [StackValue::Module(m_ref)] = args {
+                let mod_name = state.stack.text_str(*m_ref).to_owned();
+                let attr_name = state.stack.text_str(attr_ref).to_owned();
+                if is_pickle_ident(&mod_name) && is_pickle_ident(&attr_name) {
+                    state.record_global(&mod_name, &attr_name, at);
+                    return StackValue::Global(GlobalRef {
+                        module: *m_ref,
+                        attr: attr_ref,
+                    });
+                }
+            }
+            StackValue::Other
+        }
+        // `operator.methodcaller(name, *bound_args)(obj)`
+        StackValue::MethodCaller { name, args_seq } => {
+            let bound = state.stack.seq_items(StackValue::Seq(args_seq)).to_vec();
+            let method_name = state.stack.text_str(name).to_owned();
+            if let [receiver] = args {
+                match *receiver {
+                    StackValue::Module(m_ref) => {
+                        let mod_name = state.stack.text_str(m_ref).to_owned();
+                        if is_pickle_ident(&mod_name) && is_pickle_ident(&method_name) {
+                            state.record_global(&mod_name, &method_name, at);
+                            let g = GlobalRef {
+                                module: m_ref,
+                                attr: name,
+                            };
+                            return eval_call(StackValue::Global(g), &bound, at, state);
+                        }
+                    }
+                    StackValue::Bytes(b) if method_name == "decode" => {
+                        if let Ok(s) = std::str::from_utf8(state.stack.bytes_slice(b))
+                            && s.len() <= MAX_SYNTH_STRING_LEN
+                            && let Some(t) = state.stack.intern_owned(b.at(), s.to_owned(), false)
+                        {
+                            return StackValue::Text(t);
+                        }
+                    }
+                    StackValue::Text(sep) if method_name == "join" => {
+                        if let [seq_val @ StackValue::Seq(_)] = bound.as_slice() {
+                            let sep_str = state.stack.text_str(sep);
+                            let items = state.stack.seq_items(*seq_val);
+                            let mut combined = String::new();
+                            let mut ok = !items.is_empty();
+                            for (idx, item) in items.iter().enumerate() {
+                                let StackValue::Text(part) = *item else {
+                                    ok = false;
+                                    break;
+                                };
+                                let part_str = state.stack.text_str(part);
+                                if idx > 0 {
+                                    combined.push_str(sep_str);
+                                }
+                                if combined.len() + part_str.len() > MAX_SYNTH_STRING_LEN {
+                                    ok = false;
+                                    break;
+                                }
+                                combined.push_str(part_str);
+                            }
+                            if ok
+                                && let Some(t) = state.stack.intern_owned(sep.at(), combined, false)
+                            {
+                                return StackValue::Text(t);
+                            }
+                        }
+                    }
+                    StackValue::FileHandle(path) if is_pickle_ident(&method_name) => {
+                        let mut call_args = vec![StackValue::Text(path)];
+                        call_args.extend(bound);
+                        state.record_call("builtins.open", &method_name, &call_args, at);
+                    }
+                    StackValue::Global(g) if is_pickle_ident(&method_name) => {
+                        let owner = format!(
+                            "{}.{}",
+                            state.stack.text_str(g.module),
+                            state.stack.text_str(g.attr)
+                        );
+                        state.record_call(&owner, &method_name, &bound, at);
+                    }
+                    _ => {}
+                }
+            }
+            StackValue::Other
+        }
+        // `functools.partial(func, *bound_args)(*call_args)`
+        StackValue::Partial { func, args_seq } => {
+            let mut combined = state.stack.seq_items(StackValue::Seq(args_seq)).to_vec();
+            for item in args {
+                if combined.len() >= MAX_CONTAINER_ITEMS {
+                    break;
+                }
+                combined.push(*item);
+            }
+            eval_call(StackValue::Global(func), &combined, at, state)
+        }
+        _ => StackValue::Other,
+    }
+}
+
+/// Extract a dict from `BUILD` state (either `dict` directly or `(state, slotstate_dict)`).
+fn build_state_dict<'a>(
+    stack: &PickleStack<'a>,
+    state_val: StackValue<'a>,
+) -> Option<StackValue<'a>> {
+    match state_val {
+        StackValue::Dict(_) => Some(state_val),
+        StackValue::Seq(_) => {
+            let items = stack.seq_items(state_val);
+            items
+                .get(1)
+                .copied()
+                .filter(|v| matches!(v, StackValue::Dict(_)))
+                .or_else(|| {
+                    items
+                        .first()
+                        .copied()
+                        .filter(|v| matches!(v, StackValue::Dict(_)))
+                })
+        }
+        _ => None,
+    }
+}
+
+/// Model one opcode's effect on the stack, recording literals, globals, and calls.
 /// `i` is the opcode's offset, which names the operands it pushes.
-fn apply_side_effects<'a>(
-    op: &Op<'a>,
-    i: usize,
-    protocol: &mut Option<u8>,
-    modules: &mut BTreeSet<String>,
-    globals: &mut BTreeSet<String>,
-    stack: &mut PickleStack<'a>,
-) {
+fn apply_side_effects<'a>(op: &Op<'a>, i: usize, state: &mut WalkState<'a, '_>) {
     let index = match op.arg {
         Arg::Int(n) => usize::try_from(n).ok(),
         // A decimal memo index on a text line.
@@ -425,122 +1756,321 @@ fn apply_side_effects<'a>(
         0x80 => {
             // PROTO's operand is one byte, so it always narrows.
             if let Arg::Int(p) = op.arg {
-                *protocol = u8::try_from(p).ok();
+                state.protocol = u8::try_from(p).ok();
             }
         }
         b'c' => {
             let global = inline_global(op);
             if let Some((module, attr)) = global {
-                record_global(module, attr, *protocol, modules, globals);
-            }
-            stack
-                .values
-                .push(
-                    global.map_or(StackValue::Other, |(module, attr)| StackValue::Global {
-                        module,
-                        attr,
-                    }),
-                );
-        }
-        0x8C | b'X' | 0x8D | b'V' => {
-            stack
-                .values
-                .push(unicode_operand(op).map_or(StackValue::Other, |text| {
-                    StackValue::Text(Operand { at: i, text })
+                state.record_global(module, attr, i);
+                state.stack.values.push(StackValue::Global(GlobalRef {
+                    module: TextRef::Borrowed {
+                        at: i + 1,
+                        text: module,
+                        aligned: true,
+                    },
+                    attr: TextRef::Borrowed {
+                        at: i + 1 + module.len() + 1,
+                        text: attr,
+                        aligned: true,
+                    },
                 }));
+            } else {
+                state.stack.values.push(StackValue::Other);
+            }
         }
-        b'(' => stack.values.push(StackValue::Mark),
+        // All 7 pickle string opcodes: SHORT_BINUNICODE, BINUNICODE,
+        // BINUNICODE8, UNICODE, SHORT_BINSTRING, BINSTRING, STRING.
+        0x8C | b'X' | 0x8D | b'V' | b'U' | b'T' | b'S' => {
+            if let Some((text, data_offset, aligned)) = decode_string_operand(op, i) {
+                state.record_literal(&text, data_offset);
+                let val = match text {
+                    Cow::Borrowed(s) => StackValue::Text(TextRef::Borrowed {
+                        at: data_offset,
+                        text: s,
+                        aligned,
+                    }),
+                    Cow::Owned(s) => state
+                        .stack
+                        .intern_owned(data_offset, s, aligned)
+                        .map_or(StackValue::Other, StackValue::Text),
+                };
+                state.stack.values.push(val);
+            } else {
+                state.stack.values.push(StackValue::Other);
+            }
+        }
+        // Raw byte operands: BINBYTES, SHORT_BINBYTES, BINBYTES8, BYTEARRAY8.
+        b'B' | b'C' | 0x8E | 0x96 => {
+            let val = decode_bytes_operand(op, i).map_or(StackValue::Other, |(data, at)| {
+                StackValue::Bytes(BytesRef::Borrowed { at, data })
+            });
+            state.stack.values.push(val);
+        }
+        // Integer / boolean / None literals.
+        b'K' | b'M' => {
+            if let Arg::Int(n) = op.arg
+                && let Ok(v) = i64::try_from(n)
+            {
+                state.stack.values.push(StackValue::Int(v));
+            } else {
+                state.stack.values.push(StackValue::Other);
+            }
+        }
+        b'J' => {
+            if let Arg::Int(n) = op.arg
+                && let Ok(u) = u32::try_from(n)
+            {
+                state
+                    .stack
+                    .values
+                    .push(StackValue::Int(i64::from(u.cast_signed())));
+            } else {
+                state.stack.values.push(StackValue::Other);
+            }
+        }
+        b'I' => {
+            let val = match op.arg {
+                Arg::Line(b"01") => StackValue::Bool(true),
+                Arg::Line(b"00") => StackValue::Bool(false),
+                Arg::Line(line) => std::str::from_utf8(line)
+                    .ok()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .map_or(StackValue::Other, StackValue::Int),
+                _ => StackValue::Other,
+            };
+            state.stack.values.push(val);
+        }
+        b'L' => {
+            let val = match op.arg {
+                Arg::Line(line) => std::str::from_utf8(line)
+                    .ok()
+                    .and_then(|s| s.trim_end_matches('L').parse::<i64>().ok())
+                    .map_or(StackValue::Other, StackValue::Int),
+                _ => StackValue::Other,
+            };
+            state.stack.values.push(val);
+        }
+        0x88 => state.stack.values.push(StackValue::Bool(true)),
+        0x89 => state.stack.values.push(StackValue::Bool(false)),
+        b'N' => state.stack.values.push(StackValue::NoneVal),
+        b'(' => state.stack.values.push(StackValue::Mark),
         b'0' => {
-            stack.pop();
+            state.stack.pop();
         }
-        b'1' => stack.pop_through_mark(),
+        b'1' => {
+            let _ = state.stack.pop_through_mark();
+        }
         b'2' => {
-            if let Some(&value) = stack.values.last() {
-                stack.values.push(value);
+            if let Some(&value) = state.stack.values.last() {
+                state.stack.values.push(value);
             }
         }
         // PUT, BINPUT, LONG_BINPUT.
         b'p'..=b'r' => {
             if let Some(index) = index {
-                stack.memo_put(index);
+                state.stack.memo_put(index);
             }
         }
-        0x94 => stack.memo_put(stack.memo.len()),
+        0x94 => state.stack.memo_put(state.stack.memo.len()),
         b'h' | b'j' | b'g' => {
-            let value = index.and_then(|index| stack.memo.get(&index).copied());
-            stack.values.push(value.unwrap_or(StackValue::Other));
+            let value = index.and_then(|index| state.stack.memo.get(&index).copied());
+            state.stack.values.push(value.unwrap_or(StackValue::Other));
         }
         0x93 => {
-            let attr = stack.pop();
-            let module = stack.pop();
+            let attr = state.stack.pop();
+            let module = state.stack.pop();
             let resolved = match (module, attr) {
                 (StackValue::Text(module), StackValue::Text(attr)) => {
-                    if stack.admit_global(module, attr) {
-                        record_global(module.text, attr.text, *protocol, modules, globals);
+                    if state.stack.admit_global(module, attr) {
+                        let m = state.stack.text_str(module).to_owned();
+                        let a = state.stack.text_str(attr).to_owned();
+                        state.record_global(&m, &a, i);
                     }
-                    StackValue::Global {
-                        module: module.text,
-                        attr: attr.text,
-                    }
+                    StackValue::Global(GlobalRef { module, attr })
                 }
                 _ => StackValue::Other,
             };
-            stack.values.push(resolved);
+            state.stack.values.push(resolved);
         }
-        // Scalars, bytes, extension-registry results and out-of-band buffers.
-        b'F' | b'I' | b'J' | b'K' | b'L' | b'M' | b'N' | b'S' | b'T' | b'U' | b'G' | b'B'
-        | b'C' | 0x82 | 0x83 | 0x84 | 0x88 | 0x89 | 0x8A | 0x8B | 0x8E | 0x96 | 0x97 | b'P' => {
-            stack.values.push(StackValue::Other)
+        // Remaining scalars, extension-registry results and out-of-band buffers.
+        b'F' | b'G' | 0x82 | 0x83 | 0x84 | 0x8A | 0x8B | 0x97 | b'P' => {
+            state.stack.values.push(StackValue::Other)
         }
-        // Empty containers.
-        b')' | b']' | b'}' | 0x8F => stack.values.push(StackValue::Other),
-        // MARK-delimited container constructors.
-        b'd' | b'l' | b't' | 0x91 => {
-            stack.pop_through_mark();
-            stack.values.push(StackValue::Other);
+        // Empty tuples and lists.
+        b')' | b']' => {
+            let seq = state.stack.push_seq(Vec::new());
+            state.stack.values.push(seq);
         }
-        // Batch mutations consume through MARK but retain their container.
-        b'e' | b'u' | 0x90 => stack.pop_through_mark(),
-        // Single mutations consume their arguments and retain the container.
-        b'a' => stack.pop_n(1),
-        b's' => stack.pop_n(2),
+        // Empty dict.
+        b'}' => {
+            let dict = state.stack.push_dict(Vec::new());
+            state.stack.values.push(dict);
+        }
+        // Empty set.
+        0x8F => state.stack.values.push(StackValue::Other),
+        // MARK-delimited tuple and list constructors.
+        b't' | b'l' => {
+            let items = state.stack.pop_through_mark();
+            let seq = state.stack.push_seq(items);
+            state.stack.values.push(seq);
+        }
+        // MARK-delimited dict constructor.
+        b'd' => {
+            let items = state.stack.pop_through_mark();
+            let mut entries = Vec::new();
+            for [k, v] in items.as_chunks::<2>().0 {
+                if let StackValue::Text(k) = k {
+                    entries.push((*k, *v));
+                }
+            }
+            let dict = state.stack.push_dict(entries);
+            state.stack.values.push(dict);
+        }
+        // MARK-delimited frozenset constructor.
+        0x91 => {
+            let _ = state.stack.pop_through_mark();
+            state.stack.values.push(StackValue::Other);
+        }
+        // List APPEND / APPENDS retain the list on the stack.
+        b'a' => {
+            let item = state.stack.pop();
+            if let Some(&StackValue::Seq(id)) = state.stack.values.last()
+                && let Some(seq) = state.stack.containers.get_mut(id)
+                && seq.len() < MAX_CONTAINER_ITEMS
+            {
+                seq.push(item);
+            }
+        }
+        b'e' => {
+            let items = state.stack.pop_through_mark();
+            if let Some(&StackValue::Seq(id)) = state.stack.values.last()
+                && let Some(seq) = state.stack.containers.get_mut(id)
+            {
+                for item in items {
+                    if seq.len() >= MAX_CONTAINER_ITEMS {
+                        break;
+                    }
+                    seq.push(item);
+                }
+            }
+        }
+        // Dict SETITEMS / set ADDITEMS consume through MARK and retain container.
+        b'u' => {
+            let items = state.stack.pop_through_mark();
+            if let Some(&StackValue::Dict(id)) = state.stack.values.last()
+                && let Some(dict) = state.stack.dicts.get_mut(id)
+            {
+                for [k, v] in items.as_chunks::<2>().0 {
+                    if dict.len() >= MAX_DICT_ENTRIES {
+                        break;
+                    }
+                    if let StackValue::Text(k) = k {
+                        dict.push((*k, *v));
+                    }
+                }
+            }
+        }
+        0x90 => {
+            let _ = state.stack.pop_through_mark();
+        }
+        // Dict SETITEM consumes key and value and retains dict.
+        b's' => {
+            let val = state.stack.pop();
+            let key = state.stack.pop();
+            if let StackValue::Text(k) = key
+                && let Some(&StackValue::Dict(id)) = state.stack.values.last()
+                && let Some(dict) = state.stack.dicts.get_mut(id)
+                && dict.len() < MAX_DICT_ENTRIES
+            {
+                dict.push((k, val));
+            }
+        }
         // Fixed-arity tuples.
         0x85 => {
-            stack.pop_n(1);
-            stack.values.push(StackValue::Other);
+            let a = state.stack.pop();
+            let seq = state.stack.push_seq(vec![a]);
+            state.stack.values.push(seq);
         }
         0x86 => {
-            stack.pop_n(2);
-            stack.values.push(StackValue::Other);
+            let b = state.stack.pop();
+            let a = state.stack.pop();
+            let seq = state.stack.push_seq(vec![a, b]);
+            state.stack.values.push(seq);
         }
         0x87 => {
-            stack.pop_n(3);
-            stack.values.push(StackValue::Other);
+            let c = state.stack.pop();
+            let b = state.stack.pop();
+            let a = state.stack.pop();
+            let seq = state.stack.push_seq(vec![a, b, c]);
+            state.stack.values.push(seq);
         }
-        // Construction never executes here; only stack effects are modeled.
-        b'R' | 0x81 => {
-            stack.pop_n(2);
-            stack.values.push(StackValue::Other);
+        // REDUCE: callable(args).
+        b'R' => {
+            let args_val = state.stack.pop();
+            let func = state.stack.pop();
+            let args = state.stack.seq_items(args_val).to_vec();
+            let result = eval_call(func, &args, i, state);
+            state.stack.values.push(result);
         }
+        // NEWOBJ: cls.__new__(cls, *args).
+        0x81 => {
+            let args_val = state.stack.pop();
+            let cls = state.stack.pop();
+            let args = state.stack.seq_items(args_val).to_vec();
+            let result = eval_call(cls, &args, i, state);
+            state.stack.values.push(result);
+        }
+        // NEWOBJ_EX: cls.__new__(cls, *args, **kwargs).
         0x92 => {
-            stack.pop_n(3);
-            stack.values.push(StackValue::Other);
-        }
-        b'b' => stack.pop_n(1),
-        b'i' => {
-            if let Some((module, attr)) = inline_global(op) {
-                record_global(module, attr, *protocol, modules, globals);
+            let kwargs = state.stack.pop();
+            let args_val = state.stack.pop();
+            let cls = state.stack.pop();
+            let mut args = state.stack.seq_items(args_val).to_vec();
+            if args.is_empty()
+                && let Some(kw_args) = state.stack.dict_get(kwargs, "args")
+            {
+                args.push(kw_args);
             }
-            stack.pop_through_mark();
-            stack.values.push(StackValue::Other);
+            let result = eval_call(cls, &args, i, state);
+            state.stack.values.push(result);
+        }
+        // BUILD: obj.__setstate__(state) or attribute assignment via (None, slotstate).
+        b'b' => {
+            let state_val = state.stack.pop();
+            if let Some(&obj) = state.stack.values.last() {
+                if let StackValue::CustomSetState(g) = obj {
+                    let _ = eval_call(StackValue::Global(g), &[state_val], i, state);
+                } else if let Some(dict) = build_state_dict(&state.stack, state_val)
+                    && let Some(StackValue::Global(g)) = state
+                        .stack
+                        .dict_get(dict, "__setstate__")
+                        .or_else(|| state.stack.dict_get(dict, "__reduce__"))
+                    && let Some(top) = state.stack.values.last_mut()
+                {
+                    *top = StackValue::CustomSetState(g);
+                }
+            }
+        }
+        b'i' => {
+            let args = state.stack.pop_through_mark();
+            if let Some((module, attr)) = inline_global(op) {
+                let (norm_mod, norm_attr) = state.record_global(module, attr, i);
+                state.record_call(&norm_mod, &norm_attr, &args, i);
+            }
+            state.stack.values.push(StackValue::Other);
         }
         b'o' => {
-            stack.pop_through_mark();
-            stack.values.push(StackValue::Other);
+            let mut items = state.stack.pop_through_mark();
+            if !items.is_empty() {
+                let func = items.remove(0);
+                let _ = eval_call(func, &items, i, state);
+            }
+            state.stack.values.push(StackValue::Other);
         }
         b'Q' => {
-            stack.pop_n(1);
-            stack.values.push(StackValue::Other);
+            state.stack.pop_n(1);
+            state.stack.values.push(StackValue::Other);
         }
         // PROTO, FRAME, STOP and READONLY_BUFFER have no modeled stack effect.
         _ => {}

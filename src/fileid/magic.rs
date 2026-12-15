@@ -870,6 +870,16 @@ fn first_byte_signature(p: &Probe<'_, '_>) -> Option<Found> {
             .starts_with(b"%PDF-")
             .then_some((FileType::Pdf, DetectionSource::Magic)),
         0x80 => looks_like_pickle(path, data).then_some((FileType::Pickle, DetectionSource::Magic)),
+        // Headerless Protocol 4 pickle starting with SHORT_BINUNICODE (`\x8c`)
+        // followed by a clean opcode stream ending in STOP with a callable.
+        0x8C => looks_like_structural_pickle(data)
+            .then_some((FileType::Pickle, DetectionSource::Heuristic)),
+        // NumPy `.npy` container carrying an object-dtype (`|O`) pickle array.
+        // Numeric `.npy` files (`<f4`, `<i8`, etc.) return `None` and stay opaque.
+        0x93 => npy_pickle_offset(data).map(|_| (FileType::Pickle, DetectionSource::Magic)),
+        // Protocol 0 / 1 pickle starting with GLOBAL (`c<module>\n<attr>\n...`).
+        b'c' => looks_like_protocol0_pickle(data)
+            .then_some((FileType::Pickle, DetectionSource::Heuristic)),
         // Binary Plist: bplist. A `.nib` with this magic is a keyed-archive
         // nib (NSKeyedArchiver output inside an older nib bundle), but the
         // bytes are a plain property list either way, so it is typed
@@ -898,10 +908,16 @@ fn first_byte_signature(p: &Probe<'_, '_>) -> Option<Found> {
                 None
             }
         }
-        // XAR (macOS PKG): xar!
-        b'x' => data
-            .starts_with(b"xar!")
-            .then_some((FileType::PkgMacos, DetectionSource::Magic)),
+        // XAR (macOS PKG): xar!, or RFC 1950 zlib-compressed pickle (e.g. `joblib.dump(..., compress=3)`).
+        b'x' => {
+            if data.starts_with(b"xar!") {
+                Some((FileType::PkgMacos, DetectionSource::Magic))
+            } else if super::raw_deflate::holds_zlib_pickle(data) {
+                Some((FileType::Zlib, DetectionSource::Magic))
+            } else {
+                None
+            }
+        }
         // Chrome extension: Cr24
         b'C' => data
             .starts_with(b"Cr24")
@@ -998,6 +1014,10 @@ fn first_byte_signature(p: &Probe<'_, '_>) -> Option<Found> {
                     });
                 let ft = classify_tar(p.sniff, Compression::Zstd, inside);
                 Some((ft.unwrap_or(FileType::Zst), DetectionSource::Magic))
+            } else if looks_like_protocol0_pickle(data) {
+                // 0x28 is also ASCII `(` (MARK), which opens Protocol 0/1
+                // pickles using INST/OBJ/TUPLE framing.
+                Some((FileType::Pickle, DetectionSource::Heuristic))
             } else {
                 None
             }
@@ -1420,20 +1440,316 @@ fn ole_root_clsid(data: &[u8]) -> Option<[u8; 16]> {
 
 /// Python pickle. Protocol 4 and 5 open with a FRAME whose u64 length has
 /// no business near 2^40, and legacy `torch.save` with its own magic: either
-/// is the format itself. Protocols 2 and 3 open with two bytes that other
-/// binary formats share, so there the name has to agree: one of pickle's own,
-/// or a model or checkpoint suffix (`.pt`, `.ckpt`, scikit-learn's `.sav`)
-/// that `pickle.load` and `torch.load` read whatever it says.
+/// is the format itself. Protocols 2 and 3 (and frameless Protocol 4/5) open
+/// with two bytes that other binary formats share, so either the name agrees
+/// (one of pickle's own, or a model/checkpoint suffix) or the byte stream
+/// structurally decodes to `STOP` with a callable import and invocation.
 fn looks_like_pickle(path: &Path, data: &[u8]) -> bool {
     match data {
         [0x80, 4 | 5, 0x95, frame @ ..] => bytes::u64_le(frame, 0).is_some_and(|len| len < 1 << 40),
         _ if data.starts_with(torch::LEGACY_MAGIC) => true,
-        [0x80, 2 | 3, ..] => matches!(
-            lowercase_ext(path).as_deref(),
-            Some("pkl" | "pickle" | "p" | "joblib" | "debug_pkl" | "pt" | "pth" | "ckpt" | "sav")
-        ),
+        [0x80, 2..=5, ..] => {
+            matches!(
+                lowercase_ext(path).as_deref(),
+                Some(
+                    "pkl" | "pickle" | "p" | "joblib" | "debug_pkl" | "pt" | "pth" | "ckpt" | "sav"
+                )
+            ) || looks_like_structural_pickle(data)
+        }
         _ => false,
     }
+}
+
+/// Whether `data` (a decompressed stream or its bounded prefix when `truncated`
+/// is `true`) is a Python pickle or NumPy object-array pickle stream. Used by
+/// `raw_deflate` to recognize zlib/deflate-wrapped pickles such as compressed
+/// `.joblib` models without claiming arbitrary compressed binary data.
+pub(super) fn is_pickle_stream(data: &[u8], truncated: bool) -> bool {
+    match data {
+        [0x80, 4 | 5, 0x95, frame @ ..] => bytes::u64_le(frame, 0).is_some_and(|len| len < 1 << 40),
+        _ if data.starts_with(torch::LEGACY_MAGIC) => true,
+        _ if npy_pickle_offset(data).is_some() => true,
+        [0x80, 2..=5, ..] => {
+            looks_like_structural_pickle(data)
+                || (truncated && looks_like_truncated_pickle_prefix(data))
+        }
+        [b'c' | b'(', ..] => looks_like_protocol0_pickle(data),
+        [0x8C, ..] => looks_like_structural_pickle(data),
+        _ => false,
+    }
+}
+
+/// Check a bounded prefix (e.g. first 4 KiB of an inflated stream) of a
+/// Protocol 2..=5 pickle that was cut before `STOP`: every opcode before the
+/// truncation point must decode cleanly and include a valid callable import.
+fn looks_like_truncated_pickle_prefix(data: &[u8]) -> bool {
+    use crate::formats::pickle::{
+        is_pickle_ident,
+        ops::{self, Arg, DecodeError},
+    };
+
+    let mut pos = 0usize;
+    let mut op_count = 0usize;
+    let mut has_global = false;
+    while pos < data.len() && op_count < 1024 {
+        match ops::decode(data, pos) {
+            Ok((op, next)) => {
+                op_count += 1;
+                match (op.code, op.arg) {
+                    (b'c' | b'i', Arg::Lines(module, attr)) => {
+                        let m = std::str::from_utf8(module).ok();
+                        let a = std::str::from_utf8(attr).ok();
+                        if !matches!((m, a), (Some(m), Some(a)) if is_pickle_ident(m) && is_pickle_ident(a))
+                        {
+                            return false;
+                        }
+                        has_global = true;
+                    }
+                    (0x93, _) => has_global = true,
+                    (b'.', _) => return false,
+                    _ => {}
+                }
+                pos = next;
+            }
+            Err(DecodeError::Truncated) => return op_count >= 3 && has_global,
+            Err(DecodeError::Unknown(_)) => return false,
+        }
+    }
+    op_count >= 3 && has_global
+}
+
+/// If `data` is a NumPy `.npy` file whose header declares an object dtype
+/// (`|O` / `O`, including structured dtypes containing an object field) and
+/// whose body opens as a Python pickle stream, return the byte offset where
+/// that pickle stream begins. Numeric `.npy` arrays (`<f4`, `<i8`, etc.)
+/// contain no pickle and return `None`.
+pub(crate) fn npy_pickle_offset(data: &[u8]) -> Option<usize> {
+    if !data.starts_with(b"\x93NUMPY") {
+        return None;
+    }
+    let &[major, minor] = data.get(6..8)? else {
+        return None;
+    };
+    if minor != 0 {
+        return None;
+    }
+    let (header_start, header_len) = match major {
+        1 => (10usize, usize::from(bytes::u16_le(data, 8)?)),
+        2 | 3 => (12usize, usize::try_from(bytes::u32_le(data, 8)?).ok()?),
+        _ => return None,
+    };
+    if header_len == 0 || header_len > 16 * 1024 {
+        return None;
+    }
+    let header_end = header_start.checked_add(header_len)?;
+    let header_bytes = data.get(header_start..header_end)?;
+    let header = std::str::from_utf8(header_bytes).ok()?;
+    if !npy_header_has_object_dtype(header) {
+        return None;
+    }
+    let payload = data.get(header_end..)?;
+    matches!(
+        payload,
+        [0x80, 2..=5, ..] | [b'c' | b'(' | b']' | b'}' | b'N' | b'i', ..]
+    )
+    .then_some(header_end)
+}
+
+/// Check whether a NumPy `.npy` Python-dict header declares an object dtype
+/// (`|O`, `O`, or a structured dtype list containing an object field).
+fn npy_header_has_object_dtype(header: &str) -> bool {
+    let trimmed = header.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return false;
+    }
+    let Some(key_pos) = trimmed
+        .find("'descr'")
+        .or_else(|| trimmed.find("\"descr\""))
+    else {
+        return false;
+    };
+    let after_key = trimmed.get(key_pos + 7..).unwrap_or("");
+    let Some(colon) = after_key.find(':') else {
+        return false;
+    };
+    let val = after_key.get(colon + 1..).unwrap_or("").trim_start();
+    if let Some(quote) = val
+        .as_bytes()
+        .first()
+        .copied()
+        .filter(|&b| b == b'\'' || b == b'"')
+    {
+        let rest = val.get(1..).unwrap_or("");
+        let Some(end) = rest.find(char::from(quote)) else {
+            return false;
+        };
+        let descr = rest.get(..end).unwrap_or("");
+        matches!(descr, "|O" | "O" | "|O4" | "|O8" | "<O" | ">O")
+    } else if val.starts_with('[') {
+        // Structured dtype, e.g. `[('a', '<i4'), ('b', '|O')]`.
+        let Some(end) = val.find(']') else {
+            return false;
+        };
+        let list = val.get(..=end).unwrap_or("");
+        ["'|O'", "\"|O\"", "'O'", "\"O\"", "'|O4'", "'|O8'"]
+            .iter()
+            .any(|needle| list.contains(needle))
+    } else {
+        false
+    }
+}
+
+/// Fast O(1) pre-filter + strict structural decode for Protocol 0/1 pickles
+/// starting with `c` (`GLOBAL`) or `(` (`MARK`).
+fn looks_like_protocol0_pickle(data: &[u8]) -> bool {
+    match data {
+        [b'c', next, ..] => {
+            if !(next.is_ascii_alphabetic() || *next == b'_') {
+                return false;
+            }
+            // A GLOBAL module line has no whitespace (`cos\n`, not `class Foo:\n`).
+            let head = data.get(1..data.len().min(129)).unwrap_or(&[]);
+            let Some(nl) = head.iter().position(|&b| b == b'\n') else {
+                return false;
+            };
+            let module = head.get(..nl).unwrap_or(&[]);
+            if module.is_empty()
+                || !std::str::from_utf8(module).is_ok_and(crate::formats::pickle::is_pickle_ident)
+            {
+                return false;
+            }
+        }
+        [b'(', ..] => {
+            // Reject runs of `(` (e.g. a 1 MiB repeated `(` buffer) in O(1).
+            let leading_marks = data.iter().take(5).take_while(|&&b| b == b'(').count();
+            if leading_marks > 4 {
+                return false;
+            }
+            let Some(&after_mark) = data.get(leading_marks) else {
+                return false;
+            };
+            if !matches!(
+                after_mark,
+                b'c' | b'S'
+                    | b'V'
+                    | b'I'
+                    | b'i'
+                    | b'X'
+                    | b'U'
+                    | b'K'
+                    | b'J'
+                    | b'M'
+                    | b']'
+                    | b'}'
+                    | 0x8C
+            ) {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    looks_like_structural_pickle(data)
+}
+
+/// Validate that `data` decodes cleanly as a Python pickle stream with zero
+/// unknown/truncated opcodes, plausible operands, a valid callable import
+/// (`GLOBAL`/`INST`/`STACK_GLOBAL`), and a callable invocation opcode
+/// (`REDUCE`, `INST`, `OBJ`, `BUILD`, `NEWOBJ`, `NEWOBJ_EX`) so plain text,
+/// source code, or unrelated binary formats cannot trigger a match.
+fn looks_like_structural_pickle(data: &[u8]) -> bool {
+    use crate::formats::pickle::{
+        is_pickle_ident,
+        ops::{self, Arg, DecodeError},
+    };
+
+    const MAX_SCAN_BYTES: usize = 256 * 1024;
+    const MAX_DETECT_OPCODES: usize = 4096;
+
+    let scan = data.get(..MAX_SCAN_BYTES).unwrap_or(data);
+    let mut pos = 0usize;
+    let mut op_count = 0usize;
+    let mut has_global = false;
+    let mut has_callable = false;
+    let mut reached_stop = false;
+
+    while pos < scan.len() && op_count < MAX_DETECT_OPCODES {
+        let (op, next) = match ops::decode(scan, pos) {
+            Ok(decoded) => decoded,
+            Err(DecodeError::Truncated) if scan.len() < data.len() => break,
+            Err(_) => return false,
+        };
+        op_count += 1;
+
+        match (op.code, op.arg) {
+            (b'c' | b'i', Arg::Lines(module, attr)) => {
+                let m = std::str::from_utf8(module).ok();
+                let a = std::str::from_utf8(attr).ok();
+                if !matches!((m, a), (Some(m), Some(a)) if is_pickle_ident(m) && is_pickle_ident(a))
+                {
+                    return false;
+                }
+                has_global = true;
+                if op.code == b'i' {
+                    has_callable = true;
+                }
+            }
+            (0x93, _) => {
+                has_global = true;
+            }
+            (b'R' | b'o' | b'b' | 0x81 | 0x92, _) => {
+                has_callable = true;
+            }
+            // Protocol 0 STRING must be a quoted Python string literal (`'...'` or `"..."`).
+            (b'S', Arg::Line(line)) => {
+                let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+                let quoted =
+                    (trimmed.len() >= 2 && trimmed.starts_with(b"'") && trimmed.ends_with(b"'"))
+                        || (trimmed.len() >= 2
+                            && trimmed.starts_with(b"\"")
+                            && trimmed.ends_with(b"\""));
+                if !quoted {
+                    return false;
+                }
+            }
+            // Protocol 0 PUT / GET indices must be ASCII digits.
+            (b'p' | b'g', Arg::Line(line)) => {
+                let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+                if trimmed.is_empty() || !trimmed.iter().all(u8::is_ascii_digit) {
+                    return false;
+                }
+            }
+            // Protocol 0 INT / LONG lines must be digits (with optional leading `-` / trailing `L`).
+            (b'I' | b'L', Arg::Line(line)) => {
+                let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+                let body = trimmed.strip_prefix(b"-").unwrap_or(trimmed);
+                let body = body.strip_suffix(b"L").unwrap_or(body);
+                if body.is_empty() || !body.iter().all(u8::is_ascii_digit) {
+                    return false;
+                }
+            }
+            (b'.', _) => {
+                pos = next;
+                reached_stop = true;
+                break;
+            }
+            _ => {}
+        }
+        pos = next;
+    }
+
+    if reached_stop {
+        let tail = data.get(pos..).unwrap_or(&[]);
+        let tail_ok = tail.is_empty()
+            || tail.iter().all(u8::is_ascii_whitespace)
+            || matches!(tail, [0x80, 2..=5, ..]);
+        if !tail_ok {
+            return false;
+        }
+    } else if !(scan.len() < data.len() && has_global && has_callable) {
+        return false;
+    }
+
+    has_global && has_callable
 }
 
 /// A bitmap info header (`BITMAPCOREHEADER` through `BITMAPV5HEADER`, and

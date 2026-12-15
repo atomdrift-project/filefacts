@@ -1974,3 +1974,141 @@ fn gguf_header_is_gguf_under_any_name() {
         Some(FileType::Gif)
     );
 }
+
+fn npy_fixture(version: u8, descr: &str, payload: &[u8]) -> Vec<u8> {
+    let header_body = format!("{{'descr': {descr}, 'fortran_order': False, 'shape': (1,), }}");
+    let prefix_len = if version == 1 { 10 } else { 12 };
+    let pad_total = ((prefix_len + header_body.len() + 1).div_ceil(64)) * 64 - prefix_len;
+    let mut header = header_body.into_bytes();
+    while header.len() + 1 < pad_total {
+        header.push(b' ');
+    }
+    header.push(b'\n');
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"\x93NUMPY");
+    out.push(version);
+    out.push(0);
+    if version == 1 {
+        out.extend_from_slice(&(header.len() as u16).to_le_bytes());
+    } else {
+        out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    }
+    out.extend_from_slice(&header);
+    out.extend_from_slice(payload);
+    out
+}
+
+#[test]
+fn npy_object_array_is_pickle_but_numeric_npy_is_not() {
+    let pickle_body = b"\x80\x03cos\nsystem\nq\x00X\x02\x00\x00\x00id\x85R.";
+    for (version, descr) in [
+        (1, "'|O'"),
+        (2, "'|O'"),
+        (1, "'O'"),
+        (1, "[('a', '<i4'), ('b', '|O')]"),
+    ] {
+        let npy = npy_fixture(version, descr, pickle_body);
+        assert!(npy_pickle_offset(&npy).is_some(), "v{version} {descr}");
+        assert_eq!(
+            detect_from_content(Path::new("weights.npy"), &npy).map(|(ft, _)| ft),
+            Some(FileType::Pickle),
+            "v{version} {descr}"
+        );
+        // Benign convention: `.npy` carrying a validated object-dtype pickle is not a mismatch.
+        let id = crate::FileId::from_path_and_bytes(Path::new("weights.npy"), &npy);
+        assert_eq!(id.file_type(), FileType::Pickle);
+        assert!(!id.extension_mismatch());
+    }
+
+    // Numeric and Unicode NumPy arrays never invoke pickle and must stay non-Pickle.
+    for descr in ["'<f4'", "'<f8'", "'<i8'", "'|u1'", "'<U8'"] {
+        let npy = npy_fixture(1, descr, &[0u8; 16]);
+        assert!(npy_pickle_offset(&npy).is_none(), "{descr}");
+        assert_ne!(
+            detect_from_content(Path::new("tensor.npy"), &npy).map(|(ft, _)| ft),
+            Some(FileType::Pickle),
+            "{descr}"
+        );
+    }
+}
+
+#[test]
+fn protocol0_and_extensionless_executable_pickles_detected_without_text_fps() {
+    let samples: &[(&str, &[u8])] = &[
+        // Protocol 0 GLOBAL + REDUCE
+        ("payload.bin", b"cos\nsystem\n(S'id'\ntR."),
+        ("payload.txt", b"cos\nsystem\n(S'id'\ntR.\n"),
+        // Protocol 0 INST
+        ("sample", b"(S'id'\nios\nsystem\n."),
+        // Protocol 1 binary GLOBAL + REDUCE
+        (
+            "sample.dat",
+            b"cposix\nsystem\nq\x00(X\x02\x00\x00\x00idq\x01tq\x02Rq\x03.",
+        ),
+        // Extensionless Protocol 3 executable pickle
+        (
+            "dataset.bin",
+            b"\x80\x03csubprocess\ngetoutput\nX\x02\x00\x00\x00id\x85R.",
+        ),
+        // Frameless Protocol 4 executable pickle without extension (e.g. decompressed .joblib stem)
+        (
+            "model-gzip",
+            b"\x80\x04\x8c\x02os\x8c\x06system\x93\x8c\x02id\x85R.",
+        ),
+        // Headerless Protocol 4 STACK_GLOBAL + REDUCE
+        ("raw.dat", b"\x8c\x02os\x8c\x06system\x93\x8c\x02id\x85R."),
+    ];
+    for (name, bytes) in samples {
+        assert_eq!(
+            detect_from_content(Path::new(name), bytes).map(|(ft, _)| ft),
+            Some(FileType::Pickle),
+            "expected Pickle for {name}"
+        );
+    }
+
+    // Ordinary text, source code, Lisp, and pathological `(` buffers must never match.
+    let parens = vec![b'('; 1 << 16];
+    let non_pickles: &[(&str, &[u8])] = &[
+        ("script.py", b"class Foo:\n    pass\n."),
+        ("app.js", b"const x = 1;\nconsole.log(x);\n"),
+        ("notes.txt", b"continue\nbreak\n."),
+        ("expr.lisp", b"(defn foo (x) (+ x 1))\n"),
+        ("parens.txt", &parens),
+        // Benign data-only Protocol 2 dict under non-pickle name stays None.
+        ("x.bin", b"\x80\x02}q\x00(X\x01\x00\x00\x00aq\x01K\x01u."),
+    ];
+    for (name, bytes) in non_pickles {
+        assert_ne!(
+            detect_from_content(Path::new(name), bytes).map(|(ft, _)| ft),
+            Some(FileType::Pickle),
+            "false positive Pickle on {name}"
+        );
+    }
+}
+
+#[test]
+fn zlib_compressed_joblib_pickle_is_zlib_without_mismatch() {
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write;
+
+    let pkl = b"\x80\x04\x8c\x02os\x8c\x06system\x93\x8c\x02id\x85R.";
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(pkl).unwrap();
+    let zbytes = enc.finish().unwrap();
+
+    let id = crate::FileId::from_path_and_bytes(Path::new("model.joblib"), &zbytes);
+    assert_eq!(id.file_type(), FileType::Zlib);
+    assert!(!id.extension_mismatch());
+
+    // Arbitrary zlib-compressed prose must NOT be claimed as Zlib by the pickle check.
+    let mut prose_enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    prose_enc
+        .write_all(b"The quick brown fox jumps over the lazy dog.\n")
+        .unwrap();
+    let zprose = prose_enc.finish().unwrap();
+    assert_ne!(
+        detect_from_content(Path::new("notes.bin"), &zprose).map(|(ft, _)| ft),
+        Some(FileType::Zlib)
+    );
+}

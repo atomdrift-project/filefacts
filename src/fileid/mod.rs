@@ -73,7 +73,7 @@ mod zip_probe;
 
 pub use container::{ArchiveFormat, Compression, Container, container_of};
 pub use file_type::{FileType, Group};
-pub(crate) use magic::looks_like_obfuscated_rtf;
+pub(crate) use magic::{looks_like_obfuscated_rtf, npy_pickle_offset};
 pub use resolve::{declared_file_type, file_type, file_type_with};
 pub(crate) use torch::legacy_header as torch_protocol2_legacy_header;
 pub use xor_recover::{PayloadTransform, XorPayload, detect_encoded_payload};
@@ -562,6 +562,22 @@ const CONVENTIONS: &[(&str, Holds)] = &[
     // no trust.
     ("torch_legacy_pickle", |c| {
         c.content == FileType::Pickle && c.torch_model_name() && torch::legacy_header(c.sniff.data)
+    }),
+    // NumPy `.npy` arrays with an object dtype (`|O`) serialize their items
+    // as a Python pickle right after the validated `\x93NUMPY` header.
+    ("numpy_object_pickle", |c| {
+        c.content == FileType::Pickle
+            && c.name_ends_ci(".npy")
+            && magic::npy_pickle_offset(c.sniff.data).is_some()
+    }),
+    // Joblib transparently wraps pickle streams in zlib, gzip, bz2, xz, or
+    // lzma while keeping the `.joblib` suffix.
+    ("joblib_compressed_pickle", |c| {
+        c.name_ends_ci(".joblib")
+            && matches!(
+                c.content,
+                FileType::Zlib | FileType::Gz | FileType::Bz2 | FileType::Xz | FileType::Lzma
+            )
     }),
     // Modern torch.save and TorchScript keep those suffixes around a ZIP
     // carrier. Central-directory and serialization-role framing is required;

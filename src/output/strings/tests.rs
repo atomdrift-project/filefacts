@@ -84,6 +84,8 @@ fn literal_method_labels_match_serde() {
         LiteralMethod::ScptBase85,
         LiteralMethod::ScptRot13Base64,
         LiteralMethod::NibString,
+        LiteralMethod::DocumentText,
+        LiteralMethod::PickleString,
     ] {
         assert_eq!(
             serde_json::to_value(method).unwrap(),

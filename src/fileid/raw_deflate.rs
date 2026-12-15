@@ -69,6 +69,21 @@ pub(super) fn holds_zlib_program(data: &[u8]) -> bool {
     inflates_to_program_or_script(data, true)
 }
 
+/// Whether `data` is an RFC 1950 zlib stream whose output is a Python pickle
+/// or NumPy object-array pickle (such as `joblib.dump(..., compress=3)`).
+pub(super) fn holds_zlib_pickle(data: &[u8]) -> bool {
+    if !has_zlib_header(data) {
+        return false;
+    }
+    let mut head = Vec::with_capacity(HEAD);
+    let mut dec = Decompress::new(true);
+    let Ok(status) = dec.decompress_vec(data, &mut head, FlushDecompress::Finish) else {
+        return false;
+    };
+    let truncated = status != Status::StreamEnd;
+    super::magic::is_pickle_stream(&head, truncated)
+}
+
 /// Shared bounded inflation check for raw deflate (`zlib_header = false`) and
 /// RFC 1950 zlib (`zlib_header = true`).
 fn inflates_to_program_or_script(data: &[u8], zlib_header: bool) -> bool {
@@ -77,14 +92,14 @@ fn inflates_to_program_or_script(data: &[u8], zlib_header: bool) -> bool {
     let Ok(status) = dec.decompress_vec(data, &mut head, FlushDecompress::Finish) else {
         return false;
     };
-    if super::is_program(&head) {
+    let stream_end = status == Status::StreamEnd;
+    if super::is_program(&head) || super::magic::is_pickle_stream(&head, !stream_end) {
         return true;
     }
     // Headerless scripts (e.g. deflated/zlib JS/Python/PHP/PowerShell sent to
     // in-memory RPC handlers) carry no magic or shebang. Require either a
     // complete stream (`StreamEnd`) or a full `HEAD` window of clean UTF-8
     // text that `detect_known` identifies as a script or source file.
-    let stream_end = status == Status::StreamEnd;
     (stream_end || head.len() == HEAD) && looks_like_script(&head, stream_end)
 }
 
