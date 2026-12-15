@@ -202,3 +202,37 @@ fn outer_nsis_header_precedes_inner_inno_banner() {
     data.extend_from_slice(INNO_MARKER);
     assert_eq!(detect(&data, &[]), Some(("nsis", Some(516))));
 }
+
+#[test]
+fn python_bundle_detects_pyinstaller_and_ignores_windows_installers() {
+    let mut elf_inno = b"\x7fELF".to_vec();
+    elf_inno.resize(256, 0);
+    elf_inno.extend_from_slice(INNO_MARKER);
+    let mut values = Values::new();
+    emit_python_bundle(&elf_inno, &[], &mut values);
+    assert_eq!(values.get("binary.installer"), None);
+
+    let mut elf_pyi = b"\x7fELF".to_vec();
+    elf_pyi.resize(128, 0);
+    // An earlier literal copy of the cookie must not shadow the real trailing cookie.
+    elf_pyi.extend_from_slice(PYINSTALLER_COOKIE);
+    elf_pyi.extend_from_slice(&[0xff; 16]);
+    let cookie_offset = elf_pyi.len();
+    elf_pyi.extend_from_slice(PYINSTALLER_COOKIE);
+    elf_pyi.extend_from_slice(&[0; 12]);
+    elf_pyi.extend_from_slice(&306u32.to_be_bytes());
+    let mut values = Values::new();
+    emit_python_bundle(&elf_pyi, &[], &mut values);
+    assert_eq!(
+        values.get("binary.installer.kind"),
+        Some(&JsonValue::from("pyinstaller"))
+    );
+    assert_eq!(
+        values.get("binary.installer.marker_offset"),
+        Some(&JsonValue::from(cookie_offset))
+    );
+    assert_eq!(
+        values.get("binary.installer.python_version"),
+        Some(&JsonValue::from("3.6"))
+    );
+}

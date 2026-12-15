@@ -50,6 +50,29 @@ pub(crate) fn emit(data: &[u8], embedded: &[EmbeddedBinary], values: &mut Values
     let Some((kind, marker_offset)) = detect(data, embedded) else {
         return;
     };
+    emit_detected(data, kind, marker_offset, values);
+}
+
+/// Emit `binary.installer` for cross-platform self-extracting Python bundles
+/// (PyInstaller, Nuitka) carried inside an ELF or Mach-O host.
+///
+/// Windows-only installer formats (NSIS, Inno Setup, InstallShield, IExpress)
+/// are intentionally excluded here so native Unix tools that carry their
+/// signature strings (for example `innoextract` or scanners) are not
+/// misclassified as Windows installers.
+pub(crate) fn emit_python_bundle(data: &[u8], embedded: &[EmbeddedBinary], values: &mut Values) {
+    let Some((kind, marker_offset)) = detect_python_bundle(data, embedded) else {
+        return;
+    };
+    emit_detected(data, kind, marker_offset, values);
+}
+
+fn emit_detected(
+    data: &[u8],
+    kind: &'static str,
+    marker_offset: Option<usize>,
+    values: &mut Values,
+) {
     let mut obj = Map::new();
     obj.insert("kind".into(), kind.into());
     if let Some(offset) = marker_offset {
@@ -152,13 +175,8 @@ pub(crate) fn detect(
     {
         return Some(("nsis", Some(at)));
     }
-    if let Some(at) = outside(PYINSTALLER_COOKIE) {
-        return Some(("pyinstaller", Some(at)));
-    }
-    if outside(NUITKA_RUNTIME).is_some()
-        && let Some(at) = outside(NUITKA_PAYLOAD)
-    {
-        return Some(("nuitka", Some(at)));
+    if let Some(bundle) = detect_python_bundle(data, embedded) {
+        return Some(bundle);
     }
     if let Some(at) = iexpress_cabinet(data, embedded) {
         return Some(("iexpress", Some(at)));
@@ -166,9 +184,35 @@ pub(crate) fn detect(
     None
 }
 
+/// Detect cross-platform Python single-file bundles (PyInstaller and Nuitka)
+/// outside embedded child images.
+///
+/// PyInstaller appends its CArchive cookie near the end of the binary, so
+/// scanning backwards (`rfind_iter`) matches PyInstaller's own bootloader and
+/// `unpack::pyinstaller`, ignoring any earlier copy of the magic bytes.
+pub(crate) fn detect_python_bundle(
+    data: &[u8],
+    embedded: &[EmbeddedBinary],
+) -> Option<(&'static str, Option<usize>)> {
+    if let Some(at) = last_marker_outside(data, PYINSTALLER_COOKIE, embedded) {
+        return Some(("pyinstaller", Some(at)));
+    }
+    if marker_outside(data, NUITKA_RUNTIME, embedded).is_some()
+        && let Some(at) = marker_outside(data, NUITKA_PAYLOAD, embedded)
+    {
+        return Some(("nuitka", Some(at)));
+    }
+    None
+}
+
 /// The first `marker` that does not lie inside a raw embedded image.
 fn marker_outside(data: &[u8], marker: &[u8], embedded: &[EmbeddedBinary]) -> Option<usize> {
     memmem::find_iter(data, marker).find(|&offset| !inside_image(offset, embedded))
+}
+
+/// The last `marker` that does not lie inside a raw embedded image.
+fn last_marker_outside(data: &[u8], marker: &[u8], embedded: &[EmbeddedBinary]) -> Option<usize> {
+    memmem::rfind_iter(data, marker).find(|&offset| !inside_image(offset, embedded))
 }
 
 fn inside_image(offset: usize, embedded: &[EmbeddedBinary]) -> bool {

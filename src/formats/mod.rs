@@ -930,12 +930,14 @@ pub(crate) fn extract(
         let embedded = embedded::emit(bytes, signature, ctx.values, ctx.metrics);
         if file_type == FileType::Pe {
             installer::emit(bytes, &embedded, ctx.values);
+        } else if file_type == FileType::Elf {
+            installer::emit_python_bundle(bytes, &embedded, ctx.values);
         }
     }
     // A macOS program built by PyInstaller or Nuitka carries the same
     // payload markers; Mach-O hosts are not scanned for embedded images.
     if file_type == FileType::MachO {
-        installer::emit(bytes, &[], ctx.values);
+        installer::emit_python_bundle(bytes, &[], ctx.values);
     }
     // A .NET single-file bundle rides on its apphost: a PE, ELF or Mach-O.
     if matches!(file_type, FileType::Pe | FileType::Elf | FileType::MachO) {
