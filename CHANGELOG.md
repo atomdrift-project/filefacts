@@ -3,6 +3,28 @@
 All notable changes to filefacts. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 The output schema is versioned separately by `filefacts::SCHEMA_VERSION`; a bump is noted with its new value.
 
+## 3.3.0 (2026-12-16)
+
+### Features
+
+- Parse Inno Setup 5.2.5 through 7.0 headers, checking bundled strings against the installer password hash under `inno.*`.
+- Read encrypted Office headers into `office.encryption.*` and flag silent VelvetSweatshop workbooks that open without prompting.
+- Emulate Python pickle opcodes statically to recover `LiteralMethod::PickleString` literals, call arguments, and embedded code payloads.
+- Extract embedded scripts from CI YAML and MSBuild XML alongside GitHub Actions, RPMs, and pickles via `embedded_sources`.
+- Report direct syscalls and network endpoints for MIPS, RISC-V, and Linux Arm OABI `socketcall` binaries.
+- Recognize Snap packages, MDX, VB.NET, and direnv scripts, plus PyInstaller and Nuitka markers under `binary.installer`.
+- Add Windows shortcut argument and trailing-byte metrics under `lnk.*`, and scan shortcut payloads for UTF-16 strings.
+- Measure hidden Unicode tags, bidi overrides, invisible runs, and oversized text or trailing blobs inside images and media.
+- Serialize `RefKind` as dep, cmd, and url while still deserializing the older long names.
+
+### Fixes
+
+- Stop flagging normal `.so`, dylib, and libs-directory DLL extensions inside Python wheels as misplaced executables.
+- Follow Go `if` branches, inter-expression value flow, and multi-stage script payload flow without dropping assignments.
+- Treat zero-tensor GGUF files as ending at their metadata table so appended bytes report in `gguf.trailing_bytes`.
+- Tighten XOR recovery, RIFF size checks, and Markdown, Lua, KQL, MASM, and Go template detection.
+- Fix CHM, ISO boot, OCI, OOXML, Windows registry, and embedded PHP edge cases that silently dropped facts.
+
 ## 3.2.0 (2026-12-08)
 
 ### Features
