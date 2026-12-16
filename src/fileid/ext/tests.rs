@@ -19,6 +19,31 @@ fn autorun_config_carriers_are_typed() {
             "{name}"
         );
     }
+    // Extensionless AI coding-agent rules dotfiles and Cursor `.mdc` rules.
+    for name in [
+        ".cursorrules",
+        "repo/.windsurfrules",
+        ".clinerules",
+        ".roorules",
+    ] {
+        assert_eq!(
+            detect_from_path(Path::new(name)),
+            Some(FileType::Text),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        detect_from_path(Path::new(".cursor/rules/setup.mdc")),
+        Some(FileType::Markdown)
+    );
+    // direnv `.envrc` is always sourced in bash.
+    for name in [".envrc", "project/.envrc"] {
+        assert_eq!(
+            detect_from_path(Path::new(name)),
+            Some(FileType::Shell),
+            "{name}"
+        );
+    }
     // `.yarnrc.yml` keeps its YAML extension typing.
     assert_eq!(
         detect_from_path(Path::new(".yarnrc.yml")),

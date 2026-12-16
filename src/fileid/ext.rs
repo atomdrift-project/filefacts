@@ -358,6 +358,17 @@ fn detect_from_filename(path: &Path) -> Option<FileType> {
     {
         return Some(FileType::Text);
     }
+    // Extensionless AI coding-agent instruction dotfiles are loaded
+    // automatically when a repository is opened. Because `Path::extension` is
+    // `None`, short rules files (for example a two-line command directive)
+    // otherwise fell through to Unknown and matched no rules. Give them a text
+    // fallback; stronger content and binary signatures still win.
+    if [".cursorrules", ".windsurfrules", ".clinerules", ".roorules"]
+        .iter()
+        .any(|candidate| name.eq_ignore_ascii_case(candidate))
+    {
+        return Some(FileType::Text);
+    }
     // Xcode project. The name is fixed by the format -- it is always
     // `<name>.xcodeproj/project.pbxproj` -- but the extension arm below still
     // covers the file copied out of its bundle for analysis.
@@ -425,6 +436,12 @@ fn detect_from_filename(path: &Path) -> Option<FileType> {
     // fall through to Unknown and packaging traits never run. Recognize the
     // canonical name (it is always bash) so the pacman trait family applies.
     if name == "PKGBUILD" {
+        return Some(FileType::Shell);
+    }
+    // direnv sources `.envrc` in bash without requiring a shebang; short files
+    // such as `use flake` or `node .github/setup.js` carry too little shell
+    // syntax for content sniffing alone. Stronger binary signatures still win.
+    if name.eq_ignore_ascii_case(".envrc") {
         return Some(FileType::Shell);
     }
     // Arch/AUR .SRCINFO: the machine-generated, normalized mirror of PKGBUILD
@@ -729,8 +746,9 @@ fn detect_from_extension(path: &Path) -> Option<Claim> {
         "rmd" | "qmd" | "rnw" => FileType::Markdown,
         // Plain Markdown is a prose name: a document keeps it by its
         // structure, a script renamed `.md` does not.
-        // MDX is Markdown with JSX components; the same structure test applies.
-        "md" | "markdown" | "mdx" => {
+        // MDX (Markdown with JSX) and MDC (Cursor Markdown rules with YAML
+        // frontmatter) share the same document semantics.
+        "md" | "markdown" | "mdx" | "mdc" => {
             return Some(Claim {
                 strength: Strength::Document,
                 ..Claim::of(FileType::Markdown)
