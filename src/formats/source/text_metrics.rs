@@ -113,6 +113,7 @@ fn emit_line_metrics(content: &str, metrics: &mut Metrics) {
     let mut lines_with_tab_indent = 0u32;
     let mut lines_with_space_indent = 0u32;
     let mut trailing_whitespace_lines = 0u32;
+    let mut mixed_trailing_whitespace_lines = 0u32;
     let mut max_inline_whitespace_run = 0u32;
     let mut ascii_art_lines = 0u32;
 
@@ -149,6 +150,9 @@ fn emit_line_metrics(content: &str, metrics: &mut Metrics) {
 
         if !line.is_empty() && line.ends_with(|c: char| c.is_whitespace()) {
             trailing_whitespace_lines += 1;
+            if has_mixed_trailing_whitespace(line) {
+                mixed_trailing_whitespace_lines += 1;
+            }
         }
 
         let (has_tab_indent, has_space_indent, inline_ws_run) = scan_line_whitespace(line);
@@ -217,6 +221,12 @@ fn emit_line_metrics(content: &str, metrics: &mut Metrics) {
             f64::from(trailing_whitespace_lines),
         );
     }
+    if mixed_trailing_whitespace_lines > 0 {
+        metrics.insert(
+            metric!("text.mixed_trailing_whitespace_lines"),
+            f64::from(mixed_trailing_whitespace_lines),
+        );
+    }
     if max_inline_whitespace_run > 0 {
         metrics.insert(
             metric!("text.max_whitespace_run"),
@@ -235,6 +245,14 @@ fn emit_char_metrics(content: &str, metrics: &mut Metrics) {
     let mut unusual_whitespace = 0u32;
     let mut invisible_chars = 0u32;
     let mut invisible_spans = SpanBuilder::with_cap(MAX_INVISIBLE_SPANS);
+    let mut cur_invisible_run = 0u32;
+    let mut max_invisible_run = 0u32;
+    let mut bidi_override_chars = 0u32;
+    let mut bidi_spans = SpanBuilder::with_cap(MAX_INVISIBLE_SPANS);
+    let mut unicode_tag_chars = 0u32;
+    let mut unicode_tag_spans = SpanBuilder::with_cap(MAX_INVISIBLE_SPANS);
+    let mut vs_supplement_chars = 0u32;
+    let mut vs_supplement_spans = SpanBuilder::with_cap(MAX_INVISIBLE_SPANS);
     let mut current_token_bytes = 0usize;
     let mut long_token_count = 0u32;
     let mut prev_char = None;
@@ -263,11 +281,33 @@ fn emit_char_metrics(content: &str, metrics: &mut Metrics) {
             current_token_bytes += c.len_utf8();
         }
 
-        if is_invisible_char(c, is_first_char) {
-            invisible_chars = invisible_chars.saturating_add(1);
-            // Coalesce a contiguous run of invisible chars into one span (a
-            // zero-width run is a single stego payload); the cap bounds runs.
-            invisible_spans.push(byte_pos as u64, c.len_utf8() as u64);
+        // ASCII fast-path: skip all Unicode stego classification for normal
+        // ASCII bytes (99%+ of code at 100M+ files/day).
+        if !c.is_ascii() {
+            let char_len = c.len_utf8() as u64;
+            if is_bidi_override(c) {
+                bidi_override_chars = bidi_override_chars.saturating_add(1);
+                bidi_spans.push(byte_pos as u64, char_len);
+            } else if is_unicode_tag(c) {
+                unicode_tag_chars = unicode_tag_chars.saturating_add(1);
+                unicode_tag_spans.push(byte_pos as u64, char_len);
+            } else if is_vs_supplement(c) {
+                vs_supplement_chars = vs_supplement_chars.saturating_add(1);
+                vs_supplement_spans.push(byte_pos as u64, char_len);
+            }
+
+            if is_invisible_char(c, is_first_char) {
+                invisible_chars = invisible_chars.saturating_add(1);
+                cur_invisible_run = cur_invisible_run.saturating_add(1);
+                max_invisible_run = max_invisible_run.max(cur_invisible_run);
+                // Coalesce a contiguous run of invisible chars into one span (a
+                // zero-width run is a single stego payload); the cap bounds runs.
+                invisible_spans.push(byte_pos as u64, char_len);
+            } else {
+                cur_invisible_run = 0;
+            }
+        } else {
+            cur_invisible_run = 0;
         }
 
         if c.is_ascii_digit() {
@@ -326,6 +366,33 @@ fn emit_char_metrics(content: &str, metrics: &mut Metrics) {
             metric!("text.invisible_chars"),
             f64::from(invisible_chars),
             invisible_spans.into_spans(),
+        );
+    }
+    if max_invisible_run > 0 {
+        metrics.insert(
+            metric!("text.max_invisible_run"),
+            f64::from(max_invisible_run),
+        );
+    }
+    if bidi_override_chars > 0 {
+        metrics.insert_located(
+            metric!("text.bidi_override_chars"),
+            f64::from(bidi_override_chars),
+            bidi_spans.into_spans(),
+        );
+    }
+    if unicode_tag_chars > 0 {
+        metrics.insert_located(
+            metric!("text.unicode_tag_chars"),
+            f64::from(unicode_tag_chars),
+            unicode_tag_spans.into_spans(),
+        );
+    }
+    if vs_supplement_chars > 0 {
+        metrics.insert_located(
+            metric!("text.vs_supplement_chars"),
+            f64::from(vs_supplement_chars),
+            vs_supplement_spans.into_spans(),
         );
     }
     if long_token_count > 0 {
@@ -472,6 +539,48 @@ fn is_unusual_whitespace(c: char) -> bool {
     )
 }
 
+/// True when a line's trailing whitespace run has length >= 4 and mixes both
+/// ASCII spaces and tabs — the signature of SNOW / binary whitespace stego,
+/// distinct from ordinary single-kind trailing spaces left by an editor.
+fn has_mixed_trailing_whitespace(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut len = 0usize;
+    let mut has_space = false;
+    let mut has_tab = false;
+    for &b in bytes.iter().rev() {
+        match b {
+            b' ' => {
+                has_space = true;
+                len += 1;
+            }
+            b'\t' => {
+                has_tab = true;
+                len += 1;
+            }
+            _ => break,
+        }
+    }
+    len >= 4 && has_space && has_tab
+}
+
+/// Trojan Source / directional override and isolate control characters.
+#[inline]
+fn is_bidi_override(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Unicode Tags block (U+E0001..=U+E007F), used for invisible ASCII smuggling.
+#[inline]
+fn is_unicode_tag(c: char) -> bool {
+    matches!(c, '\u{E0001}'..='\u{E007F}')
+}
+
+/// Variation Selectors Supplement (U+E0100..=U+E01EF), used for byte smuggling.
+#[inline]
+fn is_vs_supplement(c: char) -> bool {
+    matches!(c, '\u{E0100}'..='\u{E01EF}')
+}
+
 fn is_invisible_char(c: char, is_first_char: bool) -> bool {
     // A leading U+FEFF is a byte-order mark, not hidden text.
     if is_first_char && c == '\u{FEFF}' {
@@ -482,10 +591,11 @@ fn is_invisible_char(c: char, is_first_char: bool) -> bool {
         '\u{FE00}'..='\u{FE0F}'
             | '\u{E0100}'..='\u{E01EF}'
             | '\u{E0001}'..='\u{E007F}'
-            | '\u{200B}'
-            | '\u{200C}'
-            | '\u{200D}'
-            | '\u{2060}'
+            | '\u{200B}'..='\u{200D}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{3164}'
             | '\u{FEFF}'
     )
 }

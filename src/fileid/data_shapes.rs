@@ -36,6 +36,10 @@ const DATA_SHAPES: &[(&str, Shape)] = &[
     // name a file for the uFiler client to fetch. Without this, a .ufile
     // stub is Unknown and its download URL is never read.
     ("ufile_descriptor", looks_like_ufile_descriptor),
+    // Hugging Face Safetensors weights carry an 8-byte little-endian header
+    // length followed by UTF-8 JSON tensor descriptors and `__metadata__`.
+    // Without this, a .safetensors model is Unknown and its metadata is unread.
+    ("safetensors_model", looks_like_safetensors),
 ];
 
 /// The name of the first shape `data` has.
@@ -214,6 +218,37 @@ fn looks_like_ufile_descriptor(data: &[u8]) -> bool {
         .unwrap_or(data)
         .windows(KEY.len())
         .any(|window| window == KEY)
+}
+
+/// A Hugging Face Safetensors weights file: an 8-byte little-endian header
+/// length `N` followed by `N` bytes of UTF-8 JSON carrying tensor descriptors
+/// (`"dtype"` + `"data_offsets"`) or `"__metadata__"`.
+fn looks_like_safetensors(data: &[u8]) -> bool {
+    const MAX_HEADER: usize = 64 * 1024 * 1024;
+    if data.len() < 16 {
+        return false;
+    }
+    let Some(header_len) = data
+        .get(..8)
+        .and_then(|b| <[u8; 8]>::try_from(b).ok())
+        .map(u64::from_le_bytes)
+        .and_then(|n| usize::try_from(n).ok())
+    else {
+        return false;
+    };
+    if !(2..=MAX_HEADER).contains(&header_len) {
+        return false;
+    }
+    let Some(header) = data.get(8..8 + header_len) else {
+        return false;
+    };
+    let trimmed = header.trim_ascii();
+    if !(trimmed.starts_with(b"{") && trimmed.ends_with(b"}")) {
+        return false;
+    }
+    let prefix = trimmed.get(..64 * 1024).unwrap_or(trimmed);
+    let has = |needle: &[u8]| prefix.windows(needle.len()).any(|w| w == needle);
+    has(b"\"__metadata__\"") || (has(b"\"dtype\"") && has(b"\"data_offsets\""))
 }
 
 #[cfg(test)]

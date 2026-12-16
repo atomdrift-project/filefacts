@@ -14,7 +14,8 @@
 //! - `jpeg.adobe_color_transform` — APP14 Adobe color-transform byte.
 //! - `jpeg.features[]` — presence flags: `exif`, `gps`, `icc`,
 //!   `iptc`, `photoshop_irb`, `xmp`, `jfif_thumbnail`,
-//!   `concatenated_jpegs`, `short_comment_length`.
+//!   `concatenated_jpegs`, `short_comment_length`,
+//!   `encoded_metadata_segment`.
 //! - `jpeg.{segment_count, app_segment_count, com_count, dqt_count,
 //!   dht_count, soi_count, maker_note_bytes}` — flat metrics.
 
@@ -142,6 +143,14 @@ pub(super) fn extract(
                 // individually would leave the entropy-coded data between
                 // restart markers unclaimed, reading as concealed space.
                 if marker == 0xFE || (0xE0..=0xEF).contains(&marker) {
+                    if body.len() >= 16_384
+                        && !state.features.contains(&"encoded_metadata_segment")
+                        && !(marker == 0xE1
+                            && memchr::memmem::find(body, b"xmpGImg:image").is_some())
+                        && carrier::max_printable_token_len(body) >= 16_384
+                    {
+                        state.flag("encoded_metadata_segment");
+                    }
                     coverage.claim_freeform(seg_start as u64, body_end as u64);
                 }
                 pos = body_end;

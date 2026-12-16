@@ -106,3 +106,37 @@ fn max_inline_whitespace_run_detects_payload_padding() {
     let m = run(&indented);
     assert_eq!(m.get("text.max_whitespace_run"), Some(1.0));
 }
+
+#[test]
+fn stego_unicode_classes_and_max_invisible_run_are_tracked_separately() {
+    // Single emoji variation selector has max_invisible_run == 1 and zero
+    // bidi/tag/vs_supplement counts.
+    let benign = "status: \u{2705}\u{FE0F} ok\n";
+    let m = run(benign);
+    assert_eq!(m.get("text.max_invisible_run"), Some(1.0));
+    assert!(m.get("text.bidi_override_chars").is_none());
+    assert!(m.get("text.unicode_tag_chars").is_none());
+    assert!(m.get("text.vs_supplement_chars").is_none());
+
+    // Trojan Source bidi override + Unicode tag payload + VS-supplement run.
+    let stego = "if \u{202E}admin\u{2069} { \u{E0061}\u{E0062}\u{E0063}\u{E0100}\u{E0101}\u{E0102}\u{E0103} }";
+    let m = run(stego);
+    assert_eq!(m.get("text.bidi_override_chars"), Some(2.0));
+    assert_eq!(m.get("text.unicode_tag_chars"), Some(3.0));
+    assert_eq!(m.get("text.vs_supplement_chars"), Some(4.0));
+    assert_eq!(m.get("text.max_invisible_run"), Some(7.0));
+}
+
+#[test]
+fn mixed_trailing_whitespace_distinguishes_snow_stego_from_sloppy_spaces() {
+    // Pure trailing spaces or pure trailing tabs are NOT mixed whitespace stego.
+    let sloppy = "let a = 1;    \nlet b = 2;\t\t\t\t\n";
+    let m = run(sloppy);
+    assert_eq!(m.get("text.trailing_whitespace_lines"), Some(2.0));
+    assert!(m.get("text.mixed_trailing_whitespace_lines").is_none());
+
+    // Interleaved trailing tabs and spaces (SNOW binary encoding) are flagged.
+    let snow = "let a = 1; \t \t\t \nlet b = 2;\t  \t \nlet c = 3; \t\n";
+    let m = run(snow);
+    assert_eq!(m.get("text.mixed_trailing_whitespace_lines"), Some(2.0));
+}

@@ -36,6 +36,7 @@ pub(super) const TEXT_SHAPES: &[(&str, Holds)] = &[
     ("llm_chat_template", llm_chat_template),
     ("ollama_blob_text", ollama_blob_text),
     ("llm_prompt_file", llm_prompt_file),
+    ("ollama_modelfile", ollama_modelfile),
 ];
 
 /// The name of the first shape `sniff` has.
@@ -141,7 +142,9 @@ fn llm_chat_template(sniff: &Sniff<'_>) -> bool {
         ]
         .iter()
         .any(|field| text::contains(head, field));
-    let jinja = text::contains(head, b"{%") && text::contains(head, b"add_generation_prompt");
+    let jinja = text::contains(head, b"{%")
+        && (text::contains(head, b"add_generation_prompt")
+            || (text::contains(head, b"messages") && text::contains(head, b"{{")));
     go || jinja
 }
 
@@ -185,6 +188,117 @@ fn llm_prompt_file(sniff: &Sniff<'_>) -> bool {
     NAMES.iter().any(|n| name.eq_ignore_ascii_case(n))
         && sniff.ext_type().is_none()
         && text::head_is_text(sniff.text())
+}
+
+/// An Ollama `Modelfile` (`FROM <model>` plus Ollama-specific directives such
+/// as `SYSTEM`, `TEMPLATE`, `PARAMETER`, `ADAPTER`, `LICENSE`, `MESSAGE`, or
+/// `REQUIRES`), saved bare as `Modelfile`, `Modelfile.<variant>`,
+/// `*.modelfile`, or under any non-code name. Without this shape, a Modelfile
+/// carrying only `FROM`, `PARAMETER`, and a `SYSTEM """..."""` prompt (with no
+/// Go `{{ .System }}` template syntax) fell through to `FileType::Unknown` and
+/// skipped every prompt-injection rule.
+fn ollama_modelfile(sniff: &Sniff<'_>) -> bool {
+    if sniff.ext_type().is_some_and(|ft| ft != FileType::Text) {
+        return false;
+    }
+    let data = sniff.text();
+    let head = data.get(..SCAN_LIMIT).unwrap_or(data);
+    if !text::head_is_text(head) {
+        return false;
+    }
+    let is_modelfile_name = sniff
+        .path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("modelfile")
+                || name
+                    .get(.."modelfile.".len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("modelfile."))
+                || name
+                    .rsplit_once('.')
+                    .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("modelfile"))
+        });
+
+    let mut has_from = false;
+    let mut has_directive = false;
+    let mut in_triple_quote = false;
+    for raw_line in head.split(|&b| b == b'\n') {
+        let line = raw_line
+            .strip_suffix(b"\r")
+            .unwrap_or(raw_line)
+            .trim_ascii();
+        if in_triple_quote {
+            if count_triple_quotes(line) % 2 == 1 {
+                in_triple_quote = false;
+            }
+            continue;
+        }
+        if line.is_empty() || line.starts_with(b"#") {
+            continue;
+        }
+        let Some((keyword, rest)) = split_ascii_word(line) else {
+            continue;
+        };
+        let rest = rest.trim_ascii();
+        if rest.is_empty() {
+            continue;
+        }
+        if count_triple_quotes(rest) % 2 == 1 {
+            in_triple_quote = true;
+        }
+        let matches_kw = |kw: &[u8]| {
+            if is_modelfile_name {
+                keyword.eq_ignore_ascii_case(kw)
+            } else {
+                keyword == kw
+            }
+        };
+        if matches_kw(b"FROM") {
+            // An Ollama `FROM` names one model reference or path
+            // (`./model.gguf`, `llama3.2`, `hf.co/user/repo`, or a quoted path),
+            // never Python `from x import y` or SQL `FROM a JOIN b`.
+            let is_single_target = !rest.iter().any(u8::is_ascii_whitespace)
+                || (rest.len() >= 2 && rest.starts_with(b"\"") && rest.ends_with(b"\""));
+            if is_single_target {
+                has_from = true;
+            }
+        } else if [
+            b"SYSTEM".as_slice(),
+            b"TEMPLATE",
+            b"PARAMETER",
+            b"ADAPTER",
+            b"LICENSE",
+            b"MESSAGE",
+            b"REQUIRES",
+        ]
+        .iter()
+        .any(|kw| matches_kw(kw))
+        {
+            has_directive = true;
+        }
+    }
+    if is_modelfile_name {
+        has_from || has_directive
+    } else {
+        has_from && has_directive
+    }
+}
+
+/// Split `line` at its first ASCII space or tab into `(keyword, rest)`.
+fn split_ascii_word(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let at = line.iter().position(|&b| b == b' ' || b == b'\t')?;
+    Some((&line[..at], &line[at + 1..]))
+}
+
+/// Count non-overlapping `"""` delimiters in `line`.
+fn count_triple_quotes(mut line: &[u8]) -> usize {
+    let mut count = 0;
+    while let Some(at) = line.windows(3).position(|w| w == b"\"\"\"") {
+        count += 1;
+        line = &line[at + 3..];
+    }
+    count
 }
 
 /// CMS REXX EXECs may be extensionless and otherwise look like comment-led

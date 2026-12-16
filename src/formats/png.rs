@@ -82,6 +82,8 @@ pub(super) fn extract(
     let mut chunks_total: usize = 0;
     let mut chunks_after_iend: usize = 0;
     let mut text_chunk_bytes: usize = 0;
+    let mut max_text_chunk_bytes: usize = 0;
+    let mut text_max_token_bytes: usize = 0;
     let mut unknown_count: usize = 0;
     let mut idat_extents: Vec<IdatExtent> = Vec::new();
     let mut iend_seen = false;
@@ -169,7 +171,15 @@ pub(super) fn extract(
             "IEND" => iend_seen = true,
             "tEXt" | "zTXt" | "iTXt" => {
                 text_chunk_bytes += length;
+                max_text_chunk_bytes = max_text_chunk_bytes.max(length);
                 if let Some((key, value)) = parse_text_chunk(ctype, body) {
+                    if value.len() >= 4096 {
+                        let tok = carrier::max_printable_token_len(value.as_bytes());
+                        text_max_token_bytes = text_max_token_bytes.max(tok);
+                        if tok >= 8192 && !features.contains(&"encoded_text_chunk") {
+                            features.push("encoded_text_chunk");
+                        }
+                    }
                     text_kv.insert(snake_case(key), JsonValue::String(value));
                 }
             }
@@ -342,6 +352,14 @@ pub(super) fn extract(
     );
     metrics.insert(metric!("png.trailing_bytes"), trailing_bytes as f64);
     metrics.insert(metric!("png.text_chunk_bytes"), text_chunk_bytes as f64);
+    metrics.insert(
+        metric!("png.max_text_chunk_bytes"),
+        max_text_chunk_bytes as f64,
+    );
+    metrics.insert(
+        metric!("png.text_max_token_bytes"),
+        text_max_token_bytes as f64,
+    );
     metrics.insert(metric!("png.unknown_chunk_count"), unknown_count as f64);
     metrics.insert(metric!("png.idat_bytes"), idat_bytes as f64);
     metrics.insert(

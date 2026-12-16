@@ -94,6 +94,23 @@ fn freeform_region_allows_text_but_not_executables() {
 }
 
 #[test]
+fn substituted_encoded_trailer_reports_encoded_text_and_token_len() {
+    let mut bytes = vec![0u8; 256];
+    bytes.extend_from_slice(b"CACHE_START:");
+    // Substituted Base64 (`!` for `A`) breaks strict base64 alphabet (>2% `!`)
+    // but still forms one unbroken printable token past the container end.
+    bytes.extend(std::iter::repeat_n(b"xK!mP!qR!vW!nB!z", 512).flatten().copied());
+    let mut c = Coverage::new("jpeg", 2);
+    c.claim(2, 256);
+    let (v, m) = run(&c, &bytes);
+    assert_eq!(
+        v.get("media.trailing_content_kind").and_then(|x| x.as_str()),
+        Some("encoded_text")
+    );
+    assert!(m.get("media.trailing_max_token_bytes").unwrap() >= 8192.0);
+}
+
+#[test]
 fn unrecognized_container_reports_content_kind() {
     let mut blob = Vec::new();
     let mut x: u32 = 0x1234_5678;
@@ -327,4 +344,68 @@ fn chained_gzip_decoys_spend_one_budget() {
     let mut budget = gzip_probe_budget(gzip.len());
     assert_eq!(classify_region_within(&gzip, &mut budget), Some("gzip"));
     assert!(budget > 0);
+}
+
+#[test]
+fn freeform_metadata_tracks_max_printable_token_for_webp_and_gif() {
+    // WebP with a 20 KiB unbroken substituted-Base64 payload inside an EXIF chunk.
+    let payload: Vec<u8> = b"xK9mP2qR7vW4nB8z!@#$"
+        .iter()
+        .copied()
+        .cycle()
+        .take(20_480)
+        .collect();
+    let mut webp = b"RIFF".to_vec();
+    let riff_size = (4 + 8 + payload.len()) as u32;
+    webp.extend_from_slice(&riff_size.to_le_bytes());
+    webp.extend_from_slice(b"WEBPEXIF");
+    webp.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    webp.extend_from_slice(&payload);
+    let cov = crate::formats::containers::riff(&webp);
+    let (_, m) = run(&cov, &webp);
+    assert_eq!(m.get("media.trailing_bytes"), Some(0.0));
+    assert!(
+        m.get("media.freeform_max_token_bytes").unwrap_or(0.0) >= 20_480.0,
+        "expected WebP EXIF freeform token >= 20480, got {:?}",
+        m.get("media.freeform_max_token_bytes")
+    );
+
+    // GIF with a 20 KiB unbroken payload split across 255-byte comment sub-blocks.
+    let mut gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+    gif.extend_from_slice(&[0x21, 0xFE]);
+    for chunk in payload.chunks(255) {
+        gif.push(chunk.len() as u8);
+        gif.extend_from_slice(chunk);
+    }
+    gif.push(0x00); // sub-block terminator
+    gif.push(0x3B); // GIF trailer
+    let cov = crate::formats::containers::gif(&gif);
+    let (_, m) = run(&cov, &gif);
+    assert_eq!(m.get("media.trailing_bytes"), Some(0.0));
+    assert!(
+        m.get("media.freeform_max_token_bytes").unwrap_or(0.0) >= 20_480.0,
+        "expected GIF comment freeform token >= 20480, got {:?}",
+        m.get("media.freeform_max_token_bytes")
+    );
+
+    // Wrapped prose in a WebP XMP chunk stays small.
+    let prose: Vec<u8> = b"normal comment line with spaces and words\n"
+        .iter()
+        .copied()
+        .cycle()
+        .take(20_480)
+        .collect();
+    let mut webp_prose = b"RIFF".to_vec();
+    let riff_size = (4 + 8 + prose.len()) as u32;
+    webp_prose.extend_from_slice(&riff_size.to_le_bytes());
+    webp_prose.extend_from_slice(b"WEBPXMP ");
+    webp_prose.extend_from_slice(&(prose.len() as u32).to_le_bytes());
+    webp_prose.extend_from_slice(&prose);
+    let cov = crate::formats::containers::riff(&webp_prose);
+    let (_, m) = run(&cov, &webp_prose);
+    assert!(
+        m.get("media.freeform_max_token_bytes").unwrap_or(9999.0) < 100.0,
+        "expected wrapped prose token < 100, got {:?}",
+        m.get("media.freeform_max_token_bytes")
+    );
 }

@@ -153,6 +153,9 @@ pub(crate) fn emit(bytes: &[u8], coverage: &Coverage, values: &mut Values, metri
     let mut stowaway_bytes: u64 = 0;
     let mut stowaway_entropy: f64 = 0.0;
     let mut trailing_content_kind = None;
+    let mut trailing_max_token_bytes: usize = 0;
+    let mut freeform_max_token_bytes: usize = 0;
+    let mut freeform_token_budget: usize = 256 * 1024;
     let mut problems = coverage.problems.clone();
     // One budget across every region: freeform claims can number one per
     // few bytes of the file.
@@ -168,7 +171,8 @@ pub(crate) fn emit(bytes: &[u8], coverage: &Coverage, values: &mut Values, metri
         }
         let kind = classify_region_within(region, &mut gzip_budget);
         if let Some(kind) = kind {
-            let expected_text = !allow_text && matches!(kind, "text" | "base64" | "high_entropy");
+            let expected_text =
+                !allow_text && matches!(kind, "text" | "base64" | "encoded_text" | "high_entropy");
             if !expected_text && !stowaway.contains(&kind) {
                 stowaway.push(kind);
             }
@@ -187,6 +191,17 @@ pub(crate) fn emit(bytes: &[u8], coverage: &Coverage, values: &mut Values, metri
         };
         if let Some(region) = bytes.get(a..b.min(bytes.len())) {
             note(region, false, false);
+            if region.len() >= 4096 && freeform_token_budget > 0 {
+                let cap = region.len().min(freeform_token_budget).min(65_536);
+                let slice = region.get(..cap).unwrap_or(region);
+                let tok = if coverage.container == Some("gif") {
+                    max_gif_subblock_printable_token_len(slice)
+                } else {
+                    max_printable_token_len(slice)
+                };
+                freeform_max_token_bytes = freeform_max_token_bytes.max(tok);
+                freeform_token_budget = freeform_token_budget.saturating_sub(slice.len());
+            }
         }
     }
 
@@ -242,6 +257,7 @@ pub(crate) fn emit(bytes: &[u8], coverage: &Coverage, values: &mut Values, metri
         };
         if let Some(region) = bytes.get(a..b.min(bytes.len())) {
             trailing_content_kind = note(region, true, true);
+            trailing_max_token_bytes = max_printable_token_len(region);
         }
         // `logical_end` is the extent accounted for by the parser. A
         // failed walk does not establish that a real trailer was reached.
@@ -293,6 +309,14 @@ pub(crate) fn emit(bytes: &[u8], coverage: &Coverage, values: &mut Values, metri
         );
     }
     metrics.insert(metric!("media.trailing_bytes"), trailing_bytes as f64);
+    metrics.insert(
+        metric!("media.trailing_max_token_bytes"),
+        trailing_max_token_bytes as f64,
+    );
+    metrics.insert(
+        metric!("media.freeform_max_token_bytes"),
+        freeform_max_token_bytes as f64,
+    );
     metrics.insert(metric!("media.gap_bytes"), gap_bytes as f64);
     metrics.insert(metric!("media.stowaway_bytes"), stowaway_bytes as f64);
     metrics.insert(metric!("media.stowaway_entropy"), stowaway_entropy);
@@ -362,6 +386,8 @@ pub(crate) fn classify_region_within(region: &[u8], gzip_budget: &mut u64) -> Op
     if printable_ratio(region) > 0.90 {
         return Some(if classify::is_base64_region(region) {
             "base64"
+        } else if max_printable_token_len(region) >= 4096 {
+            "encoded_text"
         } else {
             "text"
         });
@@ -464,6 +490,66 @@ pub(crate) fn printable_ratio(bytes: &[u8]) -> f64 {
         .filter(|&&b| (0x20..0x7f).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r'))
         .count();
     n as f64 / bytes.len() as f64
+}
+
+/// Longest unbroken run of printable non-whitespace ASCII (`0x21..=0x7E`)
+/// within the first 64 KiB of `bytes`. Single linear pass, O(1) memory:
+/// ordinary prose and XML break every few dozen bytes, whereas Base64,
+/// substituted Base64, hex, or ASCII-encoded payloads run for kilobytes.
+pub(crate) fn max_printable_token_len(bytes: &[u8]) -> usize {
+    const SAMPLE_CAP: usize = 65_536;
+    let mut best = 0usize;
+    let mut cur = 0usize;
+    for &b in bytes.get(..bytes.len().min(SAMPLE_CAP)).unwrap_or(bytes) {
+        if (0x21..=0x7e).contains(&b) {
+            cur += 1;
+            if cur > best {
+                best = cur;
+            }
+        } else {
+            cur = 0;
+        }
+    }
+    best
+}
+
+/// Like [`max_printable_token_len`], but walks GIF extension sub-blocks
+/// (`[len][len bytes]... [0x00]`) so a payload split across 255-byte
+/// sub-blocks is measured as one continuous token without allocating.
+pub(crate) fn max_gif_subblock_printable_token_len(region: &[u8]) -> usize {
+    const SAMPLE_CAP: usize = 65_536;
+    let mut best = 0usize;
+    let mut cur = 0usize;
+    let mut pos = 0usize;
+    let mut scanned = 0usize;
+    while let Some(&len_byte) = region.get(pos) {
+        if len_byte == 0 {
+            break;
+        }
+        let len = usize::from(len_byte);
+        let start = pos + 1;
+        let end = start.saturating_add(len).min(region.len());
+        let block = region.get(start..end).unwrap_or_default();
+        for &b in block {
+            if scanned >= SAMPLE_CAP {
+                return best;
+            }
+            scanned += 1;
+            if (0x21..=0x7e).contains(&b) {
+                cur += 1;
+                if cur > best {
+                    best = cur;
+                }
+            } else {
+                cur = 0;
+            }
+        }
+        pos = end;
+        if pos >= region.len() {
+            break;
+        }
+    }
+    best
 }
 
 /// Leading ASCII whitespace. A container begins with its signature; a payload

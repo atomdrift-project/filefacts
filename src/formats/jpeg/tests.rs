@@ -327,3 +327,61 @@ fn detects_photoshop_irb_with_iptc() {
     assert!(names.contains(&"photoshop_irb"));
     assert!(names.contains(&"iptc"));
 }
+
+#[test]
+fn oversized_encoded_metadata_segment_is_flagged_without_affecting_wrapped_text() {
+    let payload: Vec<u8> = b"xK9mP2qR7vW4nB8z!@#$"
+        .iter()
+        .copied()
+        .cycle()
+        .take(20_480)
+        .collect();
+
+    // Unbroken 20 KiB blob inside COM (0xFE) and custom APP12 (0xEC) both flag.
+    for marker in [0xFEu8, 0xECu8] {
+        let jpeg = build_jpeg(&[(marker, payload.clone())]);
+        let (v, m) = run(&jpeg);
+        assert_eq!(m.get("jpeg.trailing_bytes"), Some(0.0));
+        assert!(
+            m.get("media.freeform_max_token_bytes").unwrap_or(0.0) >= 20_480.0,
+            "marker {marker:#x}: expected freeform_max_token_bytes >= 20480"
+        );
+        let feats = v.get("jpeg.features").and_then(|x| x.as_array()).unwrap();
+        let names: Vec<&str> = feats.iter().filter_map(|x| x.as_str()).collect();
+        assert!(
+            names.contains(&"encoded_metadata_segment"),
+            "marker {marker:#x}: expected encoded_metadata_segment in {names:?}"
+        );
+    }
+
+    // Wrapped prose comment of the same size must NOT flag.
+    let prose: Vec<u8> = b"ordinary comment text with spaces between words\n"
+        .iter()
+        .copied()
+        .cycle()
+        .take(20_480)
+        .collect();
+    let jpeg_prose = build_jpeg(&[(0xFE, prose)]);
+    let (v, m) = run(&jpeg_prose);
+    assert!(m.get("media.freeform_max_token_bytes").unwrap_or(9999.0) < 100.0);
+    let feats: Vec<&str> = v
+        .get("jpeg.features")
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    assert!(!feats.contains(&"encoded_metadata_segment"));
+
+    // XMP packet carrying an embedded thumbnail (<xmpGImg:image>) must NOT flag.
+    let mut xmp = b"http://ns.adobe.com/xap/1.0/\0<xmpGImg:image>".to_vec();
+    xmp.extend_from_slice(&payload);
+    xmp.extend_from_slice(b"</xmpGImg:image>");
+    let jpeg_xmp = build_jpeg(&[(0xE1, xmp)]);
+    let (v, _) = run(&jpeg_xmp);
+    let feats: Vec<&str> = v
+        .get("jpeg.features")
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    assert!(feats.contains(&"xmp"));
+    assert!(!feats.contains(&"encoded_metadata_segment"));
+}

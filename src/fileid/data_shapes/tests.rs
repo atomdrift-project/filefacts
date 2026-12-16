@@ -160,3 +160,22 @@ fn ufile_descriptor_needs_header_map_and_id_key() {
     let without_id: Vec<u8> = bytes[..bytes.len() - 13].to_vec();
     assert!(!looks_like_ufile_descriptor(&without_id));
 }
+
+#[test]
+fn safetensors_model_header_is_identified_as_data() {
+    let header =
+        br#"{"__metadata__":{"format":"pt"},"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend_from_slice(header);
+    bytes.extend_from_slice(&[0u8; 4]);
+    assert!(looks_like_safetensors(&bytes));
+    assert_eq!(
+        detect(Path::new("model.safetensors"), &bytes).map(|d| d.file_type),
+        Some(FileType::Data)
+    );
+    // Truncated or non-JSON header is rejected.
+    assert!(!looks_like_safetensors(&bytes[..20]));
+    let mut bad = bytes.clone();
+    bad[8] = b'[';
+    assert!(!looks_like_safetensors(&bad));
+}
