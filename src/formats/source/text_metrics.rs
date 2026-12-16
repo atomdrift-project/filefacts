@@ -283,7 +283,9 @@ fn emit_char_metrics(content: &str, metrics: &mut Metrics) {
 
         // ASCII fast-path: skip all Unicode stego classification for normal
         // ASCII bytes (99%+ of code at 100M+ files/day).
-        if !c.is_ascii() {
+        if c.is_ascii() {
+            cur_invisible_run = 0;
+        } else {
             let char_len = c.len_utf8() as u64;
             if is_bidi_override(c) {
                 bidi_override_chars = bidi_override_chars.saturating_add(1);
@@ -306,8 +308,6 @@ fn emit_char_metrics(content: &str, metrics: &mut Metrics) {
             } else {
                 cur_invisible_run = 0;
             }
-        } else {
-            cur_invisible_run = 0;
         }
 
         if c.is_ascii_digit() {

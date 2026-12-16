@@ -535,7 +535,11 @@ fn iend_trailer_offsets_are_bounded_but_all_records_count() {
 #[test]
 fn oversized_encoded_text_chunk_is_flagged_without_affecting_wrapped_text() {
     let mut payload = b"Comment\0".to_vec();
-    payload.extend(std::iter::repeat_n(b"xK9mP2qR7vW4nB8z", 640).flatten().copied());
+    payload.extend(
+        std::iter::repeat_n(b"xK9mP2qR7vW4nB8z", 640)
+            .flatten()
+            .copied(),
+    );
     let png = build_png(&[(b"tEXt", &payload), (b"IEND", &[])]);
     let (values, metrics) = run(&png);
     assert_eq!(metrics.get("png.trailing_bytes"), Some(0.0));
@@ -552,7 +556,11 @@ fn oversized_encoded_text_chunk_is_flagged_without_affecting_wrapped_text() {
 
     // Wrapped prose / XML metadata of the same size must not trip encoded_text_chunk.
     let mut prose = b"Description\0".to_vec();
-    prose.extend(std::iter::repeat_n(b"Ordinary image metadata line with spaces.\n", 300).flatten().copied());
+    prose.extend(
+        std::iter::repeat_n(b"Ordinary image metadata line with spaces.\n", 300)
+            .flatten()
+            .copied(),
+    );
     let benign = build_png(&[(b"tEXt", &prose), (b"IEND", &[])]);
     let (v2, m2) = run(&benign);
     assert!(m2.get("png.text_max_token_bytes").unwrap() < 64.0);

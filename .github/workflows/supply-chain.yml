@@ -1,0 +1,29 @@
+# Supply-chain review: judges what this change does that the code before it
+# didn't — in the source, changed dependencies, and what the source builds into.
+# Added by https://install.atomdrift.org/action.sh
+#
+# Source and dependencies are audited first (before any PR code runs), then the
+# build runs with read-only permissions and its output is compared against the
+# cached base build. Need custom setup-* steps or caches? See
+# https://github.com/atomdrift-project/isomer-action/blob/v0.6.0/examples/build-comparison.yml
+name: supply-chain
+
+on:
+  pull_request:
+  push:
+    branches: [main]   # seeds the baseline artifact cache for pull requests
+
+permissions:
+  contents: read
+  pull-requests: write    # sticky comment      (optional)
+  security-events: write  # inline annotations  (optional)
+
+jobs:
+  isomer:
+    uses: atomdrift-project/isomer-action/.github/workflows/build-compare.yml@v0.6.0
+    with:
+      build: |
+        cargo build --release --locked
+        mkdir -p dist
+        find target/release -maxdepth 1 -type f -perm -u+x -exec cp {} dist/ \;
+      artifacts: dist

@@ -288,7 +288,7 @@ fn ollama_modelfile(sniff: &Sniff<'_>) -> bool {
 /// Split `line` at its first ASCII space or tab into `(keyword, rest)`.
 fn split_ascii_word(line: &[u8]) -> Option<(&[u8], &[u8])> {
     let at = line.iter().position(|&b| b == b' ' || b == b'\t')?;
-    Some((&line[..at], &line[at + 1..]))
+    Some((line.get(..at)?, line.get(at + 1..)?))
 }
 
 /// Count non-overlapping `"""` delimiters in `line`.
@@ -296,7 +296,7 @@ fn count_triple_quotes(mut line: &[u8]) -> usize {
     let mut count = 0;
     while let Some(at) = line.windows(3).position(|w| w == b"\"\"\"") {
         count += 1;
-        line = &line[at + 3..];
+        line = line.get(at + 3..).unwrap_or_default();
     }
     count
 }

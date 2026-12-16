@@ -99,12 +99,17 @@ fn substituted_encoded_trailer_reports_encoded_text_and_token_len() {
     bytes.extend_from_slice(b"CACHE_START:");
     // Substituted Base64 (`!` for `A`) breaks strict base64 alphabet (>2% `!`)
     // but still forms one unbroken printable token past the container end.
-    bytes.extend(std::iter::repeat_n(b"xK!mP!qR!vW!nB!z", 512).flatten().copied());
+    bytes.extend(
+        std::iter::repeat_n(b"xK!mP!qR!vW!nB!z", 512)
+            .flatten()
+            .copied(),
+    );
     let mut c = Coverage::new("jpeg", 2);
     c.claim(2, 256);
     let (v, m) = run(&c, &bytes);
     assert_eq!(
-        v.get("media.trailing_content_kind").and_then(|x| x.as_str()),
+        v.get("media.trailing_content_kind")
+            .and_then(|x| x.as_str()),
         Some("encoded_text")
     );
     assert!(m.get("media.trailing_max_token_bytes").unwrap() >= 8192.0);

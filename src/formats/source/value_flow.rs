@@ -104,7 +104,11 @@ impl Builder<'_> {
                 bindings.insert(self.text(node).to_string(), value);
             } else if matches!(
                 node.kind(),
-                "expression_list" | "variable_list" | "pattern_list" | "tuple_pattern"
+                "expression_list"
+                    | "variable_list"
+                    | "pattern_list"
+                    | "tuple_pattern"
+                    | "as_pattern_target"
             ) {
                 // Reversed so names bind left to right, as the recursive
                 // walk did: a repeated name keeps its last binding.
@@ -230,6 +234,14 @@ impl Builder<'_> {
         {
             self.bind(names, 0, bindings);
             return 0;
+        }
+        if self.config.lang == Lang::Python && node.kind() == "as_pattern" {
+            let mut children = named_children(node);
+            if let (Some(expr), Some(alias)) = (children.next(), children.next()) {
+                let value_id = self.eval(expr, bindings, returns, depth + 1);
+                self.bind(alias, value_id, bindings);
+                return value_id;
+            }
         }
         // Some grammars name the `+=` form directly; others reuse the plain
         // assignment kind and hang the operator off it. Each kind is named
@@ -530,6 +542,47 @@ impl Builder<'_> {
                 bindings.insert(name, id);
             }
             bindings.restore(shadowed);
+            return self.add(FlowKind::Merge, node, values);
+        }
+        if node.kind() == "try_statement" {
+            // Treat `try` and its `except`/`catch`/`else` handlers as branches
+            // so a fallback assignment in an error handler does not overwrite
+            // the primary value produced in the `try` body. `finally` runs
+            // afterward on the merged bindings.
+            let mut merged: BTreeMap<String, usize> = BTreeMap::new();
+            let mut values = Vec::new();
+            let mut finally_clause = None;
+            for child in named_children(node) {
+                if matches!(child.kind(), "finally_clause" | "finalizer") {
+                    finally_clause = Some(child);
+                    continue;
+                }
+                let mut local = Bindings::under(bindings);
+                values.push(self.eval(child, &mut local, returns, depth + 1));
+                let names: BTreeSet<&String> = local.names().chain(merged.keys()).collect();
+                let mut changes = Vec::new();
+                for name in names {
+                    let Some(id) = local.get(name) else {
+                        continue;
+                    };
+                    let previous = merged.get(name).copied().or_else(|| bindings.get(name));
+                    if let Some(previous) = previous {
+                        if previous != id {
+                            let merge = self.add(FlowKind::Merge, child, vec![previous, id]);
+                            changes.push((name.clone(), merge));
+                        }
+                    } else {
+                        changes.push((name.clone(), id));
+                    }
+                }
+                merged.extend(changes);
+            }
+            for (name, id) in merged {
+                bindings.insert(name, id);
+            }
+            if let Some(clause) = finally_clause {
+                values.push(self.eval(clause, bindings, returns, depth + 1));
+            }
             return self.add(FlowKind::Merge, node, values);
         }
         let sequential = matches!(

@@ -910,3 +910,79 @@ fn member_reads_name_their_path_and_keep_their_object() {
             .any(|o| flow.values[o.value].target.as_deref() == Some("lookup"))
     );
 }
+
+#[test]
+fn python_with_and_except_as_patterns_bind_their_receiver_flow() {
+    let source = "\
+import urllib.request, urllib.error
+def fetch(url):
+    try:
+        with urllib.request.urlopen(url) as resp:
+            body = resp.read()
+    except urllib.error.HTTPError as err:
+        body = err.read()
+    exec(body.decode('utf-8'))
+";
+    let flow = graph("loader.py", source);
+    let read_resp = flow
+        .values
+        .iter()
+        .find(|v| v.target.as_deref() == Some("resp.read"))
+        .expect("resp.read call");
+    let resp_recv = &flow.values[read_resp.receiver.expect("resp receiver")];
+    assert_eq!(
+        resp_recv.target.as_deref(),
+        Some("urllib.request.urlopen"),
+        "with-statement alias must inherit urlopen flow"
+    );
+
+    let read_err = flow
+        .values
+        .iter()
+        .find(|v| v.target.as_deref() == Some("err.read"))
+        .expect("err.read call");
+    let err_recv = &flow.values[read_err.receiver.expect("err receiver")];
+    assert_eq!(
+        err_recv.target.as_deref(),
+        Some("urllib.error.HTTPError"),
+        "except alias must inherit exception type flow"
+    );
+
+    let exec_call = flow
+        .values
+        .iter()
+        .find(|v| v.target.as_deref() == Some("exec"))
+        .expect("exec call");
+    let models = [
+        FlowTransfer {
+            call: "resp.read".into(),
+            receiver: true,
+            arguments: Vec::new(),
+        },
+        FlowTransfer {
+            call: "err.read".into(),
+            receiver: true,
+            arguments: Vec::new(),
+        },
+        FlowTransfer {
+            call: "body.decode".into(),
+            receiver: true,
+            arguments: Vec::new(),
+        },
+    ];
+    let origins = flow.origins(exec_call.inputs[0], &models, 1000);
+    assert!(
+        origins
+            .values
+            .iter()
+            .any(|o| flow.values[o.value].target.as_deref() == Some("urllib.request.urlopen")),
+        "urlopen must reach exec() through with-as resp.read().decode(): {flow:?}"
+    );
+    assert!(
+        origins
+            .values
+            .iter()
+            .any(|o| flow.values[o.value].target.as_deref() == Some("urllib.error.HTTPError")),
+        "except-branch err.read() must also reach exec() via try/except merge: {flow:?}"
+    );
+}
