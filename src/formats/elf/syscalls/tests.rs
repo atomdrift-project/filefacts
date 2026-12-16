@@ -267,3 +267,12 @@ fn socketcall_reports_only_input_sockaddrs() {
     assert_eq!(endpoints[0]["via"], "socketcall");
     assert_eq!(metrics.get("elf.direct_syscall_count"), Some(3.0));
 }
+
+#[test]
+fn arch_labels_include_riscv_and_mips() {
+    assert_eq!(arch_label(binform::Arch::RiscV64), Some("riscv64"));
+    assert_eq!(arch_label(binform::Arch::RiscV32), Some("riscv32"));
+    assert_eq!(arch_label(binform::Arch::Mips), Some("mips"));
+    assert_eq!(arch_label(binform::Arch::MipsEl), Some("mips"));
+    assert_eq!(arch_label(binform::Arch::Mips64El), Some("mips64"));
+}

@@ -108,6 +108,16 @@ fn arch_label(arch: binform::Arch) -> Option<&'static str> {
         binform::Arch::X86 => "x86",
         binform::Arch::Arm64 => "aarch64",
         binform::Arch::Arm => "arm",
+        binform::Arch::RiscV64 => "riscv64",
+        binform::Arch::RiscV32 => "riscv32",
+        binform::Arch::Mips
+        | binform::Arch::MipsEl
+        | binform::Arch::MipsR6
+        | binform::Arch::MipsR6El => "mips",
+        binform::Arch::Mips64
+        | binform::Arch::Mips64El
+        | binform::Arch::Mips64R6
+        | binform::Arch::Mips64R6El => "mips64",
         _ => return None,
     })
 }

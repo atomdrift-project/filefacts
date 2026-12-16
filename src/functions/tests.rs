@@ -73,34 +73,82 @@ fn sized(entry: u64, size: u64) -> binform::Function {
     function
 }
 
-/// Every small function holding a connect site is a wrapper, overlapping
-/// ones included; a function ending at the site, or one too large to be a
-/// wrapper, is not.
-#[test]
-fn connect_wrappers_are_the_small_functions_holding_the_site() {
-    let recovery = recovery(vec![
-        sized(0x1000, 0x1000),
-        sized(0x1608, 0x200),
-        sized(0x1700, 0x200),
-        sized(0x1800, 0x40),
-        sized(0x1810, 0x10),
-    ]);
-    assert_eq!(
-        connect_wrappers(&recovery, [0x1808]),
-        HashSet::from([0x1700, 0x1800])
-    );
-    assert!(connect_wrappers(&recovery, []).is_empty());
+/// Build a minimal static x86-64 ELF64 containing `code` at VA `0x400100`.
+fn mini_x64_elf(code: &[u8]) -> Vec<u8> {
+    let ehdr_sz = 64usize;
+    let phdr_sz = 56usize;
+    let text_off = 0x100usize;
+    let base = 0x400000u64;
+    let mut buf = vec![0u8; text_off + code.len()];
+    buf[text_off..text_off + code.len()].copy_from_slice(code);
+    let end = buf.len() as u64;
+    // ELF64 header (ET_EXEC=2, EM_X86_64=62)
+    buf[0..16].copy_from_slice(b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+    buf[16..18].copy_from_slice(&2u16.to_le_bytes());
+    buf[18..20].copy_from_slice(&62u16.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[24..32].copy_from_slice(&(base + text_off as u64).to_le_bytes());
+    buf[32..40].copy_from_slice(&(ehdr_sz as u64).to_le_bytes());
+    buf[52..54].copy_from_slice(&(ehdr_sz as u16).to_le_bytes());
+    buf[54..56].copy_from_slice(&(phdr_sz as u16).to_le_bytes());
+    buf[56..58].copy_from_slice(&1u16.to_le_bytes());
+    // Single PT_LOAD RWX segment
+    let p = ehdr_sz;
+    buf[p..p + 4].copy_from_slice(&1u32.to_le_bytes());
+    buf[p + 4..p + 8].copy_from_slice(&7u32.to_le_bytes());
+    buf[p + 16..p + 24].copy_from_slice(&base.to_le_bytes());
+    buf[p + 24..p + 32].copy_from_slice(&base.to_le_bytes());
+    buf[p + 32..p + 40].copy_from_slice(&end.to_le_bytes());
+    buf[p + 40..p + 48].copy_from_slice(&end.to_le_bytes());
+    buf[p + 48..p + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+    buf
 }
 
-/// A connect site is matched against the functions that could hold it, not
-/// against every function: a quarter-million sites in a quarter-million
-/// functions is a few million steps, not sixty billion.
+/// Static variadic `syscall(nr, a0, ...)` trampoline (`mov eax, edi; mov rdi, rsi; syscall; ret`)
+/// and static thin fixed wrapper (`mov eax, 9; syscall; ret`) both propagate the
+/// caller's constant syscall number and arguments into `SyscallFact`.
 #[test]
-fn connect_wrappers_scale_with_the_sites() {
-    const N: u64 = 1 << 18;
-    let recovery = recovery((0..N).map(|i| sized(i * 16, 16)).collect());
-    let sites = (0..N).map(|i| i * 16 + 4);
-    assert_eq!(connect_wrappers(&recovery, sites).len(), 1 << 18);
+fn static_variadic_and_fixed_syscall_wrappers_propagate_caller_args() {
+    // 0x00: main:
+    //   edi = 321 (bpf), esi = 5 (BPF_PROG_LOAD); call +0x20 (trampoline at 0x30)
+    //   edx = 7 (PROT_RWX), r10d = 0x22 (MAP_ANON|MAP_PRIVATE); call +0x21 (mmap wrapper at 0x40)
+    //   ret
+    let mut code = vec![0x90u8; 0x50];
+    let main_bytes: &[u8] = &[
+        0xbf, 0x41, 0x01, 0x00, 0x00, // 0x00: mov edi, 321
+        0xbe, 0x05, 0x00, 0x00, 0x00, // 0x05: mov esi, 5
+        0xe8, 0x21, 0x00, 0x00, 0x00, // 0x0a: call 0x30
+        0xba, 0x07, 0x00, 0x00, 0x00, // 0x0f: mov edx, 7 (C arg2 = prot)
+        0xb9, 0x22, 0x00, 0x00, 0x00, // 0x14: mov ecx, 0x22 (C arg3 = flags)
+        0xe8, 0x22, 0x00, 0x00, 0x00, // 0x19: call 0x40
+        0xc3, // 0x1e: ret
+    ];
+    code[0x00..main_bytes.len()].copy_from_slice(main_bytes);
+    // 0x30: variadic syscall trampoline: mov eax, edi; mov rdi, rsi; syscall; ret
+    let tramp: &[u8] = &[0x89, 0xf8, 0x48, 0x89, 0xf7, 0x0f, 0x05, 0xc3];
+    code[0x30..0x30 + tramp.len()].copy_from_slice(tramp);
+    // 0x40: fixed thin mmap wrapper: mov eax, 9; syscall; ret
+    let mmap_wrap: &[u8] = &[0xb8, 0x09, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xc3];
+    code[0x40..0x40 + mmap_wrap.len()].copy_from_slice(mmap_wrap);
+
+    let elf = mini_x64_elf(&code);
+    let bin = binform::parse(&elf).expect("parse synthetic elf");
+    let native = recover(Some(&bin)).expect("recover native");
+
+    let bpf = native
+        .syscalls
+        .iter()
+        .find(|f| f.name == Some("bpf") && f.via == Some("syscall"))
+        .expect("variadic bpf syscall recovered");
+    assert_eq!(bpf.args.first(), Some(&binform::Value::Int(5)));
+
+    let mmap = native
+        .syscalls
+        .iter()
+        .find(|f| f.name == Some("mmap") && f.via == Some("wrapper"))
+        .expect("thin mmap wrapper recovered with caller args");
+    assert_eq!(mmap.args.get(2), Some(&binform::Value::Int(7)));
+    assert_eq!(mmap.args.get(3), Some(&binform::Value::Int(0x22)));
 }
 
 /// Extents that run on through shared tails sum to many times the code;

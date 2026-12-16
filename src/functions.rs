@@ -17,7 +17,7 @@ use crate::output::Metrics;
 /// The disk-cache key's part for function recovery. Bump it whenever the
 /// binform commit in Cargo.lock, or what filefacts takes from it, changes:
 /// either changes what a cached extraction holds.
-pub(crate) const POLICY: &str = "binform=v11";
+pub(crate) const POLICY: &str = "binform=v12";
 
 /// Recovered functions, and names for the call targets that are no
 /// recovered function (an import's slot or stub).
@@ -107,22 +107,13 @@ pub(crate) fn recover(image: Option<&binform::Binary<'_>>) -> Option<Native> {
 fn syscall_facts(image: &binform::Binary<'_>, recovery: &binform::Recovery) -> Vec<SyscallFact> {
     use binform::{Target, Value};
     let calls = binform::calls(image, &walkable(recovery));
-    // Statically linked binaries reach `connect` through a thin libc wrapper
-    // (`mov eax, 42; syscall`), so the sockaddr the program built is at the
-    // *caller's* `call`, not at the syscall. Find those wrapper functions —
-    // small ones that issue the connect syscall — so a call to one projects as
-    // a connect with the caller's arguments, the same as a direct one.
+    // Statically linked binaries reach syscalls either through thin fixed-number
+    // wrappers (`mov eax, 42; syscall`) or through a variadic trampoline
+    // (`syscall(nr, a0, ...)`, Go `Syscall6`), where the arguments (sockaddr,
+    // PROT_RWX, O_TMPFILE, BPF_PROG_LOAD, ...) live at the *caller's* `call`.
     let connect = image.syscall_number("connect");
-    let wrappers = match connect {
-        Some(connect) => connect_wrappers(
-            recovery,
-            calls
-                .iter()
-                .filter(|call| call.target == Target::Syscall(Some(connect)))
-                .map(|call| call.addr),
-        ),
-        None => HashSet::new(),
-    };
+    let fixed_wrappers = fixed_syscall_wrappers(recovery, &calls, connect);
+    let variadic_wrappers = variadic_syscall_wrappers(recovery, &calls);
     let mut facts = Vec::new();
     for call in calls {
         let import = |index: usize| image.imports().get(index).map(|i| i.name.as_str());
@@ -134,14 +125,27 @@ fn syscall_facts(image: &binform::Binary<'_>, recovery: &binform::Recovery) -> V
                 Some("socketcall"),
                 call.args,
             ),
-            // A direct call to the connect wrapper: the socket syscall it
-            // issues, with the caller's arguments (the sockaddr among them).
-            Target::Addr(to) if wrappers.contains(&to) => (
-                connect.unwrap_or_default(),
-                Some("connect"),
-                Some("wrapper"),
-                call.args,
-            ),
+            // A direct call to a thin fixed-syscall wrapper (project with the
+            // caller's arguments: sockaddr, flags, etc.) or a static variadic
+            // `syscall(nr, a0, ...)` / Go `Syscall6` trampoline whose first
+            // argument is a constant valid Linux syscall number for this arch.
+            Target::Addr(to) => {
+                if let Some(&number) = fixed_wrappers.get(&to) {
+                    (number, image.syscall(number), Some("wrapper"), call.args)
+                } else if variadic_wrappers.contains(&to) {
+                    let Some(Value::Int(number)) = call.args.first() else {
+                        continue;
+                    };
+                    let number = *number;
+                    let Some(name) = image.syscall(number) else {
+                        continue;
+                    };
+                    let args = call.args.into_iter().skip(1).collect();
+                    (number, Some(name), Some("syscall"), args)
+                } else {
+                    continue;
+                }
+            }
             // A libc `syscall(number, a0, a1, …)` call: the number is the
             // first C argument, the rest are the syscall's arguments.
             Target::Import(index) if import(index) == Some("syscall") => {
@@ -214,30 +218,104 @@ fn walkable(recovery: &binform::Recovery) -> Cow<'_, binform::Recovery> {
     Cow::Owned(clipped)
 }
 
-/// The entries of functions that are thin `connect` syscall wrappers: small
-/// functions holding one of the connect syscall `sites`. A direct call to one
-/// is a connect call carrying the caller's arguments. The size bound keeps a
-/// large function that merely contains a connect from claiming all its
-/// callers.
-fn connect_wrappers(
+/// Map thin fixed-syscall wrapper entries to the syscall number they issue.
+/// `connect` keeps its 512-byte budget (for glibc's cancellation path); other
+/// thin wrappers require `size <= 192` and no outgoing calls so ordinary helper
+/// functions never claim unrelated callers.
+fn fixed_syscall_wrappers(
     recovery: &binform::Recovery,
-    sites: impl IntoIterator<Item = u64>,
-) -> HashSet<u64> {
-    /// A libc syscall wrapper is a handful of instructions; glibc's `connect`
-    /// is ~150 bytes with its cancellation path.
-    const MAX_WRAPPER_SIZE: u64 = 512;
-    let functions = &recovery.functions;
-    let mut wrappers = HashSet::new();
-    for site in sites {
-        // The connect syscall sits inside its wrapper, which starts less
-        // than `MAX_WRAPPER_SIZE` bytes before it; functions are in entry
-        // order, so only those entries are candidates.
-        let first = functions.partition_point(|f| f.entry.saturating_add(MAX_WRAPPER_SIZE) <= site);
-        let last = functions.partition_point(|f| f.entry <= site);
-        for function in functions.get(first..last).unwrap_or_default() {
-            if function.size <= MAX_WRAPPER_SIZE && site - function.entry < function.size {
-                wrappers.insert(function.entry);
+    calls: &[binform::Call],
+    connect: Option<u64>,
+) -> HashMap<u64, u64> {
+    use binform::Target;
+    const MAX_CONNECT_WRAPPER_SIZE: u64 = 512;
+    const MAX_LEAF_WRAPPER_SIZE: u64 = 192;
+
+    let mut wrappers = HashMap::new();
+    for function in &recovery.functions {
+        if function.size == 0 || function.size > MAX_CONNECT_WRAPPER_SIZE {
+            continue;
+        }
+        let end = function.entry.saturating_add(function.size);
+        let first = calls.partition_point(|c| c.addr < function.entry);
+        let last = calls.partition_point(|c| c.addr < end);
+        let Some(fn_calls) = calls.get(first..last) else {
+            continue;
+        };
+        let mut nr: Option<u64> = None;
+        let mut ambiguous = false;
+        let mut has_call = false;
+        for call in fn_calls {
+            match call.target {
+                Target::Syscall(Some(n)) => match nr {
+                    None => nr = Some(n),
+                    Some(prev) if prev == n => {}
+                    Some(_) => {
+                        ambiguous = true;
+                        break;
+                    }
+                },
+                Target::Syscall(None) => {
+                    ambiguous = true;
+                    break;
+                }
+                Target::Addr(_) | Target::Import(_) | Target::Unknown => has_call = true,
+                _ => {}
             }
+        }
+        let Some(number) = nr else {
+            continue;
+        };
+        if ambiguous {
+            continue;
+        }
+        let is_connect = connect == Some(number);
+        if is_connect || (function.size <= MAX_LEAF_WRAPPER_SIZE && !has_call) {
+            wrappers.insert(function.entry, number);
+        }
+    }
+    wrappers
+}
+
+/// Find small leaf/tail-jump variadic syscall trampolines (`syscall(nr, ...)`,
+/// Go `runtime/internal/syscall.Syscall6`): `size <= 192`, contains at least
+/// one `Target::Syscall(None)` (number comes from a parameter register), no
+/// fixed-number syscalls, and no outgoing calls.
+fn variadic_syscall_wrappers(
+    recovery: &binform::Recovery,
+    calls: &[binform::Call],
+) -> HashSet<u64> {
+    use binform::Target;
+    const MAX_TRAMPOLINE_SIZE: u64 = 192;
+
+    let mut wrappers = HashSet::new();
+    for function in &recovery.functions {
+        if function.size == 0 || function.size > MAX_TRAMPOLINE_SIZE {
+            continue;
+        }
+        let end = function.entry.saturating_add(function.size);
+        let first = calls.partition_point(|c| c.addr < function.entry);
+        let last = calls.partition_point(|c| c.addr < end);
+        let Some(fn_calls) = calls.get(first..last) else {
+            continue;
+        };
+        let mut has_unknown_syscall = false;
+        let mut disqualified = false;
+        for call in fn_calls {
+            match call.target {
+                Target::Syscall(None) => has_unknown_syscall = true,
+                Target::Syscall(Some(_))
+                | Target::Addr(_)
+                | Target::Import(_)
+                | Target::Unknown => {
+                    disqualified = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if has_unknown_syscall && !disqualified {
+            wrappers.insert(function.entry);
         }
     }
     wrappers
