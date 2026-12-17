@@ -36,6 +36,7 @@ fn calls_are_named_by_import_symbol_or_address() {
     let functions = Functions {
         recovery: recovery(vec![caller, named, function(0x3000, 1, Vec::new())]),
         targets: HashMap::from([(0x9000, "connect".to_string())]),
+        call_args: HashMap::new(),
     };
     let mut symbols = crate::Symbols::default();
     let mut metrics = Metrics::default();

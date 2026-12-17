@@ -17,7 +17,7 @@ use crate::output::Metrics;
 /// The disk-cache key's part for function recovery. Bump it whenever the
 /// binform commit in Cargo.lock, or what filefacts takes from it, changes:
 /// either changes what a cached extraction holds.
-pub(crate) const POLICY: &str = "binform=v12";
+pub(crate) const POLICY: &str = "binform=v13";
 
 /// Recovered functions, and names for the call targets that are no
 /// recovered function (an import's slot or stub).
@@ -25,7 +25,15 @@ pub(crate) const POLICY: &str = "binform=v12";
 pub(crate) struct Functions {
     pub(crate) recovery: binform::Recovery,
     pub(crate) targets: HashMap<u64, String>,
+    /// Constant arguments binform tracked at calls to imports and direct
+    /// calls, keyed by call instruction address. Syscall sites carry theirs
+    /// in [`SyscallFact`]; this gives `setsockopt(fd, 282, 1, ...)` through
+    /// libc the same visibility.
+    pub(crate) call_args: HashMap<u64, Vec<binform::Value>>,
 }
+
+/// Cap on call sites whose arguments are kept; binform already bounds its walk.
+const MAX_CALL_ARG_SITES: usize = 16_384;
 
 /// binform's answer for one file: its functions and the syscall sites it
 /// found.
@@ -93,9 +101,13 @@ pub(crate) fn recover(image: Option<&binform::Binary<'_>>) -> Option<Native> {
             }
         }
     }
-    let syscalls = syscall_facts(image, &recovery);
+    let (syscalls, call_args) = syscall_facts(image, &recovery);
     Some(Native {
-        functions: Functions { recovery, targets },
+        functions: Functions {
+            recovery,
+            targets,
+            call_args,
+        },
         syscalls,
         arch: image.arch(),
     })
@@ -104,7 +116,10 @@ pub(crate) fn recover(image: Option<&binform::Binary<'_>>) -> Option<Native> {
 /// Project binform's call sites into syscall facts, while the `Binary` is in
 /// scope to resolve numbers to names: a raw `syscall`/`svc` instruction, and a
 /// call to the libc `syscall()` wrapper whose number argument is constant.
-fn syscall_facts(image: &binform::Binary<'_>, recovery: &binform::Recovery) -> Vec<SyscallFact> {
+fn syscall_facts(
+    image: &binform::Binary<'_>,
+    recovery: &binform::Recovery,
+) -> (Vec<SyscallFact>, HashMap<u64, Vec<binform::Value>>) {
     use binform::{Target, Value};
     let calls = binform::calls(image, &walkable(recovery));
     // Statically linked binaries reach syscalls either through thin fixed-number
@@ -115,7 +130,14 @@ fn syscall_facts(image: &binform::Binary<'_>, recovery: &binform::Recovery) -> V
     let fixed_wrappers = fixed_syscall_wrappers(recovery, &calls, connect);
     let variadic_wrappers = variadic_syscall_wrappers(recovery, &calls);
     let mut facts = Vec::new();
+    let mut call_args = HashMap::new();
     for call in calls {
+        if matches!(call.target, Target::Import(_) | Target::Addr(_))
+            && call_args.len() < MAX_CALL_ARG_SITES
+            && call.args.iter().any(|a| !matches!(a, Value::Unknown))
+        {
+            call_args.insert(call.addr, call.args.clone());
+        }
         let import = |index: usize| image.imports().get(index).map(|i| i.name.as_str());
         let (number, name, via, args) = match call.target {
             Target::Syscall(Some(number)) => (number, image.syscall(number), None, call.args),
@@ -175,7 +197,7 @@ fn syscall_facts(image: &binform::Binary<'_>, recovery: &binform::Recovery) -> V
             args,
         });
     }
-    facts
+    (facts, call_args)
 }
 
 /// Past this many times the code, recovered function extents are clipped
@@ -416,7 +438,11 @@ impl Functions {
                     if r.kind == binform::RefKind::Call {
                         symbols.push(Symbol::Call {
                             target: resolve(r.addr()),
-                            args: Vec::new(),
+                            args: self
+                                .call_args
+                                .get(&r.from)
+                                .map(|values| call_arguments(values))
+                                .unwrap_or_default(),
                             offset: Some(r.from),
                         });
                     }
@@ -425,6 +451,35 @@ impl Functions {
         }
         added
     }
+}
+
+/// binform's tracked argument values as the typed `Arg` view: constants as
+/// numbers, pointers to readable text as strings, anything unresolved as an
+/// opaque expression so positions line up with the call's parameters.
+fn call_arguments(values: &[binform::Value]) -> Vec<crate::output::Arg> {
+    use crate::output::Arg;
+    values
+        .iter()
+        .map(|value| match value {
+            binform::Value::Int(n) => Arg::Number {
+                text: n.to_string(),
+                value: i64::try_from(*n).unwrap_or(i64::MAX),
+                radix: 10,
+            },
+            binform::Value::Mem { bytes, .. } => {
+                let text: Vec<u8> = bytes
+                    .iter()
+                    .map_while(|b| b.filter(|b| (0x20..0x7f).contains(b)))
+                    .collect();
+                match String::from_utf8(text) {
+                    Ok(value) if !value.is_empty() => Arg::String { value },
+                    _ => Arg::Expression,
+                }
+            }
+            binform::Value::Unknown => Arg::Expression,
+            _ => Arg::Expression,
+        })
+        .collect()
 }
 
 /// Complexity, basic-block and function-shape aggregates: signals a format
