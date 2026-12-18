@@ -1011,6 +1011,23 @@ fn cpan_makefile_pl_is_perl() {
 }
 
 #[test]
+fn xs_sources_are_c() {
+    assert_ext("Fast.xs", FileType::C);
+    assert_ext("typemap", FileType::C);
+    assert_ext("dist/lib/typemap", FileType::C);
+}
+
+#[test]
+fn cpanfile_is_perl() {
+    assert_ext("cpanfile", FileType::Perl);
+    assert_detect(
+        "distribution/cpanfile",
+        b"requires 'Moo', '>= 2.0';\non test => sub {\n    requires 'Test::More';\n};\n",
+        FileType::Perl,
+    );
+}
+
+#[test]
 fn perl_by_shebang() {
     assert_detect("tool", b"#!/usr/bin/perl\nuse strict;\n", FileType::Perl);
 }

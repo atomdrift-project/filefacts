@@ -580,7 +580,8 @@ file_types! {
         Pub => "pub", Archives, Named => Tar(Gzip);
         /// CRAN R source package with a root DESCRIPTION identity.
         Cran => "cran", Archives, Named => Tar(Gzip);
-        /// CPAN Perl gzip source distribution with META.json or META.yml.
+        /// CPAN Perl gzip source distribution: META.json or META.yml, or a
+        /// `Makefile.PL` or `Build.PL` beside module source.
         Cpan => "cpan", Archives, Named => Tar(Gzip);
         /// Hackage gzip source distribution with a matching .cabal manifest.
         Hackage => "hackage", Archives, Named => Tar(Gzip);

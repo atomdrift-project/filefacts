@@ -14,6 +14,9 @@
 //!   `/<\?php/`, is not a tag to PHP.
 //! - `csharp`: the body of the documented Edge.js comment convention. Read
 //!   from the syntax tree, and only when the parsed text is the file's bytes.
+//!
+//! For a Perl file, the other-language source it hands a compiler, and for a
+//! template, the Perl its tags hold: see [`mod@perl`].
 
 use serde_json::{Value as JsonValue, json};
 use tree_sitter::Node;
@@ -21,6 +24,8 @@ use tree_sitter::Node;
 use super::TreeCache;
 use crate::output::Values;
 use crate::value_key;
+
+pub(crate) mod perl;
 
 /// Record `sources` (language, byte offset, byte size) as `embedded.sources`,
 /// in offset order. Records nothing when there are none.

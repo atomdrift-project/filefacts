@@ -452,6 +452,12 @@ fn source_alias_extensions() {
     );
     assert_eq!(detect_from_path(Path::new("Gemfile")), Some(FileType::Ruby));
     assert_eq!(
+        detect_from_path(Path::new("cpanfile")),
+        Some(FileType::Perl)
+    );
+    // Carton's lock file has its own format.
+    assert_eq!(detect_from_path(Path::new("cpanfile.snapshot")), None);
+    assert_eq!(
         detect_from_path(Path::new("shell.phtml")),
         Some(FileType::Php)
     );

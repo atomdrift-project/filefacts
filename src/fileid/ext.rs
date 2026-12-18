@@ -422,6 +422,16 @@ fn detect_from_filename(path: &Path) -> Option<FileType> {
     if name.eq_ignore_ascii_case("Makefile.PL") {
         return Some(FileType::Perl);
     }
+    // CPAN's dependency manifest is a Perl DSL with no file extension. A list
+    // of `requires` lines carries no keyword content scoring could use.
+    if name == "cpanfile" {
+        return Some(FileType::Perl);
+    }
+    // An XS type map holds the C that xsubpp pastes into every generated
+    // wrapper using one of its types.
+    if name == "typemap" {
+        return Some(FileType::C);
+    }
     // Ruby's Rake build recipe and Bundler dependency manifest are Ruby DSLs
     // with no file extension; short recipes (`require` + `task`) carry too few
     // language keywords for content scoring to identify them without the name.
@@ -596,7 +606,7 @@ fn detect_from_extension(path: &Path) -> Option<Claim> {
         // `.inl` holds C++ inline/template definitions included from headers
         // (glm, pybind11); without it the content heuristic can say JavaScript.
         "c" | "h" | "cpp" | "hpp" | "cc" | "cxx" | "hxx" | "hh" | "inl" | "pas" | "dpr" | "asm"
-        | "s" | "nasm" => FileType::C,
+        | "s" | "nasm" | "xs" => FileType::C,
         // Microsoft Interface Definition Language is C-like source; treating it as C
         // enables source facts even when content heuristics do not recognize MIDL syntax.
         "idl" => FileType::C,

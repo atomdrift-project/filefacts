@@ -721,6 +721,9 @@ pub(crate) fn extract(
             if matches!(file_type, FileType::JavaScript | FileType::TypeScript) {
                 source::embedded_sources::emit(bytes, tree_cache, ctx.values);
             }
+            if file_type == FileType::Perl {
+                source::embedded_sources::perl::emit_foreign(bytes, tree_cache, ctx.values);
+            }
             // A PKGBUILD additionally gets its package-metadata fields lifted
             // into a pkg.* value tree so it can be compared field-for-field
             // against a sibling .SRCINFO.
@@ -812,7 +815,6 @@ pub(crate) fn extract(
         | FileType::Flatpak
         | FileType::Cmake
         | FileType::Tiff
-        | FileType::Html
         | FileType::Jsp
         | FileType::Asp
         | FileType::Cfml
@@ -825,9 +827,14 @@ pub(crate) fn extract(
         | FileType::Mirc
         | FileType::IrcII
         | FileType::Dockerfile
-        | FileType::PgpSignature
-        | FileType::Text
-        | FileType::Unknown => Ok(()),
+        | FileType::PgpSignature => Ok(()),
+
+        // A HTML::Mason component or Template Toolkit page is markup or plain
+        // text around blocks of Perl.
+        FileType::Html | FileType::Text | FileType::Unknown => {
+            source::embedded_sources::perl::emit_template(bytes, ctx.values);
+            Ok(())
+        }
     };
 
     // filefacts is the single string-extraction authority. Binary formats

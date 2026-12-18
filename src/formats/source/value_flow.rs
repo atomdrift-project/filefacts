@@ -9,6 +9,8 @@ use tree_sitter::Node;
 const NODE_LIMIT: usize = 20_000;
 const STEP_LIMIT: usize = 100_000;
 
+mod perl;
+
 type Bindings<'g> = Scope<'g, usize>;
 
 struct Builder<'a> {
@@ -18,6 +20,10 @@ struct Builder<'a> {
     flow: Flow,
     steps: usize,
     in_function: bool,
+    /// Perl: the `@_` positions the current subroutine reads, and how many
+    /// `shift` has removed.
+    parameters: Vec<usize>,
+    shifted: usize,
 }
 
 fn field_nested<'a>(mut node: Node<'a>, field: &str) -> Option<Node<'a>> {
@@ -124,6 +130,47 @@ impl Builder<'_> {
             }
         }
     }
+    /// Evaluate mutually exclusive or optional `branches`, each from the
+    /// bindings before them, then merge what they change into `bindings`.
+    fn branches(
+        &mut self,
+        branches: &[Node<'_>],
+        bindings: &mut Bindings<'_>,
+        returns: &mut Vec<usize>,
+        depth: usize,
+    ) -> Vec<usize> {
+        let mut merged: BTreeMap<String, usize> = BTreeMap::new();
+        let mut values = Vec::new();
+        for &branch in branches {
+            let mut local = Bindings::under(bindings);
+            values.push(self.eval(branch, &mut local, returns, depth + 1));
+            // A name neither this branch nor an earlier one changed
+            // resolves to the bindings before the branches in `local` and
+            // `merged` alike, so only changed names can need a merge.
+            // Sorted, so value ids are stable.
+            let names: BTreeSet<&String> = local.names().chain(merged.keys()).collect();
+            let mut changes = Vec::new();
+            for name in names {
+                let Some(id) = local.get(name) else {
+                    continue;
+                };
+                let previous = merged.get(name).copied().or_else(|| bindings.get(name));
+                if let Some(previous) = previous {
+                    if previous != id {
+                        let merge = self.add(FlowKind::Merge, branch, vec![previous, id]);
+                        changes.push((name.clone(), merge));
+                    }
+                } else {
+                    changes.push((name.clone(), id));
+                }
+            }
+            merged.extend(changes);
+        }
+        for (name, id) in merged {
+            bindings.insert(name, id);
+        }
+        values
+    }
     fn eval(
         &mut self,
         node: Node<'_>,
@@ -173,6 +220,11 @@ impl Builder<'_> {
             || node.kind() == "use_declaration"
         {
             return 0;
+        }
+        if self.config.lang == Lang::Perl
+            && let Some(value) = self.eval_perl(node, bindings, returns, depth)
+        {
+            return value;
         }
         if self.config.identifier_kinds.contains(&node.kind()) {
             return bindings.get(self.text(node)).unwrap_or(0);
@@ -328,7 +380,7 @@ impl Builder<'_> {
                 return id;
             }
         }
-        if self.config.call_kinds.contains(&node.kind()) {
+        if self.config.is_call(node) {
             let callee = self.config.callee(node);
             let inputs: Vec<usize> = self
                 .config
@@ -377,6 +429,9 @@ impl Builder<'_> {
             {
                 value.target = target;
                 value.receiver = receiver;
+            }
+            if self.config.lang == Lang::Perl {
+                self.perl_call_effects(node, id, bindings, returns, depth);
             }
             return id;
         }
@@ -500,9 +555,6 @@ impl Builder<'_> {
             if let Some(condition) = node.child_by_field_name("condition") {
                 self.eval(condition, bindings, returns, depth + 1);
             }
-            // What the branches change, over the bindings before the `if`.
-            let mut merged: BTreeMap<String, usize> = BTreeMap::new();
-            let mut values = Vec::new();
             let consequence = node
                 .child_by_field_name("consequence")
                 .or_else(|| node.child_by_field_name("body"));
@@ -513,34 +565,8 @@ impl Builder<'_> {
             let branches = consequence
                 .into_iter()
                 .chain(node.children_by_field_name("alternative", &mut cursor));
-            for branch in branches {
-                let mut local = Bindings::under(bindings);
-                values.push(self.eval(branch, &mut local, returns, depth + 1));
-                // A name neither this branch nor an earlier one changed
-                // resolves to the bindings before the `if` in `local` and
-                // `merged` alike, so only changed names can need a merge.
-                // Sorted, so value ids are stable.
-                let names: BTreeSet<&String> = local.names().chain(merged.keys()).collect();
-                let mut changes = Vec::new();
-                for name in names {
-                    let Some(id) = local.get(name) else {
-                        continue;
-                    };
-                    let previous = merged.get(name).copied().or_else(|| bindings.get(name));
-                    if let Some(previous) = previous {
-                        if previous != id {
-                            let merge = self.add(FlowKind::Merge, branch, vec![previous, id]);
-                            changes.push((name.clone(), merge));
-                        }
-                    } else {
-                        changes.push((name.clone(), id));
-                    }
-                }
-                merged.extend(changes);
-            }
-            for (name, id) in merged {
-                bindings.insert(name, id);
-            }
+            let branches: Vec<Node<'_>> = branches.collect();
+            let values = self.branches(&branches, bindings, returns, depth);
             bindings.restore(shadowed);
             return self.add(FlowKind::Merge, node, values);
         }
@@ -549,37 +575,13 @@ impl Builder<'_> {
             // so a fallback assignment in an error handler does not overwrite
             // the primary value produced in the `try` body. `finally` runs
             // afterward on the merged bindings.
-            let mut merged: BTreeMap<String, usize> = BTreeMap::new();
-            let mut values = Vec::new();
-            let mut finally_clause = None;
-            for child in named_children(node) {
-                if matches!(child.kind(), "finally_clause" | "finalizer") {
-                    finally_clause = Some(child);
-                    continue;
-                }
-                let mut local = Bindings::under(bindings);
-                values.push(self.eval(child, &mut local, returns, depth + 1));
-                let names: BTreeSet<&String> = local.names().chain(merged.keys()).collect();
-                let mut changes = Vec::new();
-                for name in names {
-                    let Some(id) = local.get(name) else {
-                        continue;
-                    };
-                    let previous = merged.get(name).copied().or_else(|| bindings.get(name));
-                    if let Some(previous) = previous {
-                        if previous != id {
-                            let merge = self.add(FlowKind::Merge, child, vec![previous, id]);
-                            changes.push((name.clone(), merge));
-                        }
-                    } else {
-                        changes.push((name.clone(), id));
-                    }
-                }
-                merged.extend(changes);
-            }
-            for (name, id) in merged {
-                bindings.insert(name, id);
-            }
+            let is_finally =
+                |child: &Node<'_>| matches!(child.kind(), "finally_clause" | "finalizer");
+            let finally_clause = named_children(node).filter(is_finally).last();
+            let branches: Vec<Node<'_>> = named_children(node)
+                .filter(|child| !is_finally(child))
+                .collect();
+            let mut values = self.branches(&branches, bindings, returns, depth);
             if let Some(clause) = finally_clause {
                 values.push(self.eval(clause, bindings, returns, depth + 1));
             }
@@ -664,6 +666,8 @@ pub(super) fn build(root: Node<'_>, source: &str, config: &LangConfig, symbols: 
         },
         steps: 0,
         in_function: false,
+        parameters: Vec::new(),
+        shifted: 0,
     };
     builder
         .flow
@@ -749,6 +753,8 @@ pub(super) fn build(root: Node<'_>, source: &str, config: &LangConfig, symbols: 
                         function.parameters.push(id);
                     }
                 }
+                builder.parameters.clear();
+                builder.shifted = 0;
                 if let Some(body) = node.child_by_field_name("body") {
                     let tail = builder.eval(body, &mut bindings, &mut function.returns, 0);
                     if config.tail_returns {
@@ -756,6 +762,7 @@ pub(super) fn build(root: Node<'_>, source: &str, config: &LangConfig, symbols: 
                     }
                 }
                 builder.in_function = false;
+                function.parameters.append(&mut builder.parameters);
                 if builder
                     .flow
                     .functions
@@ -779,5 +786,7 @@ pub(super) fn build(root: Node<'_>, source: &str, config: &LangConfig, symbols: 
     builder.flow
 }
 
+#[cfg(test)]
+mod perl_tests;
 #[cfg(test)]
 mod tests;

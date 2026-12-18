@@ -332,15 +332,40 @@ impl LangConfig {
         .as_ref()
     }
 
+    /// Whether `node`, whose kind is one of [`Self::call_kinds`], is a call.
+    /// Perl spells exception handling `eval { … }` and loading a module
+    /// `require Name`; only `eval EXPR`, `do FILE` and `require EXPR` run
+    /// what a value holds.
+    pub(super) fn is_call(&self, node: tree_sitter::Node<'_>) -> bool {
+        self.call_kinds.contains(&node.kind())
+            && (self.lang != Lang::Perl
+                || match node.kind() {
+                    "eval_expression" => node.named_child(0).is_some_and(|n| n.kind() != "block"),
+                    "require_expression" => {
+                        node.named_child(0).is_some_and(|n| n.kind() != "bareword")
+                    }
+                    _ => true,
+                })
+    }
+
     /// The callee of `call`, for both symbol and value-flow extraction: its
     /// `callee_field` child. Perl's `method_call_expression` keeps receiver
     /// and method on the call node itself (its first child is only the
-    /// receiver), so there the call is its own callee.
+    /// receiver), and its operators that run code have no callee node, so
+    /// there the call is its own callee.
     pub(super) fn callee<'tree>(
         &self,
         call: tree_sitter::Node<'tree>,
     ) -> Option<tree_sitter::Node<'tree>> {
-        if self.lang == Lang::Perl && call.kind() == "method_call_expression" {
+        if self.lang == Lang::Perl
+            && matches!(
+                call.kind(),
+                "method_call_expression"
+                    | "eval_expression"
+                    | "require_expression"
+                    | "command_string"
+            )
+        {
             return Some(call);
         }
         if self.lang == Lang::Kotlin {
@@ -406,6 +431,24 @@ impl LangConfig {
         call: tree_sitter::Node<'tree>,
     ) -> Vec<tree_sitter::Node<'tree>> {
         let mut cursor = call.walk();
+        if self.lang == Lang::Perl {
+            match call.kind() {
+                "command_string" => {
+                    return call.child_by_field_name("content").into_iter().collect();
+                }
+                "eval_expression" | "require_expression" => {
+                    let mut operand = call.named_child(0);
+                    while let Some(node) = operand
+                        && matches!(node.kind(), "filename" | "parenthesized_expression")
+                        && let Some(inner) = node.named_child(0)
+                    {
+                        operand = Some(inner);
+                    }
+                    return operand.into_iter().collect();
+                }
+                _ => {}
+            }
+        }
         match self.argument_syntax {
             ArgumentSyntax::Repeated => call
                 .children_by_field_name(self.arguments_field, &mut cursor)
@@ -1315,6 +1358,11 @@ static PERL: LangConfig = LangConfig {
         // It has the same function/arguments fields as a parenthesized call.
         "ambiguous_function_call_expression",
         "method_call_expression",
+        // Operators that run code or a command. `LangConfig::is_call` leaves
+        // out the block and bareword forms of the first two.
+        "eval_expression",
+        "require_expression",
+        "command_string",
     ],
     callee_field: "function",
     arguments_field: "arguments",
@@ -1341,7 +1389,7 @@ static PERL: LangConfig = LangConfig {
     ],
     template_kinds: &["interpolated_string_literal"],
     binary_op_kinds: &["binary_expression"],
-    tail_returns: false,
+    tail_returns: true,
     block_scoped: false,
 };
 

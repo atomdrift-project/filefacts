@@ -6,7 +6,7 @@
 //! with `.MTREE`, `metadata.gz` with `data.tar.gz`, an OCI layout). An
 //! ecosystem manifest settles it only when its own identity names the one
 //! directory every member sits under (`<name>-<version>/` for a crate or an
-//! sdist), or the archive has no root directory at all; npm fixes its root
+//! sdist; a CPAN distribution may have only its build program), or the archive has no root directory at all; npm fixes its root
 //! as `package/`, so its manifest settles the layout when it checks out there:
 //! a nested dependency's manifest cannot name its enclosing archive, and a
 //! manifest's fixed name alone is no identity, since empty templates and
@@ -83,6 +83,12 @@ fn sdist_manifest(root: &str, text: &str) -> Option<FileType> {
         .then_some(FileType::PythonSdist)
 }
 
+/// Whether `root` names this release of a CPAN distribution. Its manifest
+/// may spell the name as a module, `Foo::Bar` for `Foo-Bar`.
+fn cpan_root(root: &str, name: &str, release: &str) -> bool {
+    !name.is_empty() && version(release) && root == format!("{}-{release}", name.replace("::", "-"))
+}
+
 /// The manifest's own identity must fit its archive root.
 fn manifest(path: &str, body: &[u8]) -> Option<FileType> {
     let (root, name) = manifest_name(path)?;
@@ -129,16 +135,22 @@ fn manifest(path: &str, body: &[u8]) -> Option<FileType> {
             let release = release
                 .as_str()
                 .map_or_else(|| release.to_string(), str::to_owned);
-            (!name.is_empty()
-                && root == format!("{name}-{release}")
-                && version(&release)
-                && doc.get("meta-spec")?.is_object())
+            (cpan_root(root, name, &release) && doc.get("meta-spec")?.is_object())
+                .then_some(FileType::Cpan)
+        }
+        // Tools before 2005 wrote no `meta-spec`, so there the root must name
+        // the release exactly.
+        "META.yml" if !root.is_empty() => {
+            let name = field(text, "name")?;
+            let release = field(text, "version")?;
+            let dashed = name.replace("::", "-");
+            (cpan_root(root, name, release)
+                || (!name.is_empty()
+                    && root.starts_with(&format!("{dashed}-"))
+                    && version(release)
+                    && field(text, "meta-spec").is_some()))
             .then_some(FileType::Cpan)
         }
-        "META.yml" if !root.is_empty() => (root.starts_with(&format!("{}-", field(text, "name")?))
-            && version(field(text, "version")?)
-            && field(text, "meta-spec").is_some())
-        .then_some(FileType::Cpan),
         name if !root.is_empty() && name.strip_suffix(".cabal").is_some() => {
             let package = field(text, "name")?;
             let release = field(text, "version")?;
@@ -200,6 +212,13 @@ pub(super) struct TarProbe {
     /// The first ecosystem manifest whose identity checked out, with the
     /// root it names (empty for a rootless archive).
     candidate: Option<(String, FileType)>,
+    /// A root `Makefile.PL` or `Build.PL`: the program CPAN clients run to
+    /// build and install a distribution.
+    perl_build: bool,
+    /// A root `MANIFEST`, the file list PAUSE expects.
+    perl_manifest: bool,
+    /// Perl or XS module source.
+    perl_module: bool,
     pkginfo: bool,
     arch_meta: bool,
     gem_metadata: bool,
@@ -288,6 +307,11 @@ impl TarProbe {
             _ => {}
         }
         if is_file {
+            self.perl_build |= matches!(rest, "Makefile.PL" | "Build.PL");
+            self.perl_manifest |= rest == "MANIFEST";
+            self.perl_module |= path
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| matches!(ext, "pm" | "xs"));
             self.read_manifest(path, entry, size);
             // npm's root is fixed by the format, so its manifest settles the
             // layout as soon as it checks out under that one root.
@@ -371,14 +395,26 @@ impl TarProbe {
 
     /// The layout once every member read has been observed: the manifest
     /// candidate when its root is the archive's one root (or it has none),
-    /// else a plain tar.
+    /// else a CPAN distribution that carries no metadata, else a plain tar.
     pub(super) fn finish(self) -> FileType {
+        // Metadata is optional on CPAN, and a distribution can leave it out
+        // to pass for a plain tar. CPAN clients need only the build program.
+        let bare_cpan = self.perl_build
+            && self.perl_module
+            && matches!(&self.root, Root::One(root) if self.perl_manifest
+            || root.rsplit_once('-').is_some_and(|(name, release)| {
+                !name.is_empty() && version(release)
+            }));
         self.candidate
             .and_then(|(prefix, kind)| {
                 (prefix.is_empty() || matches!(&self.root, Root::One(r) if *r == prefix))
                     .then_some(kind)
             })
-            .unwrap_or(FileType::Tar)
+            .unwrap_or(if bare_cpan {
+                FileType::Cpan
+            } else {
+                FileType::Tar
+            })
     }
 }
 

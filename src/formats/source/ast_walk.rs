@@ -952,6 +952,9 @@ impl State {
             // The outer trailing-lambda call records these arguments once.
             return;
         }
+        if !config.is_call(node) {
+            return;
+        }
         // A quoted word continued without a separator remains one shell word.
         // tree-sitter-bash can report the next quoted fragment as a command
         // when the word is an assignment value, creating a spurious call.
@@ -1204,6 +1207,19 @@ pub(super) fn build_arg(node: Node<'_>, source: &str, config: &LangConfig) -> Ar
     if node.kind() == "encapsed_string" {
         return decode_string_literal(node, source, config)
             .map_or(Arg::Expression, |value| Arg::String { value });
+    }
+    // The command of `qx{…}` is the text between the delimiters, without the
+    // quotes a string literal has.
+    if config.lang == Lang::Perl && node.kind() == "string_content" {
+        let value = node
+            .utf8_text(source.as_bytes())
+            .map(str::to_string)
+            .unwrap_or_default();
+        return if super::named_children(node).any(|part| part.kind() != "escape_sequence") {
+            Arg::Template { value }
+        } else {
+            Arg::String { value }
+        };
     }
     match arg_shape(node, config) {
         ArgShape::String => decode_string_literal(node, source, config)
@@ -1537,6 +1553,20 @@ fn part<'t>(
     // (`&$callback`) and must remain unresolved rather than becoming symbols.
     if config.lang == Lang::Perl && kind == "function" && node.named_child_count() == 0 {
         return root(text());
+    }
+    // Perl's operators that run code or a command are named by their keyword,
+    // and `qx{…}` and backticks both by `qx`.
+    if config.lang == Lang::Perl {
+        match kind {
+            "eval_expression" | "require_expression" => {
+                return root(
+                    node.child(0)
+                        .and_then(|word| word.utf8_text(source.as_bytes()).ok()),
+                );
+            }
+            "command_string" => return root(Some("qx")),
+            _ => {}
+        }
     }
     // A simple Perl scalar is a lexical receiver spelling, not a resolved
     // runtime type. Dereferences and computed variable names stay unknown.

@@ -3,6 +3,16 @@
 All notable changes to filefacts. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 The output schema is versioned separately by `filefacts::SCHEMA_VERSION`; a bump is noted with its new value.
 
+## Unreleased
+
+### Features
+
+- Trace Perl values: `%ENV` reads, scalar, array and hash bindings, string interpolation, anonymous hash fields, file handles, `@_` and loops.
+- Report Perl's `eval EXPR`, `do FILE`, `require EXPR` and backticks as calls named `eval`, `do`, `require` and `qx`, in symbols and in the value graph.
+- List the C, Python and other source Perl gives to Inline or FFI::TinyCC, and the Perl in HTML::Mason and Template Toolkit blocks, under `embedded.sources`.
+- Identify CPAN distributions whose metadata is missing, predates `meta-spec` or names a module instead of a distribution.
+- Identify `cpanfile`, CPAN's dependency manifest, as Perl, and XS `.xs` and `typemap` files as C.
+
 ## 3.3.0 (2026-12-16)
 
 ### Features

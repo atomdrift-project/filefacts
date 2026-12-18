@@ -37,6 +37,11 @@ fn source_package_types_survive_renamed_downloads() {
         (FileType::Cran, tar(&[("demo/DESCRIPTION", b"Package: demo\nVersion: 1.2.3\nTitle: Example\nDescription: Example package.\n")], true)),
         (FileType::Cpan, tar(&[("Demo-1.23/META.json", br#"{"name":"Demo","version":"1.23","meta-spec":{"version":2}}"#)], true)),
         (FileType::Cpan, tar(&[("Demo-1.23/META.yml", b"---\nname: Demo\nversion: '1.23'\nmeta-spec:\n  version: '1.4'\n")], true)),
+        (FileType::Cpan, tar(&[("Demo-App-1.23/META.yml", b"name:         Demo-App\nversion:      1.23\nversion_from: lib/Demo/App.pm\n")], true)),
+        (FileType::Cpan, tar(&[("Demo-App-1.23/META.yml", b"name: Demo::App\nversion: '1.23'\n")], true)),
+        (FileType::Cpan, tar(&[("Demo-App-1.23/lib/Demo/App.pm", b"package Demo::App; 1;"), ("Demo-App-1.23/Makefile.PL", b"use ExtUtils::MakeMaker;")], true)),
+        (FileType::Cpan, tar(&[("Demo-v1.2.3/Build.PL", b"use Module::Build;"), ("Demo-v1.2.3/Demo.xs", b"MODULE = Demo")], true)),
+        (FileType::Cpan, tar(&[("Demo/Makefile.PL", b"use ExtUtils::MakeMaker;"), ("Demo/MANIFEST", b"Demo.pm\n"), ("Demo/Demo.pm", b"package Demo; 1;")], true)),
         (FileType::Hackage, tar(&[("demo-0.1.2.3/demo.cabal", b"Name: demo\nVersion: 0.1.2.3\nCabal-Version: >=1.10\n")], true)),
         (FileType::Hex, tar(&[("VERSION", b"3"), ("CHECKSUM", &[b'A';64]), ("metadata.config", b"{<<\"name\">>,<<\"demo\">>}.\n{<<\"version\">>,<<\"1.2.3\">>}."), ("contents.tar.gz", b"\x1f\x8b\x08\0")], false)),
         (FileType::Composer, zip(&[("demo-main/composer.json", br#"{"name":"vendor/demo","require":{"php":">=8.0"}}"#), ("demo-main/src/Demo.php", b"<?php echo 1;")])),
@@ -168,4 +173,26 @@ fn go_containerregistry_tarball_image_is_an_oci_image() {
     );
     let id = FileId::from_path_and_bytes(Path::new("bundle.tar"), &plain);
     assert_ne!(id.file_type(), FileType::OciImage);
+}
+
+#[test]
+fn perl_sources_alone_are_no_cpan_distribution() {
+    let pm: (&str, &[u8]) = ("app-1.0/lib/App.pm", b"package App; 1;");
+    let build: (&str, &[u8]) = ("app-1.0/Makefile.PL", b"use ExtUtils::MakeMaker;");
+    for members in [
+        vec![pm],
+        vec![build],
+        vec![pm, build, ("README", b"two roots")],
+        vec![pm, ("app-1.0/perl/Makefile.PL", b"nested binding")],
+        vec![
+            ("app-main/lib/App.pm", b"package App; 1;"),
+            ("app-main/Makefile.PL", b"use ExtUtils::MakeMaker;"),
+        ],
+        vec![(
+            "Other-1.23/META.yml",
+            b"name: Demo-App\nversion: 1.23\nmeta-spec:\n  version: 1.4\n",
+        )],
+    ] {
+        identifies(&tar(&members, true), FileType::TarGz);
+    }
 }
