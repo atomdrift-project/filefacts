@@ -43,6 +43,7 @@ pub(crate) mod cms;
 pub(crate) mod common;
 mod containers;
 mod core_metadata;
+mod cpan_meta;
 mod cpio;
 mod crx;
 mod cws;
@@ -522,6 +523,7 @@ pub(crate) fn extract(
         }
         FileType::Json => {
             structured::extract_generic_json(bytes, ctx.values, ctx.metrics, ctx.errors)
+                .map(|()| cpan_meta::dependency_imports(bytes, ctx.values, ctx.symbols))
         }
         // gyp is Python-literal syntax: JSON in the common case, but real (and
         // hostile) manifests use trailing commas, `#` comments, single quotes,
@@ -548,9 +550,11 @@ pub(crate) fn extract(
         FileType::CargoLock | FileType::PoetryLock | FileType::PyProjectToml => {
             structured::extract_toml(bytes, ctx.values, ctx.errors)
         }
-        FileType::GithubActions | FileType::PnpmLock | FileType::Yaml => {
+        FileType::GithubActions | FileType::PnpmLock => {
             structured::extract_yaml(bytes, ctx.values, ctx.errors)
         }
+        FileType::Yaml => structured::extract_yaml(bytes, ctx.values, ctx.errors)
+            .map(|()| cpan_meta::dependency_imports(bytes, ctx.values, ctx.symbols)),
         FileType::Plist => {
             structured::extract_plist(bytes, ctx.values, ctx.errors)?;
             structured::plist_entitlement_metrics(ctx.values, ctx.metrics);

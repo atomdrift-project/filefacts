@@ -113,6 +113,9 @@ fn systemd_service_drop_in() {
 fn pkg_info() {
     assert_detect("PKG-INFO", b"Metadata-Version: 2.1\n", FileType::PkgInfo);
     assert_detect("METADATA", b"Metadata-Version: 2.1\n", FileType::PkgInfo);
+    // CPAN's META.json and the JSON metadata of old wheels are not headers.
+    assert_detect("META.json", br#"{"name": "Demo"}"#, FileType::Json);
+    assert_detect("metadata.json", br#"{"name": "demo"}"#, FileType::Json);
 }
 
 #[test]

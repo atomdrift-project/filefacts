@@ -398,9 +398,6 @@ fn detect_from_filename(path: &Path) -> Option<FileType> {
     if name.eq_ignore_ascii_case("pkg-info") || name.eq_ignore_ascii_case("metadata") {
         return Some(FileType::PkgInfo);
     }
-    if name.eq_ignore_ascii_case("meta.json") || name.eq_ignore_ascii_case("metadata.json") {
-        return Some(FileType::PkgInfo);
-    }
     if ends_with_ci(name.as_bytes(), b".vsixmanifest") {
         return Some(FileType::VsixManifest);
     }

@@ -12,6 +12,8 @@ The output schema is versioned separately by `filefacts::SCHEMA_VERSION`; a bump
 - List the C, Python and other source Perl gives to Inline or FFI::TinyCC, and the Perl in HTML::Mason and Template Toolkit blocks, under `embedded.sources`.
 - Identify CPAN distributions whose metadata is missing, predates `meta-spec` or names a module instead of a distribution.
 - Identify `cpanfile`, CPAN's dependency manifest, as Perl, and XS `.xs` and `typemap` files as C.
+- List the modules CPAN metadata (`META.json`, `META.yml`) depends on as import symbols, as for `package.json`.
+- Parse `META.json` and `metadata.json` as JSON. They were typed as Python `PKG-INFO` headers, which left their values empty.
 
 ## 3.3.0 (2026-12-16)
 
