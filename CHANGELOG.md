@@ -3,21 +3,29 @@
 All notable changes to filefacts. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 The output schema is versioned separately by `filefacts::SCHEMA_VERSION`; a bump is noted with its new value.
 
-## Unreleased
+## 3.4.0 (2026-12-20)
 
 ### Features
 
-- Trace Perl values: `%ENV` reads, scalar, array and hash bindings, string interpolation, anonymous hash fields, file handles, `@_` and loops.
-- Report Perl's `eval EXPR`, `do FILE`, `require EXPR` and backticks as calls named `eval`, `do`, `require` and `qx`, in symbols and in the value graph.
-- List the C, Python and other source Perl gives to Inline or FFI::TinyCC, and the Perl in HTML::Mason and Template Toolkit blocks, under `embedded.sources`.
-- Identify CPAN distributions whose metadata is missing, predates `meta-spec` or names a module instead of a distribution.
-- Identify `cpanfile`, CPAN's dependency manifest, as Perl, and XS `.xs` and `typemap` files as C.
-- List the modules CPAN metadata (`META.json`, `META.yml`) depends on as import symbols, as for `package.json`.
-- Identify PowerShell named as another language (`stage.t`, `stage.py`) by its content, as batch and VBScript already were.
-- Find a PyInstaller archive whose cookie magic was changed, by the cookie's layout.
-- Report Nuitka 4 one-file payloads under `binary.installer`; they carry no marker, so the binary looked like it held nothing.
-- Identify plain text served under a `.gz`, `.bz2`, `.xz` or `.zst` name by its content. It was typed as compressed, so consumers failed to decompress it.
-- Parse `META.json` and `metadata.json` as JSON. They were typed as Python `PKG-INFO` headers, which left their values empty.
+- Perl values are traced from `%ENV` reads through bindings, interpolation, hashes, file handles and loops.
+- Library calls in binaries now carry their constant arguments, so you can see what `setsockopt` was handed.
+
+### Fixes
+
+- PowerShell hiding behind another language's extension, such as `stage.py`, is now identified by its content.
+- Batch files behind a UTF-16 byte-order mark and VBScript padded with control bytes are now identified as scripts.
+- Shellcode that opens with `cld`, as Metasploit and Cobalt Strike stubs do, is now recognized.
+- Nuitka 4 programs and PyInstaller archives with a doctored cookie now appear under `binary.installer`, instead of looking empty.
+- UDF metadata partitions are followed, so files on disc images written by Windows are no longer missed.
+- Perl string eval, backticks and code inside Inline, Mason or Template Toolkit are no longer overlooked.
+- CPAN distributions with missing, ancient or wrong metadata are now identified, as are XS sources and `cpanfile`.
+- CPAN's `META.json` is parsed as JSON, not Python headers, and its dependencies are listed as imports.
+- Plain text served under a `.gz` name is identified by content, instead of failing to decompress.
+- Signing a message with a secret key is no longer reported as leaking that key.
+
+### Optimizations
+
+- Callers that only walk an archive's members can skip string extraction over its raw bytes with `archive_text`.
 
 ## 3.3.0 (2026-12-16)
 
