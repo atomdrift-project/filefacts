@@ -1218,9 +1218,9 @@ dependencies = [
 
 [[package]]
 name = "psl"
-version = "2.1.281"
+version = "2.1.282"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5bcf1e3d8eb325ab08fe8d234ee08fd869b5bee493cc7b8dee8b23554d7fa5db"
+checksum = "0bf7811e8f288c4e51712d00e1955e7eae0088155411f0c546bef88d11d00485"
 dependencies = [
  "psl-types",
 ]
@@ -1584,7 +1584,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "stng"
 version = "3.2.0"
-source = "git+https://github.com/atomdrift-project/stng.git#9f4afc1804e349c6eb82bab202f86746089841f7"
+source = "git+https://github.com/atomdrift-project/stng.git#2b385b76167134855a1dc2117816dece0fb76950"
 dependencies = [
  "aho-corasick",
  "base64",
