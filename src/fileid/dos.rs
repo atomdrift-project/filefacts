@@ -81,7 +81,15 @@ pub(super) fn looks_like_dos_com(sniff: &Sniff<'_>) -> bool {
 /// `PA30` patch), or an Apple Image4 payload (a DER SEQUENCE whose first
 /// element is the IA5String `IM4P`).
 fn is_foreign_container(data: &[u8]) -> bool {
-    data.starts_with(b"DCM\x01PA30")
+    // Windows component-store files: `DCM`/`DCS`/`DCN`/`DCD` wrappers, or a
+    // bare forward delta, whose `PA30`/`PA31` tag follows a CRC-32.
+    let wrapped = matches!(
+        data.get(..4),
+        Some(b"DCM\x01" | b"DCS\x01" | b"DCN\x01" | b"DCD\x01")
+    );
+    let delta = matches!(data.get(4..8), Some(b"PA30" | b"PA31"));
+    wrapped
+        || delta
         || (data.first() == Some(&0x30)
             && data
                 .get(..12)

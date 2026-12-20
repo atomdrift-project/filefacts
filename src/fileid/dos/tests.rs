@@ -293,6 +293,20 @@ fn image4_payload_with_dos_service_bytes_is_not_dos_com() {
 }
 
 #[test]
+fn component_store_wrappers_and_deltas_are_not_dos_com() {
+    for head in [
+        &b"DCS\x01\x01\0\0\0"[..],
+        b"DCN\x01PA30",
+        b"\x95\x0a\x18\x6cPA31",
+    ] {
+        let mut data = head.to_vec();
+        data.resize(512, 0x80);
+        data[0x100..0x104].copy_from_slice(&[0xB4, 0x4C, 0xCD, 0x21]);
+        assert!(!is_com(&data), "{head:?}");
+    }
+}
+
+#[test]
 fn delta_compressed_manifest_is_not_dos_com() {
     let mut data = b"DCM\x01PA30".to_vec();
     data.resize(512, 0x80);
