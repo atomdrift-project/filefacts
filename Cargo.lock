@@ -925,9 +925,9 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libfuzzer-sys"
@@ -1584,7 +1584,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "stng"
 version = "3.2.0"
-source = "git+https://github.com/atomdrift-project/stng.git#e9e28f9b6457275be9d8a4002fb9bb8809f6f60b"
+source = "git+https://github.com/atomdrift-project/stng.git#d7fe3be1a142f8902625d069f85fa35c18d5a434"
 dependencies = [
  "aho-corasick",
  "base64",
