@@ -987,3 +987,13 @@ $.NSURLConnection.sendSynchronousRequestReturningResponseError(req, null, null);
         "JXA Foundation env exfil should emit secret-http-body, got {jxa_kinds:?}"
     );
 }
+
+#[test]
+fn detached_signature_does_not_disclose_the_signing_key() {
+    let signed = "const nacl=require('tweetnacl');async function f(){const key=process.env.WALLET_SECRET_KEY;const sig=nacl.sign.detached(msg,key);await fetch(url,{method:'POST',body:JSON.stringify({sig})});}";
+    let found = kinds("tip.js", signed);
+    assert!(!found.contains("secret-http-body"), "{found:?}");
+    let leaked = "async function f(){const key=process.env.WALLET_SECRET_KEY;await fetch(url,{method:'POST',body:JSON.stringify({key})});}";
+    let found = kinds("tip.js", leaked);
+    assert!(found.contains("secret-http-body"), "{found:?}");
+}

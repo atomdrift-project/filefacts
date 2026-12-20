@@ -1139,8 +1139,9 @@ fn jest_snapshot(sniff: &Sniff<'_>) -> Option<Detection> {
 /// Registered suffixes must not discard the same content evidence that
 /// identifies the hybrid under an unknown or prose suffix.
 fn batch_polyglot(sniff: &Sniff<'_>) -> Option<Detection> {
-    ((sniff.binary_not_source() || dos::looks_like_dos_com(sniff))
-        && scripts::binary_batch_prologue(sniff))
+    (scripts::bom_disguised_batch(sniff.data)
+        || ((sniff.binary_not_source() || dos::looks_like_dos_com(sniff))
+            && scripts::binary_batch_prologue(sniff)))
     .then(|| Detection::heuristic(sniff, FileType::Batch))
 }
 
@@ -1531,7 +1532,15 @@ fn has_named_extension(path: &Path) -> bool {
                     && ext.starts_with(|c: char| c.is_ascii_uppercase())
                     && ext.chars().any(|c| c.is_ascii_lowercase())
             });
-    !dotted_camel_case_tail
+    // The dots of a version number split a bare binary name, as in
+    // `tool-v0.4.6-windows-x86_64`: that tail names no file type.
+    let version_tail = ext.starts_with(|c: char| c.is_ascii_digit())
+        && ext.contains('-')
+        && path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem.ends_with(|c: char| c.is_ascii_digit()));
+    !dotted_camel_case_tail && !version_tail
 }
 
 /// Recognize selected headerless or lightly structured programs when no

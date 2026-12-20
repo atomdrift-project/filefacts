@@ -490,7 +490,7 @@ fn detect_from_extension(path: &Path) -> Option<Claim> {
         "sh" | "bash" | "ksh" | "zsh" | "csh" | "tcsh" | "dash" | "fish" | "command" | "ebuild"
         | "eclass" => FileType::Shell,
         "py" | "pyw" | "pyi" | "pth" => FileType::Python,
-        "js" | "mjs" | "cjs" | "jsx" | "jse" | "jxa" => FileType::JavaScript,
+        "js" | "mjs" | "cjs" | "jsx" | "jse" | "jxa" | "pac" => FileType::JavaScript,
         "ts" | "tsx" | "mts" | "cts" => FileType::TypeScript,
         // Kusto queries are data, not JavaScript. Their let bindings, quoted
         // process names and // comments otherwise trigger JavaScript heuristics.

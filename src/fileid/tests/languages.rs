@@ -460,6 +460,41 @@ fn mirc_event_headers_and_saved_script() {
     );
 }
 
+/// mIRC scripts colour and bold the messages they send, so a saved aliases
+/// section carries IRC formatting codes on most lines; they are still text.
+#[test]
+fn mirc_aliases_section_with_colour_codes_is_mirc() {
+    let mut src = b"[aliases]\r\nn0=;<----=\xba\x3c\xd7\x3e Show v12 \xa9\r\n".to_vec();
+    let mut n = 1;
+    for i in 0..8 {
+        for line in [
+            format!("timedmsg{i} {{"),
+            format!(
+                "  set %dkt $false | if ($isfile($mircdir $+ s{i}.ini) == %dkt) {{ .enable #timers }}"
+            ),
+            format!("  %vrfy = $read($mircdir $+ s $+ ys{i}.ini) | .timer30{i} 0 5 msg # %tmsg"),
+            "  echo 6 -a *** %sd \x0314Timed\x031 \x02on\x02 \x1f# $+ \x03".to_string(),
+            "}".to_string(),
+        ] {
+            src.extend_from_slice(format!("n{n}={line}\r\n").as_bytes());
+            n += 1;
+        }
+    }
+    assert_detect("Flooder.IRC.Slowdown.a", &src, FileType::Mirc);
+}
+
+/// A saved mIRC variables file holds no script lines, only `nN=%name value`.
+#[test]
+fn mirc_saved_variables_file_is_mirc() {
+    let src = b"[variables]\r\nn0=%reklam visit the site\r\nn1=%uname clara\r\nn2=%email Guest\r\nn3=%sayi 3\r\nn4=%cano 3\r\n";
+    assert_detect("Flooder.IRC.Reklam.i", src, FileType::Mirc);
+    // The same entries under another INI section say nothing about mIRC.
+    let other =
+        b"[settings]\r\nn0=%reklam visit\r\nn1=%uname clara\r\nn2=%email Guest\r\nn3=%sayi 3\r\n";
+    let detection = detect(Path::new("settings.dat"), other);
+    assert!(detection.is_none_or(|d| d.file_type != FileType::Mirc));
+}
+
 #[test]
 fn mirc_scripts_allow_irc_formatting_bytes() {
     let message = b"\x0305Hi \x02friend\x02 \x1fWelcome\x1f \x0f";

@@ -270,6 +270,28 @@ fn unnamed_mime_message_identifies_the_message_over_its_body() {
 }
 
 #[test]
+fn mime_message_with_folded_required_header_is_not_a_makefile() {
+    let message = b"Received: from relay.example\r\n by inbox.example\r\n\
+        From: sender@example.test\r\nDate: Tue, 17 Nov 2026 10:00:00 +0000\r\n\
+        Subject:\r\n\t=?Windows-1252?Q?Pago?=\r\n\
+        Message-ID:\r\n\t<123@example.test>\r\nMIME-Version: 1.0\r\n\
+        Content-Type: text/plain\r\n\r\nHello\r\n";
+    let detection = detect(Path::new("notice.eml"), message).unwrap();
+    assert_eq!(detection.file_type, FileType::Text);
+
+    let empty = b"From: a@example.test\r\nDate: now\r\nMessage-ID:\r\n\
+        MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\n";
+    assert_eq!(
+        super::super::text_shapes::shape_of(&super::super::sniff::Sniff::new(
+            Path::new("notice.eml"),
+            empty
+        )),
+        None,
+        "a required header with no value anywhere does not count"
+    );
+}
+
+#[test]
 fn binary_unknown_extension_is_not_called_text_from_filename() {
     for name in ["override.local", "override.conf"] {
         let det = detect(Path::new(name), b"\x00\x01\x02\x03binary");

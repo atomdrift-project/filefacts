@@ -632,13 +632,19 @@ pub(crate) fn has_normal_text_whitespace(data: &[u8]) -> bool {
     newlines >= 2 && spaces * 20 >= head.len()
 }
 
+/// Readable text: lines of printable bytes whose tokens are separated by
+/// spaces, tabs or commas. Number lists and CSV separate with commas and carry
+/// few spaces; XOR output has few of either.
 fn has_readable_text_head(data: &[u8]) -> bool {
     let head = data.get(..data.len().min(1024)).unwrap_or(data);
     let printable = head
         .iter()
         .filter(|&&b| matches!(b, 0x20..=0x7e | b'\n' | b'\r' | b'\t'))
         .count();
-    let spaces = head.iter().filter(|&&b| matches!(b, b' ' | b'\t')).count();
+    let spaces = head
+        .iter()
+        .filter(|&&b| matches!(b, b' ' | b'\t' | b','))
+        .count();
     head.iter().filter(|&&b| b == b'\n').count() >= 2
         && spaces * 25 >= head.len()
         && printable * 100 >= head.len() * 95
@@ -1787,5 +1793,41 @@ mod tests {
     fn short_text_with_a_long_key_is_not_a_script() {
         let list = b"Nemotron-3-Super-120B-A12B-BF16.yaml\nNemotron-3-Super-120B-A12B-FP8.yaml\n";
         assert!(recover_generic(list).is_none());
+    }
+
+    /// Ruffle's `bitmapdata_setvector` test log: pixel vectors are readable
+    /// text with almost no spaces, and were once "recovered" as a shell script
+    /// under an 11-byte key.
+    #[test]
+    fn numeric_list_text_is_not_a_script() {
+        let log = r#"// bData.setVector((x=0, y=0, w=3, h=3), [4294967295,4294967295,4294967295,4294901760,4294901760,4294901760,2164260863,2164260863,2164260863]);
+Bitmap: [4294967295,4294967295,4294967295,4294901760,4294901760,4294901760,2164260863,2164260863,2164260863]
+
+// bData.setVector((x=0, y=0, w=3, h=3), [4294901760,4294901760,4294901760,4294967295,4294967295,4294967295,2164260863,2164260863,2164260863,4294901760]);
+Bitmap: [4294901760,4294901760,4294901760,4294967295,4294967295,4294967295,2164260863,2164260863,2164260863]
+
+// bData.setVector((x=-10, y=-10, w=100, h=100), [4294967295,4294967295,4294967295,4294901760,4294901760,4294901760,4278255360,4278255360,4278255360]);
+Bitmap: [4294967295,4294967295,4294967295,4294901760,4294901760,4294901760,4278255360,4278255360,4278255360]
+
+// bData.setVector((x=0, y=0, w=0, h=0), []);
+Bitmap: [4294967295,4294967295,4294967295,4294901760,4294901760,4294901760,4278255360,4278255360,4278255360]
+
+// bData.setVector((x=4294967296, y=0, w=3, h=3), [4278255360,4278255360,4278255360,4278255360,4278255360,4278255360,4278255360,4278255360,4278255360]);
+Bitmap: [4294967295,4294967295,4294967295,4294901760,4294901760,4294901760,4278255360,4278255360,4278255360]
+
+// bData.setVector(null, null);
+Error: TypeError: Error #2007: Parameter rect must be non-null.
+Bitmap: [4294967295,4294967295,4294967295,4294901760,4294901760,4294901760,4278255360,4278255360,4278255360]
+
+// bData.setVector((x=0, y=0, w=3, h=3), null);
+Error: TypeError: Error #2007: Parameter imputVector must be non-null.
+Bitmap: [4294967295,4294967295,4294967295,4294901760,4294901760,4294901760,4278255360,4278255360,4278255360]
+
+// bData.setVector((x=0, y=0, w=3, h=3), [4294967295,4294967295,4294967295,4294901760,4294901760,4294901760,4294901760,4294901760]);
+Error: RangeError: Error #2006: The supplied index is out of bounds.
+Bitmap: [4294967295,4294967295,4294967295,4294901760,4294901760,4294901760,4278255360,4278255360,4278255360]
+
+"#;
+        assert!(recover_generic(log.as_bytes()).is_none());
     }
 }

@@ -13,6 +13,18 @@ pub(super) const MIRC_SECTIONS: &[&[u8]] = &[
     b"[popups]",
 ];
 
+/// `nN=%name ...`, one saved variable in a mIRC `[variables]` section.
+pub(super) fn mirc_variable_entry(line: &[u8]) -> bool {
+    let Some(rest) = line.strip_prefix(b"n") else {
+        return false;
+    };
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0
+        && rest
+            .get(digits..)
+            .is_some_and(|tail| tail.starts_with(b"=%"))
+}
+
 /// mIRC events a remote script handles. The `on <level>:<EVENT>:` header is
 /// mIRC's own syntax; the level varies (`1`, `10`, `*`, `@1`) and so does the
 /// event.

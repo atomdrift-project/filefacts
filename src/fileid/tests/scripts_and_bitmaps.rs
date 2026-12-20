@@ -372,6 +372,14 @@ fn binary_batch_prologue_survives_registered_suffixes() {
 }
 
 #[test]
+fn utf16_bom_disguised_batch_is_batch() {
+    let bytes = b"\xff\xfe &cls\r\nsc stop sharedaccess\r\necho open example.org>>cc.dat\r\n";
+    for name in ["sample", "sample.y"] {
+        assert_eq!(file_type(name, bytes), Some(FileType::Batch), "{name}");
+    }
+}
+
+#[test]
 fn dos_binary_with_embedded_batch_text_keeps_binary_type() {
     let mut bytes = [0x90, 0, 1, 2].repeat(25);
     bytes.extend_from_slice(b"\xb4\x4e\xcd\x21\xb4\x40\xcd\x21");

@@ -231,3 +231,15 @@ fn gif_prefixed_repeating_xor_pe_retains_carrier_and_recovers_payload() {
     assert_eq!(id.file_type(), FileType::Gif);
     assert!(id.xor_pe_key().is_none());
 }
+
+#[test]
+fn version_number_tail_is_not_an_unknown_extension() {
+    let mut data = b"\x7fELF\x02\x01\x01".to_vec();
+    data.resize(64, 0);
+    data[16] = 2;
+    data[18] = 62;
+    let bare = detect(Path::new("tool-v0.4.6-linux-x86_64"), &data).unwrap();
+    assert!(!bare.extension_mismatch());
+    let disguised = detect(Path::new("report.2-final.pdfx"), &data).unwrap();
+    assert!(disguised.extension_mismatch());
+}

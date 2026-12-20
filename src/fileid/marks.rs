@@ -73,6 +73,15 @@ pub(super) fn unmistakable(sniff: &Sniff<'_>) -> Option<FileType> {
     if looks_like_yara(head) {
         return Some(FileType::Yara);
     }
+    // A proxy auto-config script. The browser calls this exact entry point,
+    // and the file is often served as `.pac`, `.dat` or with no name at all,
+    // with one huge host list that leaves the scorer few other tokens.
+    if head.split(|&b| b == b'\n').any(|line| {
+        line.trim_ascii_start()
+            .starts_with(b"function FindProxyForURL(")
+    }) {
+        return Some(FileType::JavaScript);
+    }
     None
 }
 
@@ -151,6 +160,12 @@ fn looks_like_makefile(head: &[u8]) -> bool {
             || (line.starts_with(b"from ") && line.windows(8).any(|word| word == b" import "))
     });
 
+    // `public:` above tab-indented members is a C++ access specifier, not a
+    // target and its recipe, when the preprocessor lines say this is C++.
+    let c_preprocessor = head
+        .split(|&byte| byte == b'\n')
+        .any(|line| line.starts_with(b"#include <") || line.starts_with(b"#pragma once"));
+
     for line in head.split(|&byte| byte == b'\n') {
         let trimmed = line.trim_ascii();
         if trimmed.is_empty() || trimmed.starts_with(b"#") {
@@ -213,6 +228,8 @@ fn looks_like_makefile(head: &[u8]) -> bool {
                 python_import && matches!(target, b"try" | b"except" | b"else" | b"finally");
             // A colon inside quoted/subscripted source expressions is not
             // evidence of a make target (e.g. exec(code, {'stream': s})).
+            let access_specifier =
+                c_preprocessor && matches!(target, b"public" | b"private" | b"protected");
             let source_expression = target
                 .iter()
                 .any(|b| matches!(b, b'\'' | b'"' | b'[' | b']'))
@@ -225,9 +242,14 @@ fn looks_like_makefile(head: &[u8]) -> bool {
             ]
             .iter()
             .any(|header| target.eq_ignore_ascii_case(header));
+            // `a:link {` opens a stylesheet rule; no make rule line ends
+            // in an opening brace.
+            let opens_block = trimmed.ends_with(b"{");
             if !target.is_empty()
+                && !opens_block
                 && !target.iter().any(u8::is_ascii_whitespace)
                 && !source_expression
+                && !access_specifier
                 && !python_suite
                 && !mail_header
             {

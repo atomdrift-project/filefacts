@@ -107,13 +107,21 @@ pub(super) fn head_is_text(data: &[u8]) -> bool {
     }
 }
 
+/// A Windows Script Host script padded with control bytes in its comments and
+/// strings, which the host runs regardless. It stays 7-bit with no NUL, unlike
+/// machine code, and names the host's object factory.
+fn is_padded_wsh_script(data: &[u8]) -> bool {
+    let window = data.get(..64 * 1024).unwrap_or(data);
+    window.is_ascii() && !window.contains(&0) && contains_ci(window, b"CreateObject(")
+}
+
 /// Object code, not text in any encoding: [`is_binary`] over the scorer's
 /// head window past a UTF-8 byte-order mark. UTF-16 text is mostly NULs and
 /// would otherwise look the same; a BOM or a lane of NULs keeps that as text.
 pub(super) fn is_object_code(data: &[u8]) -> bool {
     let body = strip_utf8_bom(data);
     let head = body.get(..SCAN_LIMIT).unwrap_or(body);
-    is_binary(head, Controls::Text) && !looks_like_utf16_text(head)
+    is_binary(head, Controls::Text) && !looks_like_utf16_text(head) && !is_padded_wsh_script(data)
 }
 
 /// UTF-16 text, which the byte-oriented scorer cannot read. Content cannot

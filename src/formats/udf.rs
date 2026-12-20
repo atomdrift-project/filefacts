@@ -40,6 +40,8 @@ use super::iso::SECTOR;
 const ANCHOR_SECTOR: usize = 256;
 /// Cap on descriptors read from the main volume descriptor sequence.
 const MAX_VDS_DESCRIPTORS: usize = 64;
+/// Cap on partition maps read from the Logical Volume Descriptor.
+const MAX_PARTITION_MAPS: u32 = 8;
 /// Cap on directories visited during the file-tree walk.
 const MAX_DIRS: usize = 8192;
 /// Cap on tree depth.
@@ -123,6 +125,7 @@ pub(super) fn extract(bytes: &[u8], values: &mut Values, metrics: &mut Metrics) 
                     // logical_volume_contents_use is a long_ad pointing at
                     // the File Set Descriptor.
                     file_set: LongAd::parse(sector.get(248..264)),
+                    metadata: metadata_map(sector),
                 });
             }
             _ => {}
@@ -178,7 +181,7 @@ pub(super) fn extract(bytes: &[u8], values: &mut Values, metrics: &mut Metrics) 
         return facts;
     };
 
-    let vol = Volume {
+    let mut vol = Volume {
         bytes,
         partition_start: part.start,
         block_size: if lv.block_size == 0 {
@@ -186,7 +189,11 @@ pub(super) fn extract(bytes: &[u8], values: &mut Values, metrics: &mut Metrics) 
         } else {
             lv.block_size
         },
+        metadata: None,
     };
+    vol.metadata = lv
+        .metadata
+        .map(|map| (map.partition, metadata_extents(&vol, map.location)));
 
     // File Set Descriptor → root directory ICB.
     let Some(fsd) = vol.block(fsd_ad.location) else {
@@ -252,6 +259,7 @@ struct LogicalVolume {
     domain: String,
     revision: Option<String>,
     file_set: Option<LongAd>,
+    metadata: Option<MetadataMap>,
 }
 
 struct ExtentAd {
@@ -324,28 +332,121 @@ fn domain_revision(raw: Option<&[u8]>) -> Option<String> {
     Some(format!("{}.{:02x}", rev >> 8, rev & 0xff))
 }
 
+/// The UDF 2.50 Metadata Partition map: a partition reference whose blocks
+/// live inside a file of the physical partition. Windows writes the file set,
+/// every file entry and every directory there.
+#[derive(Clone, Copy)]
+struct MetadataMap {
+    /// Partition reference number that addresses the metadata partition.
+    partition: u16,
+    /// Physical block of the metadata file's File Entry.
+    location: u32,
+}
+
+/// Find a "*UDF Metadata Partition" map in a Logical Volume Descriptor.
+fn metadata_map(lvd: &[u8]) -> Option<MetadataMap> {
+    let count = u32_le(lvd, 268)?.min(MAX_PARTITION_MAPS);
+    let mut at = 440_usize;
+    for partition in 0..count {
+        let kind = *lvd.get(at)?;
+        let len = usize::from(*lvd.get(at + 1)?);
+        if len == 0 {
+            return None;
+        }
+        if kind == 2 && lvd.get(at + 5..at + 28) == Some(b"*UDF Metadata Partition") {
+            return Some(MetadataMap {
+                partition: u16::try_from(partition).ok()?,
+                location: u32_le(lvd, at + 40)?,
+            });
+        }
+        at = at.checked_add(len)?;
+    }
+    None
+}
+
+/// The metadata file's extents as (physical block, block count), in order.
+fn metadata_extents(vol: &Volume<'_>, location: u32) -> Vec<(u32, u32)> {
+    let Some(block) = vol.physical(location) else {
+        return Vec::new();
+    };
+    let extended = match u16_le(block, 0) {
+        Some(tag::FILE_ENTRY) => false,
+        Some(tag::EXTENDED_FILE_ENTRY) => true,
+        _ => return Vec::new(),
+    };
+    let ea_off = if extended { 208 } else { 168 };
+    let (Some(l_ea), Some(l_ad)) = (u32_le(block, ea_off), u32_le(block, ea_off + 4)) else {
+        return Vec::new();
+    };
+    let Some(ads) = (ea_off + 8)
+        .checked_add(sat_usize(l_ea))
+        .and_then(|start| block.get(start..start.checked_add(sat_usize(l_ad))?))
+    else {
+        return Vec::new();
+    };
+    // short_ad: length (high two bits are the extent type), then position.
+    ads.as_chunks::<8>()
+        .0
+        .iter()
+        .filter_map(|ad| Some((u32_le(ad, 4)?, u32_le(ad, 0)? & 0x3FFF_FFFF)))
+        .take_while(|&(_, len)| len > 0)
+        .map(|(start, len)| (start, len.div_ceil(vol.block_size)))
+        .collect()
+}
+
 /// Partition-relative addressing. UDF allocation descriptors are logical
 /// block numbers within a partition, not absolute sectors.
 struct Volume<'a> {
     bytes: &'a [u8],
     partition_start: u32,
     block_size: u32,
+    /// The metadata partition's reference number and extents, when mapped.
+    metadata: Option<(u16, Vec<(u32, u32)>)>,
 }
 
 impl<'a> Volume<'a> {
-    /// Where logical block `block` starts in the image; `None` past `u64`.
-    fn byte_offset(&self, block: u32) -> Option<u64> {
+    /// The physical-partition block holding `block` of partition `reference`.
+    /// `None` (a short_ad, or an ICB) means the partition of the entries and
+    /// directories, which is the metadata partition when one is mapped.
+    fn resolve(&self, reference: Option<u16>, block: u32) -> Option<u32> {
+        let Some((partition, extents)) = &self.metadata else {
+            return Some(block);
+        };
+        if reference.is_some_and(|r| r != *partition) {
+            return Some(block);
+        }
+        let mut left = block;
+        for &(start, blocks) in extents {
+            if left < blocks {
+                return start.checked_add(left);
+            }
+            left -= blocks;
+        }
+        None
+    }
+
+    /// Where physical-partition block `block` starts in the image.
+    fn physical_offset(&self, block: u32) -> Option<u64> {
         (u64::from(self.partition_start) + u64::from(block)).checked_mul(u64::from(self.block_size))
     }
 
-    fn block(&self, block: u32) -> Option<&'a [u8]> {
-        let start = usize::try_from(self.byte_offset(block)?).ok()?;
+    fn physical(&self, block: u32) -> Option<&'a [u8]> {
+        let start = usize::try_from(self.physical_offset(block)?).ok()?;
         let len = sat_usize(self.block_size);
         self.bytes.get(start..start.checked_add(len)?)
     }
 
-    fn range(&self, block: u32, len: usize) -> Option<&'a [u8]> {
-        let start = usize::try_from(self.byte_offset(block)?).ok()?;
+    /// Where logical block `block` starts in the image; `None` past `u64`.
+    fn byte_offset(&self, reference: Option<u16>, block: u32) -> Option<u64> {
+        self.physical_offset(self.resolve(reference, block)?)
+    }
+
+    fn block(&self, block: u32) -> Option<&'a [u8]> {
+        self.physical(self.resolve(None, block)?)
+    }
+
+    fn range(&self, reference: Option<u16>, block: u32, len: usize) -> Option<&'a [u8]> {
+        let start = usize::try_from(self.byte_offset(reference, block)?).ok()?;
         let end = start.checked_add(len.min(MAX_DIR_EXTENT))?;
         self.bytes.get(start..end.min(self.bytes.len()))
     }
@@ -357,9 +458,10 @@ struct FileEntry {
     info_length: u64,
     permissions: u32,
     mtime_unix: Option<i64>,
-    /// First data extent as (length, block), when the file's bytes are one contiguous run
-    /// outside the entry itself.
-    first_extent: Option<(u32, u32)>,
+    /// First data extent as (length, block, partition), when the file's bytes
+    /// are one contiguous run outside the entry itself. A short_ad names no
+    /// partition: it shares the entry's.
+    first_extent: Option<(u32, u32, Option<u16>)>,
     /// Data stored inline in the entry (AD type 3).
     embedded: bool,
 }
@@ -395,7 +497,11 @@ fn parse_file_entry(block: &[u8]) -> Option<FileEntry> {
             // short_ad (length u32, position u32) and long_ad (length u32,
             // block u32, partition u16, impl [6]) both open with the length,
             // whose high 2 bits are the extent type, then the block.
-            0 | 1 => Some((u32_le(ads, 0)? & 0x3FFF_FFFF, u32_le(ads, 4)?)),
+            0 | 1 => Some((
+                u32_le(ads, 0)? & 0x3FFF_FFFF,
+                u32_le(ads, 4)?,
+                if ad_type == 1 { u16_le(ads, 8) } else { None },
+            )),
             _ => None,
         }
     };
@@ -498,7 +604,7 @@ impl<'a, 'v> TreeWalk<'a, 'v> {
             } else {
                 entry
                     .first_extent
-                    .and_then(|(len, blk)| self.vol.range(blk, sat_usize(len)))
+                    .and_then(|(len, blk, part)| self.vol.range(part, blk, sat_usize(len)))
             };
             let Some(data) = data else { continue };
             let Some(left) = self.dir_budget.checked_sub(data.len()) else {
@@ -546,7 +652,7 @@ impl<'a, 'v> TreeWalk<'a, 'v> {
         let offset = entry
             .first_extent
             .filter(|_| !entry.embedded)
-            .and_then(|(_, blk)| self.vol.byte_offset(blk));
+            .and_then(|(_, blk, part)| self.vol.byte_offset(part, blk));
         let entry_type = match entry.file_type {
             4 => EntryType::Directory,
             12 => EntryType::Symlink,

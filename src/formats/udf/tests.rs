@@ -79,6 +79,7 @@ fn directories_naming_each_other_are_queued_once() {
         bytes: &bytes,
         partition_start: 0,
         block_size: SECTOR as u32,
+        metadata: None,
     };
     let mut walk = TreeWalk::new(&vol);
     walk.run(0);
@@ -117,6 +118,7 @@ fn walk_stops_at_dir_and_path_budgets() {
         bytes: &bytes,
         partition_start: 0,
         block_size: SECTOR as u32,
+        metadata: None,
     };
 
     let mut walk = TreeWalk::new(&vol);
@@ -170,6 +172,7 @@ fn walks_partition_relative_udf_file_extents() {
             bytes: &bytes,
             partition_start: 1,
             block_size: SECTOR as u32,
+            metadata: None,
         };
         let mut walk = TreeWalk::new(&vol);
         walk.run(0);
@@ -193,8 +196,40 @@ fn block_addresses_past_u64_are_absent_not_wrapped() {
         bytes: &bytes,
         partition_start: u32::MAX,
         block_size: u32::MAX,
+        metadata: None,
     };
-    assert_eq!(vol.byte_offset(u32::MAX), None);
+    assert_eq!(vol.byte_offset(None, u32::MAX), None);
     assert!(vol.block(u32::MAX).is_none());
-    assert!(vol.range(u32::MAX, 16).is_none());
+    assert!(vol.range(None, u32::MAX, 16).is_none());
+}
+
+/// UDF 2.50 keeps entries and directories inside the metadata file. Their
+/// block numbers index that file, not the physical partition.
+#[test]
+fn metadata_partition_blocks_resolve_through_the_metadata_file() {
+    let mut lvd = vec![0_u8; SECTOR];
+    lvd[268..272].copy_from_slice(&2_u32.to_le_bytes());
+    lvd[440] = 1; // type 1 physical map
+    lvd[441] = 6;
+    lvd[446] = 2; // type 2 map
+    lvd[447] = 64;
+    lvd[451..474].copy_from_slice(b"*UDF Metadata Partition");
+    lvd[486..490].copy_from_slice(&7_u32.to_le_bytes());
+    let map = metadata_map(&lvd).unwrap();
+    assert_eq!((map.partition, map.location), (1, 7));
+
+    // The metadata file (entry at block 7) occupies blocks 9 and 10.
+    let mut bytes = vec![0_u8; 16 * SECTOR];
+    directory_entry(&mut bytes, 7, 9, 2 * SECTOR as u32);
+    let mut vol = Volume {
+        bytes: &bytes,
+        partition_start: 0,
+        block_size: SECTOR as u32,
+        metadata: None,
+    };
+    vol.metadata = Some((map.partition, metadata_extents(&vol, map.location)));
+    assert_eq!(vol.resolve(None, 1), Some(10));
+    assert_eq!(vol.resolve(Some(1), 0), Some(9));
+    assert_eq!(vol.resolve(Some(0), 3), Some(3));
+    assert_eq!(vol.resolve(None, 2), None);
 }

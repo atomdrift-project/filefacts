@@ -64,6 +64,8 @@ fn mime_message(sniff: &Sniff<'_>) -> bool {
     }
     let mut seen = [false; REQUIRED_FIELDS.len()];
     let mut has_field = false;
+    // The required field whose value has not appeared yet.
+    let mut folding = None;
     let data = strip_utf8_bom(sniff.data);
     // Exports sometimes wrap the entire message in a quote. Treat that
     // wrapper as framing only when the message also ends with a quote.
@@ -82,17 +84,27 @@ fn mime_message(sniff: &Sniff<'_>) -> bool {
             return seen.into_iter().all(|field| field);
         }
         if has_field && matches!(line.first(), Some(b' ' | b'\t')) {
+            // A header may fold its whole value onto the next line.
+            if !line.trim_ascii().is_empty()
+                && let Some(seen) = folding.take().and_then(|field| seen.get_mut(field))
+            {
+                *seen = true;
+            }
             continue;
         }
         if !is_rfc822_field_line(line) {
             return false;
         }
         has_field = true;
-        for (seen, field) in seen.iter_mut().zip(REQUIRED_FIELDS) {
-            *seen |= starts_ci(line, field)
-                && line
-                    .get(field.len()..)
-                    .is_some_and(|value| !value.trim_ascii().is_empty());
+        folding = None;
+        for (index, (seen, field)) in seen.iter_mut().zip(REQUIRED_FIELDS).enumerate() {
+            if !starts_ci(line, field) {
+                continue;
+            }
+            match line.get(field.len()..) {
+                Some(value) if !value.trim_ascii().is_empty() => *seen = true,
+                _ => folding = Some(index),
+            }
         }
     }
     false

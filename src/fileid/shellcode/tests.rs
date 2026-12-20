@@ -151,3 +151,23 @@ fn utf8_text_is_not_call_pop() {
     let text = "译文译文译文译文译文译文译文译文译文译文".as_bytes();
     assert_eq!(detect(text), None);
 }
+
+#[test]
+fn cld_before_the_getpc_call_is_still_getpc() {
+    // cld; call $+5; pop eax
+    let sc = detect(&blob(&[0xFC, 0xE8, 0, 0, 0, 0, 0x58], 64)).expect("cld + call/pop");
+    assert_eq!(sc.getpc, GetPc::CallPop);
+    assert_eq!(sc.offset, 6);
+    // cld; call over a data word onto a jmp/call/pop decoder stub.
+    let mut data = blob(&[0xFC, 0xE8, 4, 0, 0, 0, 1, 2, 3, 4], 64);
+    data[10..13].copy_from_slice(&[0xEB, 0x10, 0x5E]);
+    let call = 10 + 0x12;
+    data[call] = 0xE8;
+    let back = -((call + 5 - 12) as i32);
+    data[call + 1..call + 5].copy_from_slice(&back.to_le_bytes());
+    let sc = detect(&data).expect("cld + call over data + jmp/call/pop");
+    assert_eq!(sc.getpc, GetPc::JmpCallPop);
+    assert_eq!(sc.offset, 12);
+    // A `cld` with no GetPC behind it is not code.
+    assert_eq!(detect(&blob(&[0xFC, 0x90, 0x90], 64)), None);
+}

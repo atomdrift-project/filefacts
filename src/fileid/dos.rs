@@ -61,7 +61,7 @@ pub(super) fn looks_like_fat_boot_sector(data: &[u8]) -> bool {
 /// only one that fits a COM image is worth reading.
 pub(super) fn looks_like_dos_com(sniff: &Sniff<'_>) -> bool {
     let data = sniff.data;
-    if data.len() > DOS_COM_MAX_SIZE || is_omf_record_stream(data) {
+    if data.len() > DOS_COM_MAX_SIZE || is_omf_record_stream(data) || is_foreign_container(data) {
         return false;
     }
     let not_text = || sniff.binary_not_source() || std::str::from_utf8(data).is_err();
@@ -74,6 +74,18 @@ pub(super) fn looks_like_dos_com(sniff: &Sniff<'_>) -> bool {
     };
     (not_text() && (adjacent_service_call() || has_entry_dos_service_call(data)))
         || looks_like_dos_com_overwriter(data)
+}
+
+/// A compressed or signed container whose opaque body carries `int 21h` byte
+/// pairs by chance: a Windows delta-compressed manifest (`DCM\x01` wrapping a
+/// `PA30` patch), or an Apple Image4 payload (a DER SEQUENCE whose first
+/// element is the IA5String `IM4P`).
+fn is_foreign_container(data: &[u8]) -> bool {
+    data.starts_with(b"DCM\x01PA30")
+        || (data.first() == Some(&0x30)
+            && data
+                .get(..12)
+                .is_some_and(|head| head.windows(6).any(|w| w == b"\x16\x04IM4P")))
 }
 
 /// An OMF object (`80h` THEADR / `82h` LHEADR naming its module) or OMF

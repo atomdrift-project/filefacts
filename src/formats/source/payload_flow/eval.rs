@@ -653,6 +653,11 @@ impl<'s> Analysis<'s> {
         if receiver.is_some() && args.is_empty() && model.metadata_methods.contains(&method) {
             return 0;
         }
+        // A detached signature proves possession of the signing key without
+        // disclosing it, so only the signed message's origins carry on.
+        if name.ends_with("sign.detached") {
+            return bits.first().copied().unwrap_or(0);
+        }
         if is(model.process_calls)
             && args
                 .first()

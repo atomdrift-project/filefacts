@@ -77,8 +77,47 @@ fn target_and_recipe_must_be_related_text() {
 /// A MASM listing's `LABEL:` followed by a tab-indented instruction is not a
 /// make target with a recipe.
 #[test]
+fn css_pseudo_class_rule_is_not_a_target() {
+    assert!(!looks_like_makefile(
+        b"<style>\na:link {\n\ttext-decoration: none;\n}\na:hover {\r\n\tcolor: #666;\r\n}\n</style>\n"
+    ));
+    assert!(looks_like_makefile(b"out/${NAME}: main.c\n\tcc main.c\n"));
+}
+
+#[test]
 fn assembler_listing_is_not_a_makefile() {
     let listing = b"DATA_1E\t\tEQU\t4\nCODE_SEG\tSEGMENT\n\t\tASSUME\tCS:CODE_SEG\nSTART:\n\t\tJMP\tDECRYPT\n";
     assert!(!looks_like_makefile(listing));
     assert!(looks_like_makefile(b"all:\n\tcc main.c\n"));
+}
+
+#[test]
+fn cpp_access_specifiers_are_not_make_targets() {
+    let header = b"#pragma once\n#include <Windows.h>\nclass Vec3 final\n{\npublic:\n\tfloat x, y, z;\nprivate:\n\tchar pad[4];\n};\n";
+    assert!(!looks_like_makefile(header));
+    // A make target that happens to be called `public` still counts.
+    assert!(looks_like_makefile(b"public:\n\tcp -r static public\n"));
+}
+
+#[test]
+fn proxy_auto_config_without_a_js_name_is_javascript() {
+    let pac = b"function FindProxyForURL(url, host) {\n var list = [\"a.example\"];\n return \"DIRECT\";\n}\n";
+    for name in ["846954001eca43d1a90802192fadf318", "wpad.pac", "wpad.dat"] {
+        assert_eq!(
+            detect(Path::new(name), pac).map(|d| d.file_type),
+            Some(FileType::JavaScript),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn control_byte_padding_does_not_hide_a_wsh_script() {
+    let mut script = b"'".to_vec();
+    script.extend([3u8; 200]);
+    script.extend(b"\r\nSet fso = CreateObject(\"Scripting.FileSystemObject\")\r\nfso.DeleteFile WScript.ScriptFullName\r\n");
+    assert_eq!(
+        detect(Path::new("worm.vbs"), &script).map(|d| d.file_type),
+        Some(FileType::Vbs)
+    );
 }

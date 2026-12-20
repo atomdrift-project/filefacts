@@ -204,6 +204,19 @@ pub(super) fn binary_batch_prologue(sniff: &Sniff<'_>) -> bool {
     batch_opener(first) && sniff.evidence().verdict() == Some(FileType::Batch)
 }
 
+/// A UTF-16LE byte-order mark glued onto ASCII makes editors and scanners
+/// decode the file as CJK text, while cmd.exe still runs the `&cls` and
+/// everything after it.
+pub(super) fn bom_disguised_batch(data: &[u8]) -> bool {
+    data.strip_prefix(b"\xff\xfe").is_some_and(|body| {
+        let body = body.get(..WINDOW).unwrap_or(body);
+        body.trim_ascii_start()
+            .get(..4)
+            .is_some_and(|word| word.eq_ignore_ascii_case(b"&cls"))
+            && !body.contains(&0)
+    })
+}
+
 /// A bare HTML opener followed by REM and a batch body is a DOS-script
 /// prologue, not a page containing a script example. Keep actual markup
 /// documents in the HTML parser. This does not assert browser activation.
@@ -291,6 +304,7 @@ impl Evidence {
         }
         let first_line = self.lines + 1;
         let mut after_mirc_section = false;
+        let mut in_mirc_variables = false;
         // A trailing `^` continues a batch command onto the next line;
         // obfuscators split words with it (`S^` / `ET x=1`).
         let mut carry: Vec<u8> = Vec::new();
@@ -405,12 +419,18 @@ impl Evidence {
             }
 
             // mIRC saves scripts as INI: `[script]`, then `n0=`, `n1=`...
-            let mirc = if after_mirc_section && starts_ci(line, b"n0=") {
+            // A saved variables file has nothing but `nN=%name value`.
+            let mirc = if (after_mirc_section && starts_ci(line, b"n0="))
+                || (in_mirc_variables && mirc_variable_entry(line))
+            {
                 Grade::Strong
             } else {
                 mirc_line(line)
             };
             after_mirc_section = MIRC_SECTIONS.iter().any(|s| line.eq_ignore_ascii_case(s));
+            if line.starts_with(b"[") {
+                in_mirc_variables = line.eq_ignore_ascii_case(b"[variables]");
+            }
             self.mirc.add(mirc);
             let ircii = ircii_line(line);
             self.ircii.add(ircii);
@@ -701,7 +721,7 @@ mod irc;
 mod vbs;
 
 use batch::{batch_line, batch_opener, count_env_refs};
-use irc::{MIRC_SECTIONS, ircii_line, mirc_line};
+use irc::{MIRC_SECTIONS, ircii_line, mirc_line, mirc_variable_entry};
 use vbs::{VB_NET_BLOCKS, vbs_line, vbs_object_expr};
 
 #[cfg(test)]

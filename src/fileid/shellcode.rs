@@ -11,6 +11,9 @@
 //! - **jmp/call/pop** — `EB rel8` forward onto `E8 rel32` that calls back
 //!   to just past the `jmp`, where `pop reg` collects the address after the
 //!   call.
+//! - A leading `cld` (`FC`) may precede the call, which may also skip over
+//!   stored bytes onto a jmp/call/pop stub. It adds one fixed byte to the odds
+//!   below, so it only lowers them.
 //! - **FPU environment** — an x87 instruction, then `fnstenv [esp-0Ch]`
 //!   (`D9 74 24 F4`), then `pop reg`: the saved FPU instruction pointer
 //!   lands on the stack top.
@@ -110,6 +113,14 @@ pub(crate) struct Shellcode {
     pub(crate) arch: Arch,
 }
 
+impl Shellcode {
+    /// The same find, made `by` bytes further into the file.
+    const fn shifted(mut self, by: usize) -> Self {
+        self.offset += by;
+        self
+    }
+}
+
 /// Recognise headerless x86 / x86-64 code by its opening GetPC idiom or an
 /// x86-64 PEB read.
 pub(crate) fn detect(data: &[u8]) -> Option<Shellcode> {
@@ -118,8 +129,26 @@ pub(crate) fn detect(data: &[u8]) -> Option<Shellcode> {
     }
     call_pop(data)
         .or_else(|| jmp_call_pop(data))
+        .or_else(|| cld_prefixed(data))
         .or_else(|| fpu_env(data))
         .or_else(|| peb_gs(data))
+}
+
+/// `cld` ahead of the GetPC call, the opening Metasploit and Cobalt Strike
+/// stubs share. The call lands on a `pop`, or skips a key or length stored in
+/// the code and lands on a jmp/call/pop decoder.
+fn cld_prefixed(data: &[u8]) -> Option<Shellcode> {
+    let [0xFC, body @ ..] = data else {
+        return None;
+    };
+    if let Some(sc) = call_pop(body) {
+        return Some(sc.shifted(1));
+    }
+    let [0xE8, ..] = body else {
+        return None;
+    };
+    let target = usize::try_from(rel32(body, 1)?).ok()?.checked_add(5)?;
+    jmp_call_pop(body.get(target..)?).map(|sc| sc.shifted(target + 1))
 }
 
 /// `E8 rel32` at 0 onto an in-file `pop reg` with code after it.

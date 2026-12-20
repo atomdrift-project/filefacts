@@ -280,3 +280,22 @@ fn opaque_data_named_exe_is_still_a_mismatch() {
     assert_eq!(det.file_type, crate::FileType::Data);
     assert!(det.extension_mismatch());
 }
+
+#[test]
+fn image4_payload_with_dos_service_bytes_is_not_dos_com() {
+    let mut data = b"\x30\x82\x00\x40\x16\x04IM4P\x16\x04dtre".to_vec();
+    data.resize(512, 0);
+    data[0x100..0x104].copy_from_slice(&[0xB4, 0x4C, 0xCD, 0x21]);
+    assert!(!is_com(&data));
+    // Without the IM4P tag the same bytes are an ordinary COM candidate.
+    data[6..10].copy_from_slice(b"XXXX");
+    assert!(is_com(&data));
+}
+
+#[test]
+fn delta_compressed_manifest_is_not_dos_com() {
+    let mut data = b"DCM\x01PA30".to_vec();
+    data.resize(512, 0x80);
+    data[0x100..0x104].copy_from_slice(&[0xB4, 0x4C, 0xCD, 0x21]);
+    assert!(!is_com(&data));
+}
