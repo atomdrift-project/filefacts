@@ -1059,12 +1059,16 @@ fn run_extraction(
             formats::references::browser::extend(cache, &mut references);
         }
         if file_type == FileType::Html {
-            for (value, offset) in embedded_sources::html::external_scripts(bytes).take(128) {
+            for load in embedded_sources::html::external_loads(bytes).take(128) {
                 formats::references::browser::push_reference(
                     &mut references,
-                    value.into(),
-                    "browser.html-script",
-                    offset,
+                    load.url.into_owned(),
+                    if load.frame {
+                        "browser.html-frame"
+                    } else {
+                        "browser.html-script"
+                    },
+                    load.offset,
                 );
             }
         }

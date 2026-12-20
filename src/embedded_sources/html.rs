@@ -70,26 +70,60 @@ pub(super) struct Script {
     external_source: Option<Range<usize>>,
 }
 
-pub(crate) fn external_scripts(page: &[u8]) -> impl Iterator<Item = (&str, usize)> {
+/// A URL an element of a page loads when the page opens.
+pub(crate) struct ExternalLoad<'a> {
+    /// The `src` value, character references decoded.
+    pub(crate) url: Cow<'a, str>,
+    /// Where the value starts in the page.
+    pub(crate) offset: usize,
+    /// A nested browsing context (`<iframe>`, `<frame>`), not a script.
+    pub(crate) frame: bool,
+}
+
+/// What the `<script src>`, `<iframe src>` and `<frame src>` elements of an
+/// HTML page load, scripts first.
+pub(crate) fn external_loads(page: &[u8]) -> impl Iterator<Item = ExternalLoad<'_>> {
     let has_base = page
         .windows(b"<base".len())
         .any(|bytes| bytes.eq_ignore_ascii_case(b"<base"));
-    script_bodies(page, false)
+    let (scripts, frames) = elements(page, false);
+    scripts
         .into_iter()
-        .filter_map(move |script| {
-            script.scope?;
-            let range = script.external_source?;
+        .filter_map(|script| script.scope.and(script.external_source))
+        .map(|range| (range, false))
+        .chain(frames.into_iter().map(|range| (range, true)))
+        .filter_map(move |(range, frame)| {
             let raw = std::str::from_utf8(span(page, range.clone())).ok()?;
-            let value = raw.trim_ascii();
-            // Entity references and a document base require additional resolution.
-            if value.contains('&') || has_base && !value.starts_with("http") {
+            let url = decoded(raw.trim_ascii());
+            // A document base changes what a relative URL names.
+            if has_base && !url.starts_with("http") && !url.starts_with("//") {
                 return None;
             }
-            Some((
-                value,
-                range.start + raw.len() - raw.trim_ascii_start().len(),
-            ))
+            Some(ExternalLoad {
+                url,
+                offset: range.start + raw.len() - raw.trim_ascii_start().len(),
+                frame,
+            })
         })
+}
+
+/// An attribute value with its numeric and predefined character references
+/// decoded. Any other `&` is literal, as it is in a query string.
+fn decoded(value: &str) -> Cow<'_, str> {
+    let Some(first) = value.find('&') else {
+        return Cow::Borrowed(value);
+    };
+    let (head, mut rest) = value.split_at(first);
+    let mut out = String::with_capacity(value.len());
+    out.push_str(head);
+    while let Some(c) = rest.chars().next() {
+        let (c, len) = xml_reference(rest.as_bytes())
+            .filter(|_| c == '&')
+            .unwrap_or((c, c.len_utf8()));
+        out.push(c);
+        rest = rest.get(len..).unwrap_or_default();
+    }
+    Cow::Owned(out)
 }
 
 /// The executable inline scripts of an HTML or SVG page, in page order. The
@@ -151,7 +185,14 @@ fn past(page: &[u8], from: usize, needle: &[u8]) -> usize {
 
 /// Every `<script>` element's body, in page order.
 pub(super) fn script_bodies(page: &[u8], xml: bool) -> Vec<Script> {
+    elements(page, xml).0
+}
+
+/// Every `<script>` element, and the `src` range of every frame an HTML page
+/// opens, each in page order.
+fn elements(page: &[u8], xml: bool) -> (Vec<Script>, Vec<Range<usize>>) {
     let mut scripts = Vec::new();
+    let mut frames = Vec::new();
     let mut at = 0;
     let mut template_depth = 0usize;
     while let Some(found) = memchr::memchr(b'<', tail(page, at)) {
@@ -201,6 +242,9 @@ pub(super) fn script_bodies(page: &[u8], xml: bool) -> Vec<Script> {
         if !xml && tag.name.eq_ignore_ascii_case(b"template") {
             template_depth += 1;
         }
+        if !xml && template_depth == 0 && is_frame(tag.name) {
+            frames.extend(tag.src.clone());
+        }
         if tag.name.eq_ignore_ascii_case(b"script") {
             let close = if xml && tag.self_closing {
                 // An empty element: no body, but still a script element.
@@ -229,7 +273,11 @@ pub(super) fn script_bodies(page: &[u8], xml: bool) -> Vec<Script> {
             at = end;
         }
     }
-    scripts
+    (scripts, frames)
+}
+
+fn is_frame(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"iframe") || name.eq_ignore_ascii_case(b"frame")
 }
 
 /// Just past the comment whose text starts at `from` (after `<!--`). HTML also
@@ -344,7 +392,7 @@ fn start_tag(page: &[u8], start: usize) -> Option<StartTag<'_>> {
             tag.kind = value();
         } else if attr.eq_ignore_ascii_case(b"language") {
             tag.language = value();
-        } else if tag.name.eq_ignore_ascii_case(b"script")
+        } else if (tag.name.eq_ignore_ascii_case(b"script") || is_frame(tag.name))
             && attr.eq_ignore_ascii_case(b"src")
             && tag.src.is_none()
         {
