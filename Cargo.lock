@@ -84,7 +84,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 [[package]]
 name = "binform"
 version = "1.0.0"
-source = "git+https://github.com/atomdrift-project/binform.git#1df05bb4eb4491e56ded98e07570e4b97520a2ea"
+source = "git+https://github.com/atomdrift-project/binform.git#41a2b7632f046e0f7744c7b75a671dde344a707c"
 dependencies = [
  "gimli 0.32.3",
  "iced-x86",
