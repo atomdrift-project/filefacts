@@ -7,7 +7,6 @@
 //! the `binary.*` metrics, the typed function and call views, the PE
 //! API-hash correlation — reads one [`Functions`] value.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -73,7 +72,7 @@ pub(crate) fn recover(image: Option<&binform::Binary<'_>>) -> Option<Native> {
         return None;
     };
     // A panic here would otherwise discard every other fact about the file.
-    let recovery = match crate::panic_guard::catch_infallible(|| {
+    let mut recovery = match crate::panic_guard::catch_infallible(|| {
         binform::recover(image, &binform::Limits::DEFAULT)
     }) {
         Ok(recovery) => recovery,
@@ -101,7 +100,7 @@ pub(crate) fn recover(image: Option<&binform::Binary<'_>>) -> Option<Native> {
             }
         }
     }
-    let (syscalls, call_args) = syscall_facts(image, &recovery);
+    let (syscalls, call_args) = syscall_facts(image, &mut recovery);
     Some(Native {
         functions: Functions {
             recovery,
@@ -118,10 +117,10 @@ pub(crate) fn recover(image: Option<&binform::Binary<'_>>) -> Option<Native> {
 /// call to the libc `syscall()` wrapper whose number argument is constant.
 fn syscall_facts(
     image: &binform::Binary<'_>,
-    recovery: &binform::Recovery,
+    recovery: &mut binform::Recovery,
 ) -> (Vec<SyscallFact>, HashMap<u64, Vec<binform::Value>>) {
     use binform::{Target, Value};
-    let calls = binform::calls(image, &walkable(recovery));
+    let calls = walkable(recovery, |view| binform::calls(image, view));
     // Statically linked binaries reach syscalls either through thin fixed-number
     // wrappers (`mov eax, 42; syscall`) or through a variadic trampoline
     // (`syscall(nr, a0, ...)`, Go `Syscall6`), where the arguments (sockaddr,
@@ -210,13 +209,13 @@ const MAX_WALK_FACTOR: u64 = 2;
 /// ELF), costing that sum in time and in call records. Past
 /// [`MAX_WALK_FACTOR`], each function is walked only up to the next one's
 /// entry, whose own walk covers the code that follows.
-fn walkable(recovery: &binform::Recovery) -> Cow<'_, binform::Recovery> {
+fn walkable<T>(recovery: &mut binform::Recovery, walk: impl FnOnce(&binform::Recovery) -> T) -> T {
     let extent = recovery
         .functions
         .iter()
         .fold(0_u64, |sum, function| sum.saturating_add(function.size));
     if extent <= recovery.code.saturating_mul(MAX_WALK_FACTOR) {
-        return Cow::Borrowed(recovery);
+        return walk(recovery);
     }
     tracing::debug!(
         target: "filefacts::functions",
@@ -224,20 +223,29 @@ fn walkable(recovery: &binform::Recovery) -> Cow<'_, binform::Recovery> {
         code = recovery.code,
         "function extents overlap; call walk clipped at each next entry"
     );
-    let mut clipped = recovery.clone();
-    let nexts: Vec<Option<u64>> = clipped
-        .functions
-        .iter()
-        .skip(1)
-        .map(|function| Some(function.entry))
-        .chain([None])
-        .collect();
-    for (function, next) in clipped.functions.iter_mut().zip(nexts) {
-        if let Some(gap) = next.and_then(|next| next.checked_sub(function.entry)) {
-            function.size = function.size.min(gap);
+    // Only extents change. Keep the names, references and decoded instruction
+    // ranges in place, then restore the original sizes for wrapper detection.
+    let mut saved = Vec::new();
+    let mut functions = recovery.functions.iter_mut().enumerate().rev();
+    if let Some((_, last)) = functions.next() {
+        let mut next_entry = last.entry;
+        for (i, function) in functions {
+            if let Some(gap) = next_entry.checked_sub(function.entry)
+                && gap < function.size
+            {
+                saved.push((i, function.size));
+                function.size = gap;
+            }
+            next_entry = function.entry;
         }
     }
-    Cow::Owned(clipped)
+    let result = walk(recovery);
+    for (i, size) in saved {
+        if let Some(function) = recovery.functions.get_mut(i) {
+            function.size = size;
+        }
+    }
+    result
 }
 
 /// Map thin fixed-syscall wrapper entries to the syscall number they issue.

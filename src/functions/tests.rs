@@ -163,11 +163,12 @@ fn overlapping_extents_are_walked_to_the_next_entry() {
         sized(0x1200, 0x100),
     ]);
     tails.code = 0x300;
-    let walked = walkable(&tails);
-    let sizes: Vec<u64> = walked.functions.iter().map(|f| f.size).collect();
-    assert_eq!(sizes, [0x100, 0x100, 0x100]);
+    let sizes =
+        |view: &binform::Recovery| view.functions.iter().map(|f| f.size).collect::<Vec<_>>();
+    assert_eq!(walkable(&mut tails, sizes), [0x100, 0x100, 0x100]);
+    assert_eq!(sizes(&tails), [0x30_0000, 0x20_0000, 0x100]);
 
     // Extents within the factor are walked as recovered.
-    let ordinary = recovery(vec![sized(0x1000, 0x40), sized(0x1030, 0x20)]);
-    assert!(matches!(walkable(&ordinary), std::borrow::Cow::Borrowed(_)));
+    let mut ordinary = recovery(vec![sized(0x1000, 0x40), sized(0x1030, 0x20)]);
+    assert_eq!(walkable(&mut ordinary, sizes), [0x40, 0x20]);
 }

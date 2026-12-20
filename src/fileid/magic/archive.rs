@@ -3,9 +3,6 @@
 
 use std::io::Read;
 
-use aho_corasick::AhoCorasick;
-use std::sync::LazyLock;
-
 use super::{FileType, Sniff};
 use crate::bytes;
 use crate::fileid::ext::names_apk;
@@ -311,59 +308,6 @@ impl ZipMarks {
     }
 }
 
-/// Markers whose bytes anywhere in a zip are evidence when the entry walk
-/// lost the thread, or which gate a costlier check. Found in one pass.
-#[derive(Clone, Copy)]
-enum Marker {
-    ContentTypes,
-    VsixManifest,
-    AppxManifest,
-    AppxBundleManifest,
-    OpenDocumentMime,
-    ComposerJson,
-}
-
-impl Marker {
-    const ALL: [Self; 6] = [
-        Self::ContentTypes,
-        Self::VsixManifest,
-        Self::AppxManifest,
-        Self::AppxBundleManifest,
-        Self::OpenDocumentMime,
-        Self::ComposerJson,
-    ];
-
-    const fn needle(self) -> &'static str {
-        match self {
-            Self::ContentTypes => "[Content_Types].xml",
-            Self::VsixManifest => "extension.vsixmanifest",
-            Self::AppxManifest => "AppxManifest.xml",
-            Self::AppxBundleManifest => "AppxMetadata/AppxBundleManifest.xml",
-            Self::OpenDocumentMime => "application/vnd.oasis.opendocument.",
-            Self::ComposerJson => "composer.json",
-        }
-    }
-}
-
-/// The automaton over every [`Marker`]. The needles are fixed, so a build
-/// failure is a bug here, not something an input can cause.
-static MARKERS: LazyLock<AhoCorasick> = LazyLock::new(|| {
-    AhoCorasick::new(Marker::ALL.map(Marker::needle))
-        .expect("zip markers are a valid Aho-Corasick set")
-});
-
-/// Which [`Marker`]s occur anywhere in `data`, as a bit per marker.
-fn markers_in(data: &[u8]) -> u8 {
-    let mut found = 0u8;
-    for m in MARKERS.find_overlapping_iter(data) {
-        found |= 1 << m.pattern().as_usize();
-        if found.count_ones() as usize == Marker::ALL.len() {
-            break;
-        }
-    }
-    found
-}
-
 /// The zip-based package a name claims, trusted when no member contradicts
 /// it. Office names are absent on purpose: an office extension is a claim,
 /// not the format, and without the OPC marker the file is a zip. `.apk` is
@@ -390,28 +334,28 @@ fn zip_name_claim(sniff: &Sniff<'_>) -> Option<FileType> {
 pub(super) fn classify_pk(sniff: &Sniff<'_>) -> FileType {
     let data = sniff.data;
     let m = ZipMarks::scan(sniff);
-    let found = std::cell::OnceCell::new();
-    let present =
-        |marker: Marker| *found.get_or_init(|| markers_in(data)) & (1 << marker as u8) != 0;
-    // Where the walk lost the thread, a marker's bytes anywhere are the best
-    // evidence left.
-    let loose = |marker: Marker| !m.complete && present(marker);
-    let opc = m.content_types || loose(Marker::ContentTypes);
+    // A complete directory usually needs only the composer.json probe.
+    // Search for each literal on demand, stopping at the first occurrence.
+    // A damaged directory still falls back to searching all the original bytes.
+    let present = |needle: &[u8]| memchr::memmem::find(data, needle).is_some();
+    let loose = |needle: &[u8]| !m.complete && present(needle);
+    let opc = m.content_types || loose(b"[Content_Types].xml");
     // A name that claims an archive, not a document: a zip so named holding
     // an OPC `[Content_Types].xml` stays the archive it says it is.
     let archive_name = sniff.ext_type().is_some_and(|ft| ft.is_archive());
     // An OpenDocument file stores `mimetype` first; an Android package can
     // carry the namespace URI in any of its resources and is not one.
-    let odf = m.mimetype && present(Marker::OpenDocumentMime);
+    let odf = m.mimetype && present(b"application/vnd.oasis.opendocument.");
 
     if go_module::recognized(sniff) {
         FileType::GoModule
     } else if m.android {
         FileType::ApkAndroid
-    } else if m.vsix || loose(Marker::VsixManifest) {
+    } else if m.vsix || loose(b"extension.vsixmanifest") {
         // VSIX and NuGet are OPC zips too; their manifests win.
         FileType::Vsix
-    } else if m.appx || loose(Marker::AppxManifest) || loose(Marker::AppxBundleManifest) {
+    } else if m.appx || loose(b"AppxManifest.xml") || loose(b"AppxMetadata/AppxBundleManifest.xml")
+    {
         // So are MSIX/APPX packages, which carry whole application trees
         // (a bundled Python runtime, helper executables) that only the archive
         // analyzer walks. The manifest is usually written last, past the
@@ -437,7 +381,7 @@ pub(super) fn classify_pk(sniff: &Sniff<'_>) -> FileType {
         FileType::Xpi
     } else if m.jar {
         FileType::Jar
-    } else if present(Marker::ComposerJson) && package_layout::composer_zip(sniff) {
+    } else if present(b"composer.json") && package_layout::composer_zip(sniff) {
         FileType::Composer
     } else {
         FileType::Zip

@@ -347,6 +347,7 @@ pub struct ParsedFile<'a> {
     // Where `extracted` reads and writes the disk cache; `None` when it
     // does not.
     cache: Option<CacheSettings>,
+    archive_text: bool,
     extracted: OnceLock<Extracted>,
     // How many times this `ParsedFile` ran its extraction pipeline.
     // A correctly-implemented `ParsedFile` never reports more than 1
@@ -704,13 +705,16 @@ impl<'a> ParsedFile<'a> {
             // An extraction that stopped at a load-dependent point is
             // returned but not persisted (see `cache_outcome`), so a later
             // healthy run still gets to fill the entry.
-            let variant = extraction_cache_variant(
+            let mut variant = extraction_cache_variant(
                 cache.namespace.as_deref(),
                 self.fileid.file_type(),
                 self.fileid.extension_mismatch(),
                 self.fileid.extension_mismatch_transition(),
                 self.basename.as_deref(),
             );
+            if !self.archive_text {
+                variant.push_str(";archive_text=false");
+            }
             cache::open_with_cache(cache.dir.as_deref(), self.bytes, &variant, || {
                 let extracted = self.run_pipeline();
                 let parse_transient = self
@@ -731,6 +735,7 @@ impl<'a> ParsedFile<'a> {
             self.bytes,
             &self.fileid,
             self.basename.as_deref(),
+            self.archive_text,
             self.tree_cache(),
             self.tree_parse()
                 .and_then(formats::source::TreeParse::diagnostic),
@@ -831,6 +836,7 @@ fn run_extraction(
     bytes: &[u8],
     fileid: &FileId,
     basename: Option<&str>,
+    archive_text: bool,
     tree_cache: Option<&formats::source::TreeCache<'_>>,
     tree_diagnostic: Option<&formats::source::TreeSitterDiagnostic>,
 ) -> Extracted {
@@ -916,6 +922,7 @@ fn run_extraction(
             file_type,
             bytes,
             tree_cache,
+            archive_text,
             formats::ExtractCtx {
                 values: &mut values,
                 strings: &mut strings,
@@ -1130,6 +1137,7 @@ impl<'a> ParsedFile<'a> {
             cfml_parse: OnceLock::new(),
             cancellation: None,
             cache: None,
+            archive_text: true,
             extracted: OnceLock::new(),
             parse_count: AtomicU32::new(0),
         }
@@ -1188,6 +1196,7 @@ pub struct OpenOptions<'a> {
     identification: Identification,
     cancellation: Option<&'a AtomicBool>,
     cache: bool,
+    archive_text: bool,
     cache_settings: CacheSettings,
 }
 
@@ -1211,8 +1220,18 @@ impl<'a> OpenOptions<'a> {
             identification: Identification::Detect,
             cancellation: None,
             cache: false,
+            archive_text: true,
             cache_settings: CacheSettings::default(),
         }
+    }
+
+    /// Enable the fallback strings scan over an archive's own bytes (on by default).
+    /// Container walkers that only consume the index, metadata and member data
+    /// can opt out. The fallback then emits neither text nor a truncation flag.
+    /// Format-specific extractors and non-archive inputs are unaffected.
+    pub fn archive_text(mut self, enabled: bool) -> Self {
+        self.archive_text = enabled;
+        self
     }
 
     /// The file's path, for identification and for `file.basename`.
@@ -1341,6 +1360,7 @@ impl<'a> OpenOptions<'a> {
             .map(|name| name.to_string_lossy().into_owned());
         let mut parsed = ParsedFile::new(bytes, fileid, basename);
         parsed.cancellation = self.cancellation;
+        parsed.archive_text = self.archive_text || !parsed.fileid.file_type().is_archive();
         parsed.cache = self.cache.then(|| self.cache_settings.clone());
         parsed
     }

@@ -3,7 +3,7 @@ use crate::fileid::FileType;
 /// The `(name, requirement, declared text)` of each import.
 fn imports(file_type: FileType, text: &str) -> Vec<(String, Option<String>, String)> {
     let mut sinks = crate::formats::Sinks::default();
-    crate::formats::extract(file_type, text.as_bytes(), None, sinks.ctx()).unwrap();
+    crate::formats::extract(file_type, text.as_bytes(), None, true, sinks.ctx()).unwrap();
     sinks
         .symbols
         .iter()
@@ -74,7 +74,7 @@ fn a_malformed_document_keeps_its_text() {
         (FileType::Yaml, "name: Acme\n  run: curl -s: x\n - a"),
     ] {
         let mut sinks = crate::formats::Sinks::default();
-        let result = crate::formats::extract(file_type, text.as_bytes(), None, sinks.ctx());
+        let result = crate::formats::extract(file_type, text.as_bytes(), None, true, sinks.ctx());
         assert!(result.is_err(), "{text}");
         assert!(!sinks.strings.text.is_empty(), "{text}");
     }

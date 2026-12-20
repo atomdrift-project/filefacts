@@ -269,6 +269,7 @@ pub(crate) fn extract(
     file_type: FileType,
     bytes: &[u8],
     tree_cache: Option<&source::TreeCache<'_>>,
+    archive_text: bool,
     mut ctx: ExtractCtx<'_>,
 ) -> Result<(), Error> {
     // Every file gets the generic byte-level metrics. Format-specific
@@ -877,7 +878,8 @@ pub(crate) fn extract(
     // the parts worth reading, and a byte scan of the weights is noise at
     // tens of milliseconds per MiB.
     let model_weights = file_type == FileType::Gguf;
-    if !file_type.is_structured_data()
+    if archive_text
+        && !file_type.is_structured_data()
         && !compressed_stream
         && !read_in_parts
         && !model_weights

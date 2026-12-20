@@ -694,3 +694,29 @@ fn source_query_timeout_is_not_cached() {
         cache::Computed::Transient(_)
     ));
 }
+
+#[test]
+fn archive_text_is_optional_and_cached_separately() {
+    use std::io::{Cursor, Write};
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("message.txt", stored).unwrap();
+    zip.write_all(b"printable message inside the archive")
+        .unwrap();
+    let bytes = zip.finish().unwrap().into_inner();
+    let dir = tempfile::tempdir().unwrap();
+    let options = OpenOptions::new().cache(true).cache_dir(dir.path());
+    let full = options.open(&bytes);
+    assert!(!full.text().is_empty());
+    let metadata = options.clone().archive_text(false).open(&bytes);
+    assert!(metadata.text().is_empty());
+    assert_eq!(metadata.archive_members()[0].path, "message.txt");
+    assert_eq!(
+        metadata.archive_members().len(),
+        full.archive_members().len()
+    );
+    assert!(!options.open(&bytes).text().is_empty());
+    let text = b"#!/bin/sh\necho ordinary source code\n";
+    assert!(!options.archive_text(false).open(text).text().is_empty());
+}
