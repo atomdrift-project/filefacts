@@ -73,6 +73,55 @@ fn polyglot_zip_extension_with_vbscript_body_detected_as_vbs() {
     assert_eq!(det.extension_type(), Some(FileType::Zip));
 }
 
+/// wormsign.io served 248 MB of JSON as `feed.stix.json.gz` (2026-12-19).
+/// Believing the name sent it to a gzip decoder, which failed, and hood blocked
+/// the download as unscannable.
+#[test]
+fn text_under_a_compressed_name_is_typed_by_its_bytes() {
+    let json = b"{\n  \"type\": \"bundle\",\n  \"objects\": []\n}\n";
+    for ext in ["gz", "bz2", "xz", "zst"] {
+        let det = detect(Path::new(&format!("feed.stix.json.{ext}")), json).unwrap();
+        assert_eq!(det.file_type, FileType::Json, "{ext}");
+        assert!(det.extension_mismatch(), "{ext}");
+    }
+    // hood's spill file keeps only the last extension.
+    assert_detect("hood-3TB4cr.gz", json, FileType::Text);
+    // Not JSON, whatever the inner name says.
+    assert_detect("notes.json.gz", b"nothing to see here\n", FileType::Text);
+}
+
+/// A zstd stream may open with a skippable frame holding any text at all. The
+/// decoder skips it and reads the payload behind it, so it is no text file.
+#[test]
+fn zstd_behind_a_skippable_text_frame_stays_compressed() {
+    let filler = b"just some prose\n".repeat(4096);
+    let mut data = b"\x50\x2a\x4d\x18".to_vec();
+    data.extend_from_slice(&u32::try_from(filler.len()).unwrap().to_le_bytes());
+    data.extend_from_slice(&filler);
+    data.extend(zstd::encode_all(&b"payload"[..], 3).unwrap());
+    assert_eq!(zstd::decode_all(&data[..]).unwrap(), b"payload");
+    assert_detect("a.zst", &data, FileType::Zst);
+}
+
+/// A binary body may be a damaged stream, so the decoder still gets it and the
+/// failure is still reported; an empty one contradicts nothing.
+#[test]
+fn binary_or_empty_under_a_compressed_name_keeps_the_name() {
+    let noise: Vec<u8> = (0..4096u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    for (name, want) in [
+        ("feed.json.gz", FileType::Gz),
+        ("a.tar.gz", FileType::TarGz),
+        ("a.xz", FileType::Xz),
+    ] {
+        for body in [noise.as_slice(), b""] {
+            let found = detect(Path::new(name), body).unwrap().file_type;
+            assert_eq!(found, want, "{name}, {} bytes", body.len());
+        }
+    }
+}
+
 #[test]
 fn content_heuristic_precedes_well_known_filename() {
     let body = b"On Error Resume Next\r\n\

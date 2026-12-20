@@ -1541,7 +1541,7 @@ pub(super) fn looks_like_c_family(data: &[u8]) -> bool {
 /// Content that contradicts a source-language extension, and what it is
 /// instead. The extension is the last word, not the first: a batch file named
 /// `.t` is batch whatever Perl's `.t` says, and a page named `.ko` is a page.
-/// Three ways to be contradicted:
+/// Four ways to be contradicted:
 ///
 /// * the line grammars read batch, VBScript, mIRC or ircII plainly and find
 ///   no line of the claimed language -- a `.vbs` that is obfuscated batch, a
@@ -1549,28 +1549,37 @@ pub(super) fn looks_like_c_family(data: &[u8]) -> bool {
 /// * the body opens as markup, which no source language (bar the template
 ///   ones, which stay with their extension) begins with;
 /// * the scorer names batch or VBScript outright and finds not one token of
-///   the claimed language. Only those two: their conclusive tokens (`@echo`,
-///   `WScript.`) occur nowhere else, while a weaker win -- JavaScript over an
-///   nmap `.lua` library, Kotlin over a venv's `Activate.ps1` -- is the token
-///   fight the extension exists to settle. A claimed language the table does
-///   not score cannot be judged this way, so its extension stands.
+///   the claimed language. Their conclusive tokens (`@echo`, `WScript.`)
+///   occur nowhere else, while a weaker win -- JavaScript over an nmap `.lua`
+///   library, Kotlin over a venv's `Activate.ps1` -- is the token fight the
+///   extension exists to settle. A claimed language the table does not score
+///   cannot be judged this way, so its extension stands;
+/// * the scorer names PowerShell on twice the usual evidence, finds not one
+///   token of the claimed language, and the first statement is PowerShell's.
+///   The opening matters because other languages carry PowerShell in strings:
+///   a Python file that starts `SCRIPT = r"""` is still Python.
 pub(super) fn contradicts_extension(ext: FileType, sniff: &Sniff<'_>) -> Option<FileType> {
     // Template languages open with markup by design, and Scala has XML
     // literals; their extensions stand.
     if matches!(
         ext,
-        FileType::Php
-            | FileType::Asp
-            | FileType::Jsp
-            | FileType::Cfml
-            | FileType::Html
-            | FileType::Scala
+        FileType::Asp | FileType::Jsp | FileType::Cfml | FileType::Html | FileType::Scala
     ) {
         return None;
     }
     let text = sniff.text();
+    // PHP is a template language too, but only its `<?` tag runs anything. A
+    // script saved from a `.php` URL has none.
+    if ext == FileType::Php && contains(text, b"<?") {
+        return None;
+    }
     let body = text.trim_ascii_start();
     let scores = sniff.head_scores();
+    let powershell =
+        Lang::PowerShell.score(scores) >= THRESHOLD * 2 && opens_with_powershell_statement(body);
+    if ext == FileType::Php && !powershell {
+        return None;
+    }
     // Ahead of the markup check: a batch file may open `<!-- :` to double as
     // the WSF or HTA it carries further down.
     let script = sniff.evidence();
@@ -1591,18 +1600,72 @@ pub(super) fn contradicts_extension(ext: FileType, sniff: &Sniff<'_>) -> Option<
     if body.first() == Some(&b'<') && looks_like_html(text) {
         return Some(FileType::Html);
     }
-    let claimed = Lang::from_file_type(ext)?;
-    // Only batch or VBScript can contradict a name this way, and the scorer
-    // names neither without its tokens in the head. Most source files stop
-    // here instead of being scored in full.
-    if Lang::Batch.score(scores) < THRESHOLD && Lang::Vbs.score(scores) < THRESHOLD {
+    match Lang::from_file_type(ext) {
+        Some(claimed) if claimed.score(scores) > 0 => return None,
+        // Nothing here reads the claimed language, so its absence proves
+        // nothing; only a PowerShell opening and body outweigh the name.
+        None if !powershell => return None,
+        _ => {}
+    }
+    // Only these three can contradict a name this way, and the scorer names
+    // none without its tokens in the head. Most source files stop here
+    // instead of being scored in full.
+    if !powershell && Lang::Batch.score(scores) < THRESHOLD && Lang::Vbs.score(scores) < THRESHOLD {
         return None;
     }
     let found = sniff.scored_type()?;
-    if found == ext || !matches!(found, FileType::Batch | FileType::Vbs) {
-        return None;
+    let contradicts = match found {
+        FileType::Batch | FileType::Vbs => true,
+        FileType::PowerShell => powershell,
+        _ => false,
+    };
+    (contradicts && found != ext).then_some(found)
+}
+
+/// Whether the first line of `body` that is neither blank nor a `#` comment
+/// is a statement only PowerShell opens with: a `<#` comment block, a
+/// `[Type]` expression or attribute, a `param(` block, an assignment to a
+/// `$variable`, or a `Verb-Noun` command. A `<<` on that line is a Perl or
+/// PHP here-document, whose text may be PowerShell while the file is not.
+fn opens_with_powershell_statement(body: &[u8]) -> bool {
+    let head = body.get(..SCAN_LIMIT).unwrap_or(body);
+    let Some(line) = head
+        .split(|&b| b == b'\n')
+        .map(<[u8]>::trim_ascii)
+        .find(|line| !line.is_empty() && !line.starts_with(b"#"))
+    else {
+        return false;
+    };
+    if line.starts_with(b"<#") {
+        return true;
     }
-    (claimed.score(scores) == 0).then_some(found)
+    if contains(line, b"<<") {
+        return false;
+    }
+    let word_len = |text: &[u8]| {
+        text.iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':'))
+            .count()
+    };
+    match line {
+        [b'[', rest @ ..] => rest.first().is_some_and(u8::is_ascii_alphabetic),
+        [b'$', rest @ ..] => {
+            let name = word_len(rest);
+            name > 0
+                && rest
+                    .get(name..)
+                    .is_some_and(|after| after.trim_ascii_start().starts_with(b"="))
+        }
+        _ => {
+            let verb = word_len(line);
+            let after = line.get(verb..).unwrap_or_default();
+            let capitalized = |word: &[u8]| word.first().is_some_and(u8::is_ascii_uppercase);
+            line.get(..verb)
+                .is_some_and(|word| word.eq_ignore_ascii_case(b"param"))
+                && after.trim_ascii_start().starts_with(b"(")
+                || capitalized(line) && after.strip_prefix(b"-").is_some_and(capitalized)
+        }
+    }
 }
 
 /// `true` when the first instruction of the document is `FROM` or `ARG`, the

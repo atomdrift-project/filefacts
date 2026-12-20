@@ -13,6 +13,10 @@ The output schema is versioned separately by `filefacts::SCHEMA_VERSION`; a bump
 - Identify CPAN distributions whose metadata is missing, predates `meta-spec` or names a module instead of a distribution.
 - Identify `cpanfile`, CPAN's dependency manifest, as Perl, and XS `.xs` and `typemap` files as C.
 - List the modules CPAN metadata (`META.json`, `META.yml`) depends on as import symbols, as for `package.json`.
+- Identify PowerShell named as another language (`stage.t`, `stage.py`) by its content, as batch and VBScript already were.
+- Find a PyInstaller archive whose cookie magic was changed, by the cookie's layout.
+- Report Nuitka 4 one-file payloads under `binary.installer`; they carry no marker, so the binary looked like it held nothing.
+- Identify plain text served under a `.gz`, `.bz2`, `.xz` or `.zst` name by its content. It was typed as compressed, so consumers failed to decompress it.
 - Parse `META.json` and `metadata.json` as JSON. They were typed as Python `PKG-INFO` headers, which left their values empty.
 
 ## 3.3.0 (2026-12-16)

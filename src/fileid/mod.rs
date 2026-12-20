@@ -1444,6 +1444,31 @@ fn extension(sniff: &Sniff<'_>) -> Option<Detection> {
     if file_type == FileType::Json && !data.is_empty() && !opens_json_value(data) {
         return misnamed();
     }
+    // Servers publish plain text under a compressed name: a `.json.gz` holding
+    // the JSON itself. No stream of these codecs opens with clean text, bar
+    // bzip2's printable `BZh`, so no decoder reads such a body and its bytes
+    // type it. Anything else may be a damaged stream or one opening with a
+    // zstd skippable frame, and keeps its name for the decoder to judge.
+    if matches!(
+        file_type,
+        FileType::Gz | FileType::Bz2 | FileType::Xz | FileType::Zst
+    ) && !data.is_empty()
+        && text::head_is_text(data)
+        && !data.starts_with(b"BZh")
+    {
+        // The name left once the codec's is dropped still says JSON.
+        let json = sniff
+            .path
+            .file_stem()
+            .and_then(|stem| ext::claim(Path::new(stem)))
+            .is_some_and(|inner| inner.file_type == FileType::Json)
+            && opens_json_value(data);
+        return if json {
+            Some(Detection::misnamed(FileType::Json, file_type))
+        } else {
+            misnamed()
+        };
+    }
     // Reaching this fallback means the body has no `<svg>` root, so the name
     // is not a reason to call it an image: `logo.svg` holding a script is the
     // script.

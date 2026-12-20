@@ -122,6 +122,26 @@ fn nuitka_needs_its_runtime_and_payload_outside_embedded_images() {
 }
 
 #[test]
+fn nuitka_table_of_contents_needs_no_marker() {
+    let mut data = pe_stub();
+    data.extend_from_slice(b"NUITKA_ONEFILE_PARENT\0");
+    let payload = data.len();
+    let (table, body) = (b"table of contents", [ZSTD_MAGIC, b" members"].concat());
+    data.extend_from_slice(&(table.len() as u64).to_le_bytes());
+    data.extend_from_slice(&(body.len() as u64).to_le_bytes());
+    data.extend_from_slice(table);
+    data.extend_from_slice(&body);
+    assert_eq!(detect(&data, &[]), Some(("nuitka", Some(payload))));
+    // The payload of an embedded program is not the host's.
+    let len = data.len();
+    assert_eq!(kind(&data, &[image(payload, len - payload, None)]), None);
+    // Without the runtime the same bytes are not a payload, nor is a body
+    // that runs past the end of the file.
+    assert_eq!(kind(&[b"MZ", &data[payload..]].concat(), &[]), None);
+    assert_eq!(kind(&data[..len - 1], &[]), None);
+}
+
+#[test]
 fn iexpress_needs_its_resources_and_a_bounded_cabinet() {
     let mut data = b"MZ".to_vec();
     for name in ["CABINET", "RUNPROGRAM"] {
@@ -235,4 +255,28 @@ fn python_bundle_detects_pyinstaller_and_ignores_windows_installers() {
         values.get("binary.installer.python_version"),
         Some(&JsonValue::from("3.6"))
     );
+}
+
+#[test]
+fn pyinstaller_cookie_is_found_without_its_magic() {
+    let cookie = |package: u32| {
+        let mut data = b"\x7fELF".to_vec();
+        data.resize(256, 0);
+        let at = data.len();
+        data.extend_from_slice(b"XYZ\x01\x02\x03\x04\x05");
+        for field in [package, 100, 60, 312] {
+            data.extend_from_slice(&field.to_be_bytes());
+        }
+        data.extend_from_slice(b"libpython3.12.so.1.0");
+        data.resize(at + 88, 0);
+        (data, at)
+    };
+    let (data, at) = cookie(100 + 60 + 88);
+    assert_eq!(
+        detect_python_bundle(&data, &[]),
+        Some(("pyinstaller", Some(at)))
+    );
+    // A length that does not add up is a library name, not a cookie.
+    let (data, _) = cookie(100 + 60 + 87);
+    assert_eq!(detect_python_bundle(&data, &[]), None);
 }

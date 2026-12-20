@@ -67,6 +67,72 @@ fn misleading_names_are_contradicted() {
     }
 }
 
+/// PowerShell that decodes a file beside it, behind comments as a lure's
+/// stager keeps them.
+const POWERSHELL: &[u8] = b"# marker line\r\n\r\nWrite-Host \"Verifying...\"\r\n\
+    $bytes = [IO.File]::ReadAllBytes($src)\r\n\
+    for ($i = 0; $i -lt $bytes.Count; $i++) { $bytes[$i] = $bytes[$i] -bxor 0x51 }\r\n\
+    Get-ChildItem \"$env:LOCALAPPDATA\\Google\" -Recurse\r\n";
+
+/// PowerShell does not hide behind another language's extension.
+#[test]
+fn powershell_contradicts_other_language_extensions() {
+    for name in [
+        "file2.t", "a.pl", "a.py", "a.js", "a.lua", "a.php", "a.c", "a.sh", "a.vbs", "a.bat",
+        "a.rb", "a.go", "a.swift",
+    ] {
+        let d = detected(name, POWERSHELL);
+        assert_eq!(d.file_type, FileType::PowerShell, "{name}");
+        assert!(d.extension_mismatch(), "{name} should record the mismatch");
+    }
+    for opening in [
+        "<#\nInstaller\n#>\n",
+        "param([string]$Path)\n",
+        "[CmdletBinding()]\n",
+        "$ErrorActionPreference = 'Stop'\n",
+        "$env:TLS = 1\n",
+    ] {
+        let body = [opening.as_bytes(), POWERSHELL].concat();
+        assert_eq!(
+            file_type("file2.t", &body),
+            Some(FileType::PowerShell),
+            "{opening:?}"
+        );
+    }
+}
+
+/// A file that carries PowerShell in a string is the language it opens in,
+/// even when the script crowds every other token out of the head.
+#[test]
+fn embedded_powershell_does_not_overturn_a_name() {
+    let script = std::str::from_utf8(POWERSHELL).unwrap();
+    for (name, opening, closing, expected) in [
+        (
+            "stage.py",
+            "SCRIPT = r\"\"\"\n",
+            "\"\"\"\n",
+            FileType::Python,
+        ),
+        (
+            "stage.js",
+            "module.exports = `\n",
+            "`;\n",
+            FileType::JavaScript,
+        ),
+        ("stage.t", "$script = <<'EOF';\n", "EOF\n", FileType::Perl),
+        ("stage.lua", "payload = [[\n", "]]\n", FileType::Lua),
+        (
+            "stage.sh",
+            "cat > a.ps1 <<'EOF'\n",
+            "EOF\n",
+            FileType::Shell,
+        ),
+    ] {
+        let body = format!("{opening}{script}{closing}");
+        assert_eq!(file_type(name, body.as_bytes()), Some(expected), "{name}");
+    }
+}
+
 /// Names that are right stay right, and one ambiguous line does not
 /// overturn a name.
 #[test]
