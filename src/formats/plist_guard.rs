@@ -1,19 +1,16 @@
 //! Bounded parsing of untrusted property lists.
 //!
-//! `plist::Value::from_reader` builds its tree without recursing, but two
-//! input shapes still take the process down:
+//! The plist reader expands shared binary collection references into separate
+//! values. Even a small input can therefore require enormous memory. Deeply
+//! nested collections can also overflow the stack when the resulting tree is
+//! converted, deserialized from, or dropped.
 //!
-//! - A binary plist may reference one collection from many places (a DAG; the
-//!   reader rejects only cycles), and the reader expands every reference into
-//!   its own copy. A 171-byte DAG expanded to 124 GB.
-//! - Everything done with the tree afterwards — converting it, deserializing
-//!   from it, dropping it — recurses once per level, so a deep nest overflows
-//!   the stack.
-//!
-//! [`parse`] refuses both before they cost anything. Every extractor that
-//! parses a plist from file bytes goes through it.
+//! [`parse`] bounds binary reference expansion before parsing and limits
+//! collection depth as the reader emits events. Every extractor that parses
+//! a plist from file bytes goes through it.
 
-use std::fmt;
+use plist::stream::{Event, Reader};
+use std::{fmt, io::Cursor};
 
 /// Nesting cap, the same as for YAML. Real Apple artifacts stay far below it.
 pub(crate) const MAX_DEPTH: usize = 128;
@@ -77,46 +74,22 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<plist::Value, PlistError> {
             return Err(PlistError::Expansion { cap });
         }
     }
-    let parsed =
-        plist::Value::from_reader(std::io::Cursor::new(bytes)).map_err(PlistError::Parse)?;
-    if depth_exceeds(&parsed, MAX_DEPTH) {
-        dismantle(parsed);
+    // Check the reader's events before Value's own depth limit can turn
+    // this refusal into a generic parser error.
+    let mut depth = 0usize;
+    let events = Reader::new(Cursor::new(bytes)).take_while(|event| {
+        match event {
+            Ok(Event::StartArray(_) | Event::StartDictionary(_)) => depth += 1,
+            Ok(Event::EndCollection) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth <= MAX_DEPTH
+    });
+    let parsed = plist::Value::from_events(events);
+    if depth > MAX_DEPTH {
         return Err(PlistError::TooDeep);
     }
-    Ok(parsed)
-}
-
-/// Whether any collection in `value` sits deeper than `cap`, the root being
-/// at depth 1. Iterative, so it is safe on the trees it rejects.
-fn depth_exceeds(value: &plist::Value, cap: usize) -> bool {
-    let mut stack = vec![(value, 1usize)];
-    while let Some((value, depth)) = stack.pop() {
-        match value {
-            plist::Value::Array(items) if depth <= cap => {
-                stack.extend(items.iter().map(|child| (child, depth + 1)));
-            }
-            plist::Value::Dictionary(entries) if depth <= cap => {
-                stack.extend(entries.values().map(|child| (child, depth + 1)));
-            }
-            plist::Value::Array(_) | plist::Value::Dictionary(_) => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Drop a plist tree without recursing. `Vec` and `Dictionary` drop their
-/// elements recursively, which a deep enough tree turns into a stack
-/// overflow; moving each collection's children out first keeps it flat.
-fn dismantle(value: plist::Value) {
-    let mut stack = vec![value];
-    while let Some(value) = stack.pop() {
-        match value {
-            plist::Value::Array(items) => stack.extend(items),
-            plist::Value::Dictionary(entries) => stack.extend(entries.into_iter().map(|(_, v)| v)),
-            _ => {}
-        }
-    }
+    parsed.map_err(PlistError::Parse)
 }
 
 /// The number of values a binary plist expands to, counting a shared object

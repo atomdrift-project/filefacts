@@ -144,7 +144,7 @@ png = "0.18"
 # Structured-format parsers.
 serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
 toml = "1"
-plist = "1"
+plist = { version = "1", features = ["enable_unstable_features_that_may_break_with_minor_version_bumps"] }
 
 # Microsoft Compound File Binary Format (OLE2 / CFBF) — the storage
 # layout for legacy Office documents (.doc / .xls / .ppt) and MSI / MSG.
