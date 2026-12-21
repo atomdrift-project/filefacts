@@ -3,6 +3,15 @@
 All notable changes to filefacts. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 The output schema is versioned separately by `filefacts::SCHEMA_VERSION`; a bump is noted with its new value.
 
+## 3.4.1 (2026-12-20)
+
+### Fixes
+
+- HTML `<iframe>` and frame sources are now reported as references, not just script sources.
+- Scripts injected through a helper, by element or by XHR, are now traced to the URL each caller passes.
+- Script and frame URLs containing HTML character references are now decoded, not skipped.
+- Literal dynamic `import()` calls in JavaScript and TypeScript are now listed as imports.
+
 ## 3.4.0 (2026-12-20)
 
 ### Features
