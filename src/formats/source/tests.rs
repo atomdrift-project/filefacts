@@ -73,6 +73,38 @@ fn javascript_imports_ignore_recovered_source_map_fragments_but_keep_valid_sibli
 }
 
 #[test]
+fn javascript_literal_dynamic_imports_are_import_symbols() {
+    let source = br#"
+import fs from 'node:fs';
+const example = "import('string-data')";
+async function load(name) {
+    await import('@scope/lazy/subpath');
+    await import(/* specifier */ 'scoped-library/subpath');
+    await import(name, { with: { type: 'json' } });
+    await obj.import('method-argument');
+}
+"#;
+    for filename in ["dynamic.js", "dynamic.ts"] {
+        let parsed = crate::OpenOptions::new()
+            .path(std::path::Path::new(filename))
+            .open(source);
+        let imports: Vec<_> = parsed
+            .symbols()
+            .iter_kind(crate::SymbolKind::Import)
+            .filter_map(|symbol| match symbol {
+                crate::Symbol::Import { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            imports,
+            ["@scope/lazy/subpath", "node:fs", "scoped-library/subpath"],
+            "{filename}"
+        );
+    }
+}
+
+#[test]
 fn javascript_constant_string_arguments_keep_exact_values_without_coercion() {
     let source = br#"
 capture('joined', "a" + (/* grouping */ 'b\n' + 'c'));

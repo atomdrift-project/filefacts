@@ -546,6 +546,11 @@ static JAVASCRIPT: LangConfig = LangConfig {
     import_query: r#"
         (import_statement source: (string) @import)
         (call_expression
+            function: (import)
+            arguments: [
+                (arguments . (string) @import)
+                (arguments . (comment)+ . (string) @import)])
+        (call_expression
             function: (identifier) @_fn
             arguments: (arguments (string) @import)
             (#eq? @_fn "require"))
@@ -597,6 +602,11 @@ static TYPESCRIPT: LangConfig = LangConfig {
     string_kinds: &["string", "template_string"],
     import_query: r#"
         (import_statement source: (string) @import)
+        (call_expression
+            function: (import)
+            arguments: [
+                (arguments . (string) @import)
+                (arguments . (comment)+ . (string) @import)])
         (call_expression
             function: (identifier) @_fn
             arguments: (arguments (string) @import)
