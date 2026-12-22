@@ -928,3 +928,29 @@ fn oversized_relationship_parts_spend_the_rels_budget() {
         .unwrap_or_else(|| panic!("{limits:?}"));
     assert!(reason.starts_with("3 relationship part(s)"), "{reason}");
 }
+
+/// A second workbook part, which Excel never opens, does not displace the
+/// real one's sheets and names.
+#[test]
+fn every_workbook_part_is_reported() {
+    let main = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
+    let ct = format!(
+        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/xl/workbook.xml" ContentType="{main}"/><Override PartName="/xl/z.xml" ContentType="{main}"/></Types>"#
+    );
+    let real = r#"<workbook><sheets><sheet name="Macro1" state="veryHidden"/></sheets><definedNames><definedName name="Auto_Open">x</definedName></definedNames></workbook>"#;
+    let decoy = r#"<workbook><sheets><sheet name="Sheet1"/></sheets></workbook>"#;
+    let (v, m) = run(&build_ooxml(&[
+        ("[Content_Types].xml", ct.as_bytes()),
+        ("xl/workbook.xml", real.as_bytes()),
+        ("xl/z.xml", decoy.as_bytes()),
+    ]));
+    assert_eq!(
+        v.get("office.sheet_names"),
+        Some(&serde_json::json!(["Macro1", "Sheet1"]))
+    );
+    assert_eq!(
+        v.get("office.names"),
+        Some(&serde_json::json!(["Auto_Open"]))
+    );
+    assert_eq!(m.get("office.xlm.very_hidden_sheet_count"), Some(1.0));
+}

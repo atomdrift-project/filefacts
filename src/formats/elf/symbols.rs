@@ -41,11 +41,14 @@ pub(super) fn static_function_fallback(elf: &Elf<'_>, file_len: usize, out: &mut
     } else {
         std::collections::HashSet::new()
     };
+    // Hashing a name costs its length, as copying it does.
+    let mut hashed = NameBudget::new(file_len);
     let exported: std::collections::HashSet<&str> = elf
         .dynsyms
         .iter()
         .filter(|sym| sym.st_shndx != 0)
         .filter_map(|sym| elf.dynstrtab.get_at(sym.st_name))
+        .take_while(|name| hashed.take(name.len()))
         .collect();
     let mut names = NameBudget::new(file_len);
     for sym in &elf.syms {
@@ -58,13 +61,18 @@ pub(super) fn static_function_fallback(elf: &Elf<'_>, file_len: usize, out: &mut
         if section.sh_flags & u64::from(goblin::elf::section_header::SHF_EXECINSTR) == 0 {
             continue;
         }
-        let Some(name) = elf.strtab.get_at(sym.st_name).filter(|name| {
-            !name.is_empty()
-                && (sym.st_bind() == STB_LOCAL || !exported.contains(name))
-                && (!have_inventory || (sym.st_bind() != STB_LOCAL && !present.contains(*name)))
-        }) else {
+        let Some(name) = elf.strtab.get_at(sym.st_name) else {
             continue;
         };
+        if !hashed.take(name.len()) {
+            break;
+        }
+        if name.is_empty()
+            || (sym.st_bind() != STB_LOCAL && exported.contains(name))
+            || (have_inventory && (sym.st_bind() == STB_LOCAL || present.contains(name)))
+        {
+            continue;
+        }
         if !names.take(name.len()) {
             break;
         }
@@ -92,6 +100,9 @@ pub(super) fn emit<'a>(
     // ELF-specific facts. STT_GNU_IFUNC entries stay in `values` as a
     // derived list.
     let mut name_offsets: HashMap<&'a str, u64> = HashMap::new();
+    // Names scanned and hashed to anchor them. Once it is spent, later names
+    // go without an offset.
+    let mut anchored = NameBudget::new(bytes.len());
     let mut ifuncs = Vec::new();
     let mut fortify_count: u64 = 0;
     let mut hidden_count: u64 = 0;
@@ -173,7 +184,8 @@ pub(super) fn emit<'a>(
             u64::try_from(sym.st_name)
                 .ok()
                 .map(|n| base.saturating_add(n))
-        }) {
+        }) && anchored.take(name.len())
+        {
             name_offsets.entry(name).or_insert(offset);
         }
     }
@@ -182,7 +194,7 @@ pub(super) fn emit<'a>(
     // `SHT_DYNSYM` section. A file with that section and no `PT_DYNAMIC` would
     // otherwise leave every one of those names unanchored.
     if elf.dynsyms.is_empty() {
-        section_dynsym_names(elf, bytes, &mut name_offsets);
+        section_dynsym_names(elf, bytes, &mut name_offsets, &mut anchored);
     }
     // An object's (or a static executable's) undefined and global symbols,
     // which binform lists when there is no dynamic table, anchor in `.strtab`.
@@ -203,6 +215,9 @@ pub(super) fn emit<'a>(
             if let Some(name) = elf.strtab.get_at(sym.st_name).filter(|n| !n.is_empty())
                 && let Ok(n) = u64::try_from(sym.st_name)
             {
+                if !anchored.take(name.len()) {
+                    break;
+                }
                 name_offsets
                     .entry(name)
                     .or_insert_with(|| strtab.saturating_add(n));
@@ -232,10 +247,11 @@ pub(super) fn emit<'a>(
 /// section, read the way binform reads it: entries `sh_entsize` apart but
 /// never closer than one symbol (crafted files leave it zero), each name
 /// starting inside the linked string table and running to its NUL.
-fn section_dynsym_names<'a>(
+pub(super) fn section_dynsym_names<'a>(
     elf: &Elf<'_>,
     bytes: &'a [u8],
     name_offsets: &mut HashMap<&'a str, u64>,
+    anchored: &mut NameBudget,
 ) {
     use goblin::elf::section_header::SHT_DYNSYM;
     let Some(symtab) = elf
@@ -274,11 +290,18 @@ fn section_dynsym_names<'a>(
             continue;
         }
         let offset = strtab.sh_offset.saturating_add(u64::from(st_name));
-        let Some(name) = usize::try_from(offset)
+        let Some(raw_name) = usize::try_from(offset)
             .ok()
             .and_then(|start| bytes.get(start..))
             .and_then(|rest| rest.split(|&b| b == 0).next())
-            .and_then(|name| std::str::from_utf8(name).ok())
+        else {
+            continue;
+        };
+        if !anchored.take(raw_name.len()) {
+            return;
+        }
+        let Some(name) = std::str::from_utf8(raw_name)
+            .ok()
             .filter(|name| !name.is_empty())
         else {
             continue;

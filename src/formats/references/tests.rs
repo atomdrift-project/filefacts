@@ -1310,3 +1310,21 @@ fn unity_package_dependencies_are_not_npm_coordinates() {
         )
     );
 }
+
+#[test]
+fn a_unity_manifest_hides_no_other_dependency() {
+    let manifest = br#"{"name":"com.acme.tool","unity":"2019.4","dependencies":{
+        "com.unity.x":"1.0.0","com.unity.y":"npm:evil-alias@2.0.0",
+        "evil-dep":"1.2.3","z":"https://evil.invalid/z.tgz"}}"#;
+    let refs = derive(FileType::PackageJson, manifest, &Values::new());
+    let mut evidence: Vec<_> = refs.iter().map(|r| r.evidence.as_str()).collect();
+    evidence.sort_unstable();
+    assert_eq!(
+        evidence,
+        [
+            "com.unity.y@npm:evil-alias@2.0.0",
+            "evil-dep@1.2.3",
+            "z@https://evil.invalid/z.tgz"
+        ]
+    );
+}

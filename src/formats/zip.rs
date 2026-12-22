@@ -1608,9 +1608,12 @@ pub fn with_rebuilt_directory(bytes: &[u8]) -> Option<Vec<u8>> {
     for entry in &headers.entries {
         let at = usize::try_from(entry.header_offset).ok()?;
         let header = bytes.get(at..)?.first_chunk::<LFH_FIXED_LEN>()?;
-        let name = entry.name.as_bytes();
-        let raw_name = bytes.get(at + LFH_FIXED_LEN..at + LFH_FIXED_LEN + name.len());
-        let name = raw_name.unwrap_or(name);
+        // The stored bytes: `entry.name` is decoded, so its length differs
+        // when the stored name is not UTF-8.
+        let name_len = usize::from(u16::from_le_bytes([header[26], header[27]]));
+        let name = bytes
+            .get(at + LFH_FIXED_LEN..at + LFH_FIXED_LEN + name_len)
+            .unwrap_or(entry.name.as_bytes());
         out.extend_from_slice(b"PK\x01\x02");
         out.extend_from_slice(&header[4..6]); // version made by: as needed
         out.extend_from_slice(&header[4..14]); // needed, flags, method, time, date

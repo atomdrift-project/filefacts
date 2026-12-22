@@ -4,6 +4,8 @@
 //! hold the values its source spelled, so their `str` constants are the
 //! module's string literals, as a parser would recover them from the source.
 //! Constants never become identifiers.
+use std::collections::HashSet;
+
 use crate::formats::marshal::{self, CodeObject, Value, Version, Walker};
 use crate::output::{Literal, Literals, Symbol, Symbols};
 
@@ -15,8 +17,6 @@ const MAX_NAME_BYTES: usize = 1024;
 /// either, the rest are left out.
 const MAX_LITERALS: usize = 20_000;
 const MAX_LITERAL_BYTES: usize = 4 << 20;
-/// Tuple nesting followed inside a constant table.
-const MAX_CONST_DEPTH: usize = 4;
 
 /// What the walk keeps, each with its offset in the marshal stream.
 #[derive(Default)]
@@ -24,6 +24,8 @@ struct Found {
     names: Vec<(String, usize)>,
     literals: Vec<(String, usize)>,
     literal_bytes: usize,
+    /// Arena slots of the constants already read.
+    visited: HashSet<usize>,
 }
 
 /// The names one code object lists, appended to `found`.
@@ -61,28 +63,34 @@ fn code_names(
 /// that are UTF-8 text, as a source `b"..."` literal is (and a Python 2
 /// `str` is bytes). Nested code objects are visited by the walk on their
 /// own; other constants are not strings.
-fn code_constants(walker: &Walker<'_>, data: &[u8], slot: usize, depth: usize, found: &mut Found) {
-    match walker.values.get(slot) {
-        Some(Value::Text(range) | Value::Bytes(range)) => {
-            let Some(text) = data
-                .get(range.clone())
-                .and_then(|b| std::str::from_utf8(b).ok())
-            else {
-                return;
-            };
-            if found.literals.len() < MAX_LITERALS
-                && found.literal_bytes + text.len() <= MAX_LITERAL_BYTES
-            {
-                found.literal_bytes += text.len();
-                found.literals.push((text.to_owned(), range.start));
-            }
+///
+/// Back-references make the constants a graph, not a tree, so each slot is
+/// read once: a tuple of tuples that share members would otherwise be walked
+/// once per path to them.
+fn code_constants(walker: &Walker<'_>, data: &[u8], slot: usize, found: &mut Found) {
+    let mut pending = vec![slot];
+    while let Some(slot) = pending.pop() {
+        if !found.visited.insert(slot) {
+            continue;
         }
-        Some(Value::Sequence(items)) if depth < MAX_CONST_DEPTH => {
-            for &item in items {
-                code_constants(walker, data, item, depth + 1, found);
+        match walker.values.get(slot) {
+            Some(Value::Text(range) | Value::Bytes(range)) => {
+                let Some(text) = data
+                    .get(range.clone())
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                else {
+                    continue;
+                };
+                if found.literals.len() < MAX_LITERALS
+                    && found.literal_bytes + text.len() <= MAX_LITERAL_BYTES
+                {
+                    found.literal_bytes += text.len();
+                    found.literals.push((text.to_owned(), range.start));
+                }
             }
+            Some(Value::Sequence(items)) => pending.extend(items.iter().rev()),
+            _ => {}
         }
-        _ => {}
     }
 }
 
@@ -100,7 +108,7 @@ pub(super) fn extract(
     let mut found = Found::default();
     marshal::walk(body, version, |walker, code| {
         code_names(walker, body, code, &mut found)?;
-        code_constants(walker, body, code.constants, 0, &mut found);
+        code_constants(walker, body, code.constants, &mut found);
         Ok(())
     })?;
     found.names.sort_unstable();

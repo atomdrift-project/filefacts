@@ -20,6 +20,7 @@
 
 use super::{EmbeddedSource, Origin, ScriptScope};
 use crate::FileType;
+use crate::formats::references::browser::browser_url;
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -67,7 +68,18 @@ pub(super) struct Script {
     pub(super) body: Range<usize>,
     /// How a browser runs it, or `None` when it is a data block.
     pub(super) scope: Option<ScriptScope>,
-    external_source: Option<Range<usize>>,
+}
+
+/// What the scan of a page finds, each list in page order.
+#[derive(Default)]
+struct Elements {
+    scripts: Vec<Script>,
+    /// Address attributes of the scripts a browser runs.
+    script_urls: Vec<Range<usize>>,
+    /// `src` attributes of the frames a browser opens.
+    frames: Vec<Range<usize>>,
+    /// The page has a `<base>` element.
+    base: bool,
 }
 
 /// A URL an element of a page loads when the page opens.
@@ -83,21 +95,25 @@ pub(crate) struct ExternalLoad<'a> {
 /// What the `<script src>`, `<iframe src>` and `<frame src>` elements of an
 /// HTML page load, scripts first.
 pub(crate) fn external_loads(page: &[u8]) -> impl Iterator<Item = ExternalLoad<'_>> {
-    let has_base = page
-        .windows(b"<base".len())
-        .any(|bytes| bytes.eq_ignore_ascii_case(b"<base"));
-    let (scripts, frames) = elements(page, false);
-    scripts
+    let Elements {
+        script_urls,
+        frames,
+        base,
+        ..
+    } = elements(page, false);
+    script_urls
         .into_iter()
-        .filter_map(|script| script.scope.and(script.external_source))
         .map(|range| (range, false))
         .chain(frames.into_iter().map(|range| (range, true)))
         .filter_map(move |(range, frame)| {
             let raw = std::str::from_utf8(span(page, range.clone())).ok()?;
             let url = decoded(raw.trim_ascii());
             // A document base changes what a relative URL names.
-            if has_base && !url.starts_with("http") && !url.starts_with("//") {
-                return None;
+            if base {
+                let absolute = browser_url(&url);
+                if !absolute.starts_with("http:") && !absolute.starts_with("https:") {
+                    return None;
+                }
             }
             Some(ExternalLoad {
                 url,
@@ -107,7 +123,7 @@ pub(crate) fn external_loads(page: &[u8]) -> impl Iterator<Item = ExternalLoad<'
         })
 }
 
-/// An attribute value with its numeric and predefined character references
+/// An attribute value with the character references that can spell a URL
 /// decoded. Any other `&` is literal, as it is in a query string.
 fn decoded(value: &str) -> Cow<'_, str> {
     let Some(first) = value.find('&') else {
@@ -117,13 +133,52 @@ fn decoded(value: &str) -> Cow<'_, str> {
     let mut out = String::with_capacity(value.len());
     out.push_str(head);
     while let Some(c) = rest.chars().next() {
-        let (c, len) = xml_reference(rest.as_bytes())
+        let (c, len) = html_reference(rest)
+            .or_else(|| xml_reference(rest.as_bytes()))
             .filter(|_| c == '&')
             .unwrap_or((c, c.len_utf8()));
         out.push(c);
         rest = rest.get(len..).unwrap_or_default();
     }
     Cow::Owned(out)
+}
+
+/// Named references HTML adds to XML's that stand for URL punctuation or for
+/// characters a URL parser drops.
+const URL_ENTITIES: &[(&str, char)] = &[
+    ("&NewLine;", '\n'),
+    ("&Tab;", '\t'),
+    ("&bsol;", '\\'),
+    ("&colon;", ':'),
+    ("&commat;", '@'),
+    ("&equals;", '='),
+    ("&lowbar;", '_'),
+    ("&num;", '#'),
+    ("&percnt;", '%'),
+    ("&period;", '.'),
+    ("&quest;", '?'),
+    ("&sol;", '/'),
+];
+
+/// The character an HTML-only reference at the start of `text` stands for,
+/// and its length: a [`URL_ENTITIES`] name, or a number of any length, whose
+/// `x` may be a capital and whose `;` may be missing.
+fn html_reference(text: &str) -> Option<(char, usize)> {
+    if let Some(&(name, c)) = URL_ENTITIES.iter().find(|(name, _)| text.starts_with(name)) {
+        return Some((c, name.len()));
+    }
+    let number = text.strip_prefix("&#")?;
+    let (digits, radix) = match number.strip_prefix(['x', 'X']) {
+        Some(hex) => (hex, 16),
+        None => (number, 10),
+    };
+    let len = digits
+        .find(|c: char| !c.is_digit(radix))
+        .unwrap_or(digits.len());
+    let (digits, after) = digits.split_at(len);
+    let c = char::from_u32(u32::from_str_radix(digits, radix).ok()?).filter(|&c| c != '\0')?;
+    let end = text.len() - after.len() + usize::from(after.starts_with(';'));
+    Some((c, end))
 }
 
 /// The executable inline scripts of an HTML or SVG page, in page order. The
@@ -185,25 +240,61 @@ fn past(page: &[u8], from: usize, needle: &[u8]) -> usize {
 
 /// Every `<script>` element's body, in page order.
 pub(super) fn script_bodies(page: &[u8], xml: bool) -> Vec<Script> {
-    elements(page, xml).0
+    elements(page, xml).scripts
 }
 
-/// Every `<script>` element, and the `src` range of every frame an HTML page
-/// opens, each in page order.
-fn elements(page: &[u8], xml: bool) -> (Vec<Script>, Vec<Range<usize>>) {
-    let mut scripts = Vec::new();
-    let mut frames = Vec::new();
+/// Text the scan reads twice: a raw-text element or CDATA section after an
+/// open `<svg>` or `<math>`. Inside those, elements such as `<style>` hold
+/// markup and `<![CDATA[` is text, but many HTML tags silently close them,
+/// so which reading a browser takes is not known here. Its content is read
+/// as markup, up to `end`, then the scan resumes there as if it were text.
+struct Reread {
+    end: usize,
+    /// The nesting before it, restored after it.
+    templates: usize,
+    foreign: usize,
+}
+
+/// The scripts, frames and base of a page.
+fn elements(page: &[u8], xml: bool) -> Elements {
+    let mut found = Elements::default();
+    let whole = page;
     let mut at = 0;
     let mut template_depth = 0usize;
-    while let Some(found) = memchr::memchr(b'<', tail(page, at)) {
-        let start = at + found;
+    // Open `<svg>` and `<math>` elements of an HTML page.
+    let mut foreign = 0usize;
+    let mut reread: Option<Reread> = None;
+    // The end of the last script body taken from a `<script/>`.
+    let mut taken = 0;
+    loop {
+        let page = span(whole, 0..reread.as_ref().map_or(whole.len(), |r| r.end));
+        let Some(next) = memchr::memchr(b'<', tail(page, at)) else {
+            let Some(done) = reread.take() else {
+                break;
+            };
+            at = done.end;
+            template_depth = done.templates;
+            foreign = done.foreign;
+            continue;
+        };
+        let start = at + next;
         let rest = tail(page, start);
         if rest.starts_with(b"<!--") {
             at = comment_end(page, start + 4, xml);
             continue;
         }
-        if xml && rest.starts_with(b"<![CDATA[") {
-            at = past(page, start + 9, b"]]>");
+        if (xml || foreign > 0) && rest.starts_with(b"<![CDATA[") {
+            let end = past(page, start + 9, b"]]>");
+            if xml || reread.is_some() {
+                at = end;
+            } else {
+                at = start + 9;
+                reread = Some(Reread {
+                    end,
+                    templates: template_depth,
+                    foreign,
+                });
+            }
             continue;
         }
         if rest.starts_with(b"<!") || rest.starts_with(b"<?") {
@@ -220,16 +311,11 @@ fn elements(page: &[u8], xml: bool) -> (Vec<Script>, Vec<Range<usize>>) {
             );
             continue;
         }
-        if !xml
-            && rest.starts_with(b"</")
-            && rest
-                .get(2..10)
-                .is_some_and(|name| name.eq_ignore_ascii_case(b"template"))
-            && rest
-                .get(10)
-                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
-        {
+        if !xml && is_end_tag(page, start, b"template") {
             template_depth = template_depth.saturating_sub(1);
+        }
+        if !xml && (is_end_tag(page, start, b"svg") || is_end_tag(page, start, b"math")) {
+            foreign = foreign.saturating_sub(1);
         }
         let Some(tag) = start_tag(page, start) else {
             at = start + 1;
@@ -237,16 +323,34 @@ fn elements(page: &[u8], xml: bool) -> (Vec<Script>, Vec<Range<usize>>) {
         };
         let Some(end) = tag.end else {
             // A tag the page never closes swallows the rest of it.
-            break;
+            at = page.len();
+            continue;
         };
-        if !xml && tag.name.eq_ignore_ascii_case(b"template") {
-            template_depth += 1;
+        let is = |name: &[u8]| tag.name.eq_ignore_ascii_case(name);
+        if !xml {
+            if foreign == 0 && is(b"template") {
+                template_depth += 1;
+            }
+            if !tag.self_closing && (is(b"svg") || is(b"math")) {
+                foreign += 1;
+            }
+            if template_depth == 0 && is_frame(tag.name) {
+                found.frames.extend(tag.src.clone());
+            }
+            found.base |= is(b"base");
         }
-        if !xml && template_depth == 0 && is_frame(tag.name) {
-            frames.extend(tag.src.clone());
-        }
-        if tag.name.eq_ignore_ascii_case(b"script") {
-            let close = if xml && tag.self_closing {
+        if is(b"script") {
+            let scope = script_scope(tag.kind.as_deref(), tag.language.as_deref());
+            if scope.is_some() && template_depth == 0 {
+                found.script_urls.extend(tag.src);
+                if foreign > 0 {
+                    found.script_urls.extend(tag.href);
+                }
+            }
+            // A `<script/>` is empty in SVG and an open tag in HTML. After an
+            // `<svg>` either may hold: take the body, and read on inside it.
+            let either = foreign > 0 && tag.self_closing;
+            let close = if (xml && tag.self_closing) || (either && end < taken) {
                 // An empty element: no body, but still a script element.
                 Some(end)
             } else if xml {
@@ -255,25 +359,35 @@ fn elements(page: &[u8], xml: bool) -> (Vec<Script>, Vec<Range<usize>>) {
                 html_script_end(page, end)
             }
             .unwrap_or(page.len());
-            scripts.push(Script {
+            found.scripts.push(Script {
                 body: end..close,
-                scope: script_scope(tag.kind.as_deref(), tag.language.as_deref()),
-                external_source: if template_depth == 0 { tag.src } else { None },
+                scope,
             });
-            at = close;
-        } else if !xml && tag.name.eq_ignore_ascii_case(b"plaintext") {
-            break;
-        } else if !xml
-            && RAW_TEXT_ELEMENTS
-                .iter()
-                .any(|name| tag.name.eq_ignore_ascii_case(name))
-        {
-            at = end_tag(page, end, tag.name).unwrap_or(page.len());
+            if either {
+                taken = taken.max(close);
+                at = end;
+            } else {
+                at = close;
+            }
+        } else if !xml && is(b"plaintext") {
+            at = page.len();
+        } else if !xml && reread.is_none() && RAW_TEXT_ELEMENTS.iter().any(|name| is(name)) {
+            let close = end_tag(page, end, tag.name).unwrap_or(page.len());
+            if foreign > 0 {
+                at = end;
+                reread = Some(Reread {
+                    end: close,
+                    templates: template_depth,
+                    foreign,
+                });
+            } else {
+                at = close;
+            }
         } else {
             at = end;
         }
     }
-    (scripts, frames)
+    found
 }
 
 fn is_frame(name: &[u8]) -> bool {
@@ -294,9 +408,19 @@ fn comment_end(page: &[u8], from: usize, xml: bool) -> usize {
     if rest.starts_with(b"->") {
         return from + 2;
     }
-    let close = past(page, from, b"-->");
-    let bang = past(page, from, b"--!>");
-    close.min(bang)
+    // One search for the dashes both endings share: a search for each ending
+    // would read to the end of the page for the one it does not use.
+    let mut at = from;
+    while let Some(found) = memchr::memmem::find(tail(page, at), b"--") {
+        at += found + 2;
+        match tail(page, at) {
+            [b'>', ..] => return at + 1,
+            [b'!', b'>', ..] => return at + 2,
+            // `--->`: the last two of these dashes may still close it.
+            _ => at -= 1,
+        }
+    }
+    page.len()
 }
 
 /// What a start tag says about the element it opens.
@@ -307,6 +431,8 @@ struct StartTag<'a> {
     /// The legacy `language` attribute, if present.
     language: Option<String>,
     src: Option<Range<usize>>,
+    /// `href` or `xlink:href`, which an SVG script loads.
+    href: Option<Range<usize>>,
     /// The tag ends `/>`. HTML ignores it; XML does not.
     self_closing: bool,
     /// Just past the closing `>`, or `None` when the page ends first.
@@ -328,6 +454,7 @@ fn start_tag(page: &[u8], start: usize) -> Option<StartTag<'_>> {
         kind: None,
         language: None,
         src: None,
+        href: None,
         self_closing: false,
         end: None,
     };
@@ -397,6 +524,10 @@ fn start_tag(page: &[u8], start: usize) -> Option<StartTag<'_>> {
             && tag.src.is_none()
         {
             tag.src = Some(range);
+        } else if (attr.eq_ignore_ascii_case(b"href") || attr.eq_ignore_ascii_case(b"xlink:href"))
+            && tag.href.is_none()
+        {
+            tag.href = Some(range);
         }
     }
 }
@@ -568,7 +699,7 @@ fn script_scope(kind: Option<&str>, language: Option<&str>) -> Option<ScriptScop
 }
 
 /// `raw` as text of the same width: every byte that is not UTF-8 becomes `?`.
-fn one_for_one(raw: &[u8]) -> Cow<'_, str> {
+pub(super) fn one_for_one(raw: &[u8]) -> Cow<'_, str> {
     if let Ok(text) = std::str::from_utf8(raw) {
         return Cow::Borrowed(text);
     }

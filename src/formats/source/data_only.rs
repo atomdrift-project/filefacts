@@ -32,7 +32,9 @@ pub(super) fn is_data_only(root: Node<'_>, source: &str, lang: Lang) -> bool {
     if lang.is_ecmascript() {
         ecmascript(&statements, source)
     } else {
-        lang == Lang::Python && statements.into_iter().all(python_statement)
+        lang == Lang::Python
+            && ascii_compatible_coding(source)
+            && statements.into_iter().all(python_statement)
     }
 }
 
@@ -70,6 +72,32 @@ fn ecmascript(statements: &[Node<'_>], source: &str) -> bool {
                         .is_some_and(|value| value.kind() == "string")
             })
     })
+}
+
+/// Whether any `coding:` cookie in the first two lines names an encoding in
+/// which source reads as it is written. Python decodes the file by the
+/// cookie, and `utf-7` or `unicode_escape` can turn a comment into code.
+fn ascii_compatible_coding(source: &str) -> bool {
+    source
+        .split(['\n', '\r'])
+        .filter(|line| !line.is_empty())
+        .take(2)
+        .flat_map(|line| line.split("coding").skip(1))
+        .filter_map(|rest| rest.strip_prefix([':', '=']))
+        .all(|name| {
+            let name = name.trim_start().to_ascii_lowercase().replace('_', "-");
+            [
+                "utf-8",
+                "utf8",
+                "ascii",
+                "us-ascii",
+                "latin-1",
+                "iso-8859-",
+                "cp125",
+            ]
+            .iter()
+            .any(|known| name.starts_with(known))
+        })
 }
 
 /// A string with no interpolation.

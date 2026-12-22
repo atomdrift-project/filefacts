@@ -3,6 +3,37 @@
 All notable changes to filefacts. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 The output schema is versioned separately by `filefacts::SCHEMA_VERSION`; a bump is noted with its new value.
 
+## 3.6.0 (2026-12-22)
+
+### Security
+
+- A crafted NSIS installer could recurse until the stack overflowed; string expansion no longer recurses.
+- An encrypted Office file could demand an absurd allocation through `keyBits`; only real AES key sizes are accepted now.
+- Crafted PDF, pickle, MSI, ELF, PE and script files could burn excessive time or memory; that work is now bounded.
+
+### Features
+
+- Encoded blobs hidden in SVG and JSON are now reported under `encoded.blocks`, flagging those no known program explains.
+- Pickle, GGUF, shell and PE analysis now admits where it stopped early, in keys such as `pickle.limits`.
+- Files carrying several installers now list the others under `binary.installer`, so a planted marker cannot hide the real one.
+- NSIS scripts now say whether they were read whole, or why they could not be decoded.
+- Script and frame references are listed up to 4,096 per file, not 128, and any cutoff is reported.
+- Modern npm publish and prepare hooks, such as `prepublishOnly`, now count as lifecycle scripts.
+- Encrypted Office files are tested for the default password up to 1,000,000 spins, not 100,000.
+
+### Fixes
+
+- PHP and batch files can no longer hide behind a forged signature or leading binary junk.
+- Pickle payloads hidden behind octal escapes, surplus arguments or piles of decoys are now found.
+- Windows XML documents with a DOCTYPE, legacy encoding or padding are now read, not silently skipped.
+- MSI tables behind many decoy streams, and GGUF chat templates behind long arrays, are now found.
+- Script URLs are now read as browsers read them, including backslashes, line breaks and odd scheme case.
+- Scripts inside SVG and MathML elements in HTML pages are no longer missed.
+- GitLab, Azure, CircleCI and Buildkite scripts are now found in arbitrarily named jobs and nested steps.
+- Python code hidden after a lone carriage return in a comment is now parsed as code.
+- Apple binaries signed under the older 2011 Code Signing CA are trusted again.
+- LevelDB logs, Chromium cache entries, Go objects and compiled YARA-X rules are no longer mistaken for text or code.
+
 ## 3.5.0 (2026-12-21)
 
 ### Features

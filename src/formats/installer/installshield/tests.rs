@@ -247,3 +247,25 @@ fn installer_values_list_the_stream() {
     let offset = usize::try_from(installer["entries"][0]["offset"].as_u64().unwrap()).unwrap();
     assert_eq!(offset, at + HEADER_LEN + 24 + 18);
 }
+
+/// Streams whose tables overlap share one walk budget, and the first is
+/// still reported.
+#[test]
+fn overlapping_streams_share_one_walk_budget() {
+    // Each stream's entries walk on through every later one.
+    let link = |data: &[u8]| raw_entry("", 0, data, u32::try_from(data.len()).unwrap());
+    let mut data = Vec::new();
+    for _ in 0..1500 {
+        let mut stream = stream(u16::try_from(MAX_ENTRIES).unwrap(), &[]);
+        stream.extend(link(b""));
+        // The next entry's data is the next stream's header.
+        let mut hop = raw_entry("", 0, b"", u32::try_from(HEADER_LEN).unwrap());
+        stream.append(&mut hop);
+        data.extend(stream);
+    }
+    data.extend(link(b"").repeat(MAX_ENTRIES));
+    assert_eq!(find(&data), Some(0), "the first table reads whole");
+    // Cut the run of entries short: every table now breaks off.
+    data.truncate(data.len() - 24 * (MAX_ENTRIES - 100));
+    assert_eq!(find(&data), Some(0));
+}

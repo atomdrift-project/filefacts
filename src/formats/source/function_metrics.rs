@@ -151,10 +151,12 @@ fn build_info<'t>(
 
     let line_count = end_line.saturating_sub(start_line) + 1;
 
-    // Every grammar here names the list `parameters`. A shell function has
-    // none (it reads `$1`, `$@`), so it counts zero parameters.
+    // Most grammars name the list `parameters`; Swift has no such field. A
+    // shell function has no list at all (it reads `$1`, `$@`), so it counts
+    // zero parameters.
     let (param_count, param_name_lens) = node
         .child_by_field_name("parameters")
+        .or_else(|| swift_parameter_parent(node))
         .map_or((0, Vec::new()), |params| param_name_lens(params, source));
 
     FunctionInfo {
@@ -169,6 +171,23 @@ fn build_info<'t>(
     }
 }
 
+/// The node holding a Swift function's parameters. A declaration holds them
+/// among its own children, a closure in the list inside its type.
+fn swift_parameter_parent(node: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = node.walk();
+    match node.kind() {
+        "function_declaration" => node
+            .children(&mut cursor)
+            .any(|child| child.kind() == "parameter")
+            .then_some(node),
+        "lambda_literal" => node
+            .child_by_field_name("type")?
+            .children(&mut cursor)
+            .find(|child| child.kind() == "lambda_function_type_parameters"),
+        _ => None,
+    }
+}
+
 /// The number of parameters in `params`, and the byte length of each one's
 /// name.
 fn param_name_lens(params: Node<'_>, source: &str) -> (u32, Vec<usize>) {
@@ -176,7 +195,11 @@ fn param_name_lens(params: Node<'_>, source: &str) -> (u32, Vec<usize>) {
     let mut count = 0u32;
     let mut names = Vec::new();
     let mut cursor = params.walk();
+    let inline = params.kind() == "function_declaration";
     for param in params.named_children(&mut cursor) {
+        if inline && param.kind() != "parameter" {
+            continue;
+        }
         count += 1;
         // Most grammars name the parameter via a `name` or `pattern`
         // field or an identifier child; otherwise the whole parameter text

@@ -99,3 +99,47 @@ fn standard_other_password_is_not_default() {
     let facts = standard(&standard_info(true)).unwrap();
     assert_eq!(facts.default_password, Some(false));
 }
+
+/// AES has three key sizes. Any other declared size is refused before it
+/// becomes an allocation.
+#[test]
+fn key_sizes_aes_does_not_have_are_refused() {
+    for bits in ["0", "129", "4294967288", "18446744073709551608"] {
+        let xml = agile_xml(1000).replace(r#"keyBits="256""#, &format!(r#"keyBits="{bits}""#));
+        let facts = agile(xml.as_bytes()).unwrap();
+        assert_eq!(facts.default_password, None, "{bits}");
+        assert_eq!(facts.spin_count, Some(1000));
+    }
+    let mut info = standard_info(false);
+    info[12 + 16..12 + 20].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(standard(&info).unwrap().default_password, None);
+}
+
+/// A count past the default, which Excel still opens, is checked; one past
+/// the limit is reported as not checked.
+#[test]
+fn a_skipped_password_check_is_a_reported_limit() {
+    let limits = |spins: u32| {
+        let mut cfb = cfb::CompoundFile::create(std::io::Cursor::new(Vec::new())).unwrap();
+        let mut info = vec![4, 0, 4, 0, 0x40, 0, 0, 0];
+        info.extend(agile_xml(spins).into_bytes());
+        std::io::Write::write_all(&mut cfb.create_stream("/EncryptionInfo").unwrap(), &info)
+            .unwrap();
+        let mut limits = Limits::default();
+        let (mut values, mut metrics) = (Values::new(), Metrics::new());
+        extract(
+            &mut cfb,
+            &mut values,
+            &mut metrics,
+            &mut limits,
+            &mut Errors::new(),
+        );
+        limits.emit(&mut values, value_key!("office.limits"));
+        (
+            metrics.get("office.encryption.default_password").is_some(),
+            values.get("office.limits").is_some(),
+        )
+    };
+    assert_eq!(limits(100_001), (true, false));
+    assert_eq!(limits(MAX_SPIN_COUNT + 1), (false, true));
+}

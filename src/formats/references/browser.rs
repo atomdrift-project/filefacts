@@ -1,11 +1,19 @@
 //! Statically known executable references in browser JavaScript.
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use tree_sitter::Node;
 
+use crate::embedded_sources::html;
 use crate::formats::source::TreeCache;
 use crate::output::{RefKind, RefLocator, Reference};
 
-const MAX_REFERENCES: usize = 128;
-const MAX_AST_NODES: usize = 250_000;
+/// Most references one file adds here. Real bundles stay far below it; a
+/// file that reaches it is reported as cut short.
+const MAX_REFERENCES: usize = 4096;
+/// Steps one file's search may take: syntax nodes visited, plus what each
+/// name lookup reads. A file that spends them is reported as cut short.
+const MAX_STEPS: usize = 8_000_000;
 const MAX_SIBLINGS: usize = 16;
 const MAX_VALUE_DEPTH: usize = 8;
 const MAX_URL_BYTES: usize = 4096;
@@ -15,7 +23,75 @@ const MAX_ALIAS_NODES: usize = 10_000;
 /// as `getJS(name)` that reads the response for `eval` or a worker.
 const REQUESTED_SCRIPT: &str = "browser.xhr-script";
 
-pub(crate) fn extend(cache: &TreeCache<'_>, references: &mut Vec<Reference>) {
+/// The references a file adds, indexed so that a repeated one costs a lookup.
+struct Found<'r> {
+    references: &'r mut Vec<Reference>,
+    index: HashMap<RefLocator, usize>,
+    added: usize,
+}
+
+impl<'r> Found<'r> {
+    fn new(references: &'r mut Vec<Reference>) -> Self {
+        let mut index = HashMap::new();
+        for (at, reference) in references.iter().enumerate() {
+            index.entry(reference.locator.clone()).or_insert(at);
+        }
+        Self {
+            references,
+            index,
+            added: 0,
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.added >= MAX_REFERENCES
+    }
+
+    /// Record the load of `value`, written at `offset`, unless it names
+    /// nothing that can be followed.
+    fn push(&mut self, value: String, source: &str, offset: usize) {
+        let Some((locator, kind)) = locate(&value, source) else {
+            return;
+        };
+        let mut reference = Reference::new(locator.clone(), kind, source, value);
+        reference.offset = Some(offset as u64);
+        if let Some(existing) = self
+            .index
+            .get(&locator)
+            .and_then(|&at| self.references.get_mut(at))
+        {
+            if kind == RefKind::Local && existing.source == "import" {
+                *existing = reference;
+            }
+            return;
+        }
+        self.index.insert(locator, self.references.len());
+        self.references.push(reference);
+        self.added += 1;
+    }
+}
+
+/// Add what the scripts and frames of an HTML page load. Returns whether
+/// every one was read.
+pub(crate) fn extend_html(page: &[u8], references: &mut Vec<Reference>) -> bool {
+    let mut found = Found::new(references);
+    for load in html::external_loads(page) {
+        if found.full() {
+            return false;
+        }
+        let source = if load.frame {
+            "browser.html-frame"
+        } else {
+            "browser.html-script"
+        };
+        found.push(load.url.into_owned(), source, load.offset);
+    }
+    true
+}
+
+/// Add what a JavaScript or TypeScript file loads as code. Returns whether
+/// the whole file was searched.
+pub(crate) fn extend(cache: &TreeCache<'_>, references: &mut Vec<Reference>) -> bool {
     let source = cache.source();
     if ![
         "createElement",
@@ -28,14 +104,19 @@ pub(crate) fn extend(cache: &TreeCache<'_>, references: &mut Vec<Reference>) {
     .iter()
     .any(|keyword| source.contains(keyword))
     {
-        return;
+        return true;
     }
-    let initial_count = references.len();
+    let mut found = Found::new(references);
+    let mut search = Search {
+        source,
+        steps: MAX_STEPS,
+        depth: 0,
+    };
     // Functions that load the URL one of their parameters names.
-    let mut loaders: Vec<(&str, u32, &str)> = Vec::new();
-    walk(cache, |node| {
+    let mut loaders: HashMap<&str, (u32, &str)> = HashMap::new();
+    let complete = walk(cache, &mut search, |node, function, search| {
         let target = match node.kind() {
-            "variable_declarator" => element_target(node, source),
+            "variable_declarator" => element_target(node, search),
             "call_expression" => import_target(node)
                 .map(|url| (url, "javascript.dynamic-import"))
                 .or_else(|| request_target(node, source).map(|url| (url, REQUESTED_SCRIPT))),
@@ -49,46 +130,48 @@ pub(crate) fn extend(cache: &TreeCache<'_>, references: &mut Vec<Reference>) {
             // A request for a fixed URL is not a script until something runs
             // it; a helper's callers say which of their requests are scripts.
             let constant = (origin != REQUESTED_SCRIPT)
-                .then(|| constant_string(url, source, 0))
+                .then(|| constant_string(url, search, 0))
                 .flatten();
             if let Some(value) = constant {
-                push_reference(references, value, origin, literal_offset(url));
+                found.push(value, origin, literal_offset(url));
             } else if matches!(
                 origin,
                 "browser.script.src" | "browser.frame.src" | REQUESTED_SCRIPT
-            ) && let Some((name, index)) = loader_parameter(url, source)
+            ) && let Some((name, index)) =
+                function.and_then(|function| loader_parameter(url, function, search))
             {
-                loaders.push((name, index, origin));
+                loaders.entry(name).or_insert((index, origin));
             }
         }
-        references.len() - initial_count < MAX_REFERENCES
+        !found.full()
     });
-    if loaders.is_empty() {
-        return;
+    if !complete || loaders.is_empty() {
+        return complete;
     }
-    walk(cache, |node| {
+    walk(cache, &mut search, |node, _, search| {
         if node.kind() == "call_expression"
             && let Some(callee) = node.child_by_field_name("function")
             && callee.kind() == "identifier"
-            && let Some(&(_, index, origin)) = loaders
-                .iter()
-                .find(|(name, ..)| *name == text(callee, source))
+            && let Some(&(index, origin)) = loaders.get(text(callee, source))
             && let Some(url) = node
                 .child_by_field_name("arguments")
                 .and_then(|arguments| arguments.named_child(index))
-            && let Some(value) = constant_string(url, source, 0)
+            && let Some(value) = constant_string(url, search, 0)
             && (origin != REQUESTED_SCRIPT || names_script(&value))
         {
-            push_reference(references, value, origin, literal_offset(url));
+            found.push(value, origin, literal_offset(url));
         }
-        references.len() - initial_count < MAX_REFERENCES
-    });
+        !found.full()
+    })
 }
 
 /// Whether `url`'s path names a JavaScript file.
 fn names_script(url: &str) -> bool {
     let path = url.split(['?', '#']).next().unwrap_or_default();
-    path.len() > 3 && path[path.len() - 3..].eq_ignore_ascii_case(".js")
+    path.len() > 3
+        && path
+            .get(path.len() - 3..)
+            .is_some_and(|extension| extension.eq_ignore_ascii_case(".js"))
 }
 
 /// The URL argument of `request.open(method, url)` or `fetch(url)`.
@@ -112,22 +195,62 @@ fn request_target<'tree>(call: Node<'tree>, source: &str) -> Option<Node<'tree>>
     arguments.named_child(1)
 }
 
-/// Visit the cached tree in source order until `visit` returns false. Walking
-/// the tree keeps comments and quoted examples out of the result, and the
-/// cursor bounds memory independently of source nesting.
-fn walk<'tree>(cache: &'tree TreeCache<'_>, mut visit: impl FnMut(Node<'tree>) -> bool) {
+/// One file's search and what it may still cost.
+struct Search<'a> {
+    source: &'a str,
+    steps: usize,
+    /// Depth of the node being visited. Finding a node's parent or sibling
+    /// walks down from the root, so it costs this many steps.
+    depth: usize,
+}
+
+impl Search<'_> {
+    /// Take `steps` off the allowance; `None` once it does not cover them.
+    fn spend(&mut self, steps: usize) -> Option<()> {
+        let left = self.steps.checked_sub(steps);
+        self.steps = left.unwrap_or(0);
+        left.map(|_| ())
+    }
+}
+
+/// Visit the cached tree in source order until `visit` returns false, handing
+/// it each node and the innermost function around it. Walking the tree keeps
+/// comments and quoted examples out of the result. Returns whether every node
+/// was visited.
+fn walk<'tree, 'a>(
+    cache: &'tree TreeCache<'_>,
+    search: &mut Search<'a>,
+    mut visit: impl FnMut(Node<'tree>, Option<Node<'tree>>, &mut Search<'a>) -> bool,
+) -> bool {
     let mut cursor = cache.tree().walk();
-    for _ in 0..MAX_AST_NODES {
-        if !visit(cursor.node()) {
-            return;
+    // The functions around the cursor, each with its depth.
+    let mut functions: Vec<(usize, Node<'tree>)> = Vec::new();
+    search.depth = 0;
+    loop {
+        let node = cursor.node();
+        let function = functions.last().map(|&(_, function)| function);
+        if search.spend(1).is_none() || !visit(node, function, search) || search.steps == 0 {
+            return false;
         }
         if cursor.goto_first_child() {
+            if matches!(
+                node.kind(),
+                "function_declaration"
+                    | "function_expression"
+                    | "arrow_function"
+                    | "method_definition"
+            ) {
+                functions.push((search.depth, node));
+            }
+            search.depth += 1;
             continue;
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
-                return;
+                return true;
             }
+            search.depth = search.depth.saturating_sub(1);
+            functions.pop_if(|(depth, _)| *depth == search.depth);
         }
     }
 }
@@ -137,11 +260,16 @@ fn literal_offset(node: Node<'_>) -> usize {
     node.start_byte() + usize::from(node.kind() == "string")
 }
 
-/// The named function around `url` and which of its parameters `url` holds,
-/// when it holds one: `function load(src) { … script.src = src; … }`. The
+/// The name of `function`, the innermost one around `url`, and which of its
+/// parameters `url` holds, when it holds one: `function load(src) { … script.src = src; … }`. The
 /// parameter may pass through one plain copy (`url = name`) or a template
 /// that is nothing else (`` `${url}` ``).
-fn loader_parameter<'a>(url: Node<'_>, source: &'a str) -> Option<(&'a str, u32)> {
+fn loader_parameter<'a>(
+    url: Node<'_>,
+    function: Node<'_>,
+    search: &mut Search<'a>,
+) -> Option<(&'a str, u32)> {
+    let source = search.source;
     let url = if url.kind() == "template_string" {
         let substitution = url.named_child(0)?;
         (url.named_child_count() == 1 && substitution.kind() == "template_substitution")
@@ -149,20 +277,11 @@ fn loader_parameter<'a>(url: Node<'_>, source: &'a str) -> Option<(&'a str, u32)
     } else {
         url
     };
-    if url.kind() != "identifier" {
-        return None;
-    }
-    let mut function = url.parent()?;
-    while !matches!(
-        function.kind(),
-        "function_declaration" | "function_expression" | "arrow_function" | "method_definition"
-    ) {
-        function = function.parent()?;
-    }
-    if function.kind() != "function_declaration" {
+    if url.kind() != "identifier" || function.kind() != "function_declaration" {
         return None;
     }
     let parameters = function.child_by_field_name("parameters")?;
+    search.spend(parameters.named_child_count())?;
     let mut cursor = parameters.walk();
     let names: Vec<&str> = parameters
         .named_children(&mut cursor)
@@ -172,7 +291,7 @@ fn loader_parameter<'a>(url: Node<'_>, source: &'a str) -> Option<(&'a str, u32)
     let held = if names.contains(&name) {
         name
     } else {
-        copied_from(function, name, &names, source)?
+        copied_from(function, name, &names, search)?
     };
     let index = u32::try_from(names.iter().position(|&parameter| parameter == held)?).ok()?;
     Some((text(function.child_by_field_name("name")?, source), index))
@@ -184,10 +303,12 @@ fn copied_from<'a>(
     function: Node<'_>,
     name: &str,
     parameters: &[&'a str],
-    source: &str,
+    search: &mut Search<'a>,
 ) -> Option<&'a str> {
+    let source = search.source;
     let mut cursor = function.child_by_field_name("body")?.walk();
     for _ in 0..MAX_ALIAS_NODES {
+        search.spend(1)?;
         let node = cursor.node();
         let (target, value) = match node.kind() {
             "assignment_expression" => (
@@ -203,9 +324,11 @@ fn copied_from<'a>(
         if let (Some(target), Some(value)) = (target, value)
             && value.kind() == "identifier"
             && text(target, source) == name
-            && let Some(parameter) = parameters.iter().find(|p| **p == text(value, source))
         {
-            return Some(parameter);
+            search.spend(parameters.len())?;
+            if let Some(parameter) = parameters.iter().find(|p| **p == text(value, source)) {
+                return Some(parameter);
+            }
         }
         if cursor.goto_first_child() {
             continue;
@@ -253,8 +376,9 @@ fn module_source(statement: Node<'_>) -> Option<Node<'_>> {
 /// document, and the source that names it.
 fn element_target<'tree>(
     declarator: Node<'tree>,
-    source: &str,
+    search: &mut Search<'_>,
 ) -> Option<(Node<'tree>, &'static str)> {
+    let source = search.source;
     let name = declarator.child_by_field_name("name")?;
     let init = declarator.child_by_field_name("value")?;
     let (document, create) = member(init.child_by_field_name("function")?, source)?;
@@ -282,6 +406,7 @@ fn element_target<'tree>(
     }
     let mut url = None;
     for _ in 0..MAX_SIBLINGS {
+        search.spend(search.depth + 1)?;
         statement = statement.next_named_sibling()?;
         if statement.kind() == "comment" {
             continue;
@@ -384,7 +509,8 @@ fn literal<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
     (!value.contains('\\') && !node.has_error()).then_some(value)
 }
 
-fn constant_string(node: Node<'_>, source: &str, depth: usize) -> Option<String> {
+fn constant_string(node: Node<'_>, search: &mut Search<'_>, depth: usize) -> Option<String> {
+    let source = search.source;
     if depth >= MAX_VALUE_DEPTH {
         return None;
     }
@@ -396,34 +522,38 @@ fn constant_string(node: Node<'_>, source: &str, depth: usize) -> Option<String>
             let value = raw.get(1..raw.len().checked_sub(1)?)?;
             (!value.contains(['\\', '$']) && !node.has_error()).then(|| value.to_owned())?
         }
-        "parenthesized_expression" => constant_string(node.named_child(0)?, source, depth + 1)?,
+        "parenthesized_expression" => constant_string(node.named_child(0)?, search, depth + 1)?,
         "binary_expression" if node.child_by_field_name("operator")?.kind() == "+" => {
-            let mut value = constant_string(node.child_by_field_name("left")?, source, depth + 1)?;
-            let right = constant_string(node.child_by_field_name("right")?, source, depth + 1)?;
+            let mut value = constant_string(node.child_by_field_name("left")?, search, depth + 1)?;
+            let right = constant_string(node.child_by_field_name("right")?, search, depth + 1)?;
             value.push_str(&right);
             value
         }
-        "identifier" => constant_string(local_const(node, source)?, source, depth + 1)?,
+        "identifier" => constant_string(local_const(node, search)?, search, depth + 1)?,
         _ => return None,
     };
     (value.len() <= MAX_URL_BYTES).then_some(value)
 }
 
-fn local_const<'tree>(use_site: Node<'tree>, source: &str) -> Option<Node<'tree>> {
+fn local_const<'tree>(use_site: Node<'tree>, search: &mut Search<'_>) -> Option<Node<'tree>> {
+    let source = search.source;
     let name = text(use_site, source);
     let mut statement = use_site;
     // Resolve only preceding, immutable bindings in the same statement list.
     // A separate function or block can shadow the name.
     for _ in 0..MAX_VALUE_DEPTH {
+        search.spend(search.depth + 1)?;
         let scope = statement.parent()?;
         if matches!(scope.kind(), "statement_block" | "program") {
             for _ in 0..MAX_SIBLINGS {
+                search.spend(search.depth + 1)?;
                 statement = statement.prev_named_sibling()?;
                 if statement.kind() != "lexical_declaration" {
                     continue;
                 }
                 let mut cursor = statement.walk();
                 for declaration in statement.named_children(&mut cursor) {
+                    search.spend(1)?;
                     let Some(binding) = declaration.child_by_field_name("name") else {
                         continue;
                     };
@@ -467,60 +597,68 @@ fn is_http_url(value: &str) -> bool {
             .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
 }
 
-pub(crate) fn push_reference(
-    references: &mut Vec<Reference>,
-    value: String,
-    source: &str,
-    offset: usize,
-) {
-    // `//host/path` takes the page's scheme, which a loose file does not have.
-    let absolute = if value.starts_with("//") {
-        format!("https:{value}")
+/// `value` as a browser's URL parser reads it: surrounding whitespace, line
+/// breaks and tabs are dropped, and, before the query, `\\` is `/`. An HTTP
+/// scheme is matched in any case and its slashes, however many, are `//`. An
+/// address that takes the page's scheme (`//host/path`) starts `https://`,
+/// as a loose file has no scheme to give it.
+pub(crate) fn browser_url(value: &str) -> Cow<'_, str> {
+    let trimmed = value.trim_matches(|c: char| c <= ' ');
+    let clean: Cow<'_, str> = if trimmed.contains(['\t', '\n', '\r']) {
+        Cow::Owned(trimmed.replace(['\t', '\n', '\r'], ""))
     } else {
-        value.clone()
+        Cow::Borrowed(trimmed)
     };
-    let (locator, kind) = if is_http_url(&absolute) {
-        (RefLocator::Url(absolute), RefKind::UrlFetch)
-    } else if (matches!(
-        source,
-        "browser.html-script"
-            | "browser.html-frame"
-            | "browser.script.src"
-            | "browser.frame.src"
-            | REQUESTED_SCRIPT
-    ) || matches!(
-        source,
-        "javascript.dynamic-import" | "javascript.module-source"
-    ) && (value.starts_with("./")
-        || value.starts_with("../")
-        || value.starts_with('/')))
-        && !value.is_empty()
-        && !value.starts_with("//")
-        && !value.starts_with(['?', '#'])
-        && !value.contains(':')
-        && value.len() <= MAX_URL_BYTES
-        && !value
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'\\')
-    {
-        // A consuming URL scan can resolve these against the fetched module
-        // or document. Loose files keep them inside their local artifact.
-        (RefLocator::Path(value.clone()), RefKind::Local)
-    } else {
-        return;
-    };
-    let mut reference = Reference::new(locator, kind, source, value);
-    reference.offset = Some(offset as u64);
-    if let Some(existing) = references
-        .iter_mut()
-        .find(|r| r.locator == reference.locator)
-    {
-        if kind == RefKind::Local && existing.source == "import" {
-            *existing = reference;
+    let scheme = ["https:", "http:"].into_iter().find(|scheme| {
+        clean
+            .get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    });
+    let rest = clean.get(scheme.map_or(0, str::len)..).unwrap_or_default();
+    let slash = |c: char| matches!(c, '/' | '\\');
+    let host_relative = scheme.is_none() && rest.chars().take(2).filter(|&c| slash(c)).count() == 2;
+    let query = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (path, query) = rest.split_at(query);
+    if scheme.is_none() && !host_relative {
+        if path.contains('\\') {
+            return Cow::Owned(path.replace('\\', "/") + query);
         }
-        return;
+        return clean;
     }
-    references.push(reference);
+    let path = path.trim_start_matches(slash).replace('\\', "/");
+    Cow::Owned(format!("{}//{path}{query}", scheme.unwrap_or("https:")))
+}
+
+/// What a browser loads for `value` as named by `source`: an HTTP URL, or a
+/// file beside the one that names it.
+fn locate(value: &str, source: &str) -> Option<(RefLocator, RefKind)> {
+    let url = browser_url(value);
+    if is_http_url(&url) {
+        return Some((RefLocator::Url(url.into_owned()), RefKind::UrlFetch));
+    }
+    let relative =
+        matches!(
+            source,
+            "browser.html-script"
+                | "browser.html-frame"
+                | "browser.script.src"
+                | "browser.frame.src"
+                | REQUESTED_SCRIPT
+        ) || matches!(
+            source,
+            "javascript.dynamic-import" | "javascript.module-source"
+        ) && (url.starts_with("./") || url.starts_with("../") || url.starts_with('/'));
+    // A consuming URL scan can resolve these against the fetched module
+    // or document. Loose files keep them inside their local artifact.
+    (relative
+        && !url.is_empty()
+        && !url.starts_with(['?', '#'])
+        && !url.contains(':')
+        && url.len() <= MAX_URL_BYTES
+        && !url
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control()))
+    .then(|| (RefLocator::Path(url.into_owned()), RefKind::Local))
 }
 
 #[cfg(test)]
@@ -782,5 +920,139 @@ mod tests {
             .path(Path::new("bundle.ts"))
             .open(source);
         assert!(parsed.references().is_empty());
+    }
+
+    #[test]
+    fn a_short_multibyte_argument_does_not_lose_the_references() {
+        let source = "import('https://ok.invalid/a.js');\
+             function load(p) { fetch(p); }\nload('a\u{20ac}b');\nload('b\u{20ac}.js');\n";
+        assert_eq!(
+            locators("loader.js", source.as_bytes()),
+            [
+                (
+                    "javascript.dynamic-import".to_owned(),
+                    RefLocator::Url("https://ok.invalid/a.js".into())
+                ),
+                (
+                    "browser.xhr-script".to_owned(),
+                    RefLocator::Path("b\u{20ac}.js".into())
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn urls_are_read_as_a_browser_reads_them() {
+        let page = r#"<!doctype html><html><body>
+            <script src="HTTPS://upper.invalid/a.js"></script>
+            <script src="https:\\back.invalid\a.js?q=\"></script>
+            <script src="/\mixed.invalid/a.js"></script>
+            <script src="ht&#10;tps://newline.invalid/a.js"></script>
+            <script src="https&colon;&sol;/named.invalid/a.js"></script>
+            <script src="&#X68;ttps://hex.invalid/a.js"></script>
+            <script src="&#104ttps://bare.invalid/a.js"></script>
+            <script src="https:one.invalid/a.js"></script>
+            <script src="sub\local.js"></script>
+            <script src="&#xD800;&#99999999999;&unknown;.js"></script>
+            <script src="data:text/javascript,x"></script>
+        "#;
+        let url =
+            |host: &str, rest: &str| RefLocator::Url(format!("https://{host}.invalid/a.js{rest}"));
+        let found: Vec<_> = locators("page.html", page.as_bytes())
+            .into_iter()
+            .map(|(_, locator)| locator)
+            .collect();
+        assert_eq!(
+            found,
+            [
+                url("upper", ""),
+                url("back", "?q=\\"),
+                url("mixed", ""),
+                url("newline", ""),
+                url("named", ""),
+                url("hex", ""),
+                url("bare", ""),
+                url("one", ""),
+                RefLocator::Path("sub/local.js".into()),
+                // References that stand for no character stay as written.
+                RefLocator::Path("&#xD800;&#99999999999;&unknown;.js".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_real_base_element_makes_relative_urls_unknown() {
+        let page = |base: &str| {
+            let page = format!(
+                "<!doctype html><html><head>{base}</head><body>\
+                 <script src=payload.js></script>\
+                 <script src=HTTPS://x.invalid/a.js></script></body></html>"
+            );
+            locators("page.html", page.as_bytes()).len()
+        };
+        assert_eq!(page("<!--<base href=/x/>-->"), 2);
+        assert_eq!(page("<base href=/x/>"), 1);
+    }
+
+    #[test]
+    fn many_decoys_neither_hide_a_reference_nor_go_unreported() {
+        let decoys = |count: usize| -> String {
+            (0..count)
+                .map(|i| format!("import('https://d{i}.invalid/a.js');\n"))
+                .collect()
+        };
+        let open = |source: &str| {
+            let parsed = crate::OpenOptions::new()
+                .path(Path::new("bundle.js"))
+                .open(source.as_bytes());
+            let seen = parsed
+                .references()
+                .iter()
+                .any(|r| r.evidence.contains("evil"));
+            let cut = parsed
+                .errors()
+                .iter()
+                .any(|e| e.kind == crate::DiagnosticKind::Truncated);
+            (seen, cut)
+        };
+        let evil = "import('https://evil.invalid/a.js');\n";
+        assert_eq!(open(&format!("{}{evil}", decoys(200))), (true, false));
+        assert_eq!(
+            open(&format!("{}{evil}", decoys(MAX_REFERENCES))),
+            (false, true)
+        );
+        // Padding that names nothing no longer ends the search either.
+        assert_eq!(
+            open(&format!("{}{evil}", "0;".repeat(130_000))),
+            (true, false)
+        );
+    }
+
+    #[test]
+    fn html_decoys_are_reported_when_they_reach_the_limit() {
+        let mut page = String::from("<!doctype html><html><body>");
+        for i in 0..=MAX_REFERENCES {
+            page.push_str(&format!("<script src=https://d{i}.invalid/a.js></script>"));
+        }
+        let parsed = crate::OpenOptions::new()
+            .path(Path::new("page.html"))
+            .open(page.as_bytes());
+        assert_eq!(parsed.references().len(), MAX_REFERENCES);
+        assert!(
+            parsed
+                .errors()
+                .iter()
+                .any(|e| e.kind == crate::DiagnosticKind::Truncated)
+        );
+    }
+
+    #[test]
+    fn alias_searches_share_one_allowance() {
+        // Each call searches the whole function for a copy of `q`.
+        let source = format!("function f(a) {{ {} }}", "fetch(q);".repeat(3000));
+        let bytes = source.as_bytes();
+        let parse =
+            crate::formats::source::TreeCache::parse(bytes, crate::FileType::JavaScript, None);
+        assert!(!extend(parse.cache().unwrap(), &mut Vec::new()));
     }
 }

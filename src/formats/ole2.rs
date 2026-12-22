@@ -232,7 +232,7 @@ pub(super) fn extract<R: Read + Seek>(
         }
 
         // Forensic-marker streams.
-        if path.contains("Ole10Native") {
+        if lower.contains("ole10native") {
             had_ole10native = true;
         }
         if lower == "/objectpool" || lower.contains("/objectpool/") {

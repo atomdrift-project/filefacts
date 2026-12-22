@@ -29,12 +29,15 @@
 //!   to the end of the metadata table when the file contains no tensors.
 //! - `gguf.truncated`: the input ends before `gguf.data_end` (a header-only
 //!   carve, or a partial download)
+//! - `gguf.limits[]`: the header walk ended early, at a bound or where the
+//!   header is cut off or malformed, so later entries are unknown
 //! - `gguf.trailing_bytes` and `gguf.trailing_nonzero_bytes` (metrics): the
 //!   bytes past `gguf.data_end`, and how many of the first
 //!   [`NONZERO_WINDOW`] of them are not zero
 //! - `gguf.padding_nonzero_bytes` (metric): non-zero bytes in the alignment
 //!   padding before the tensor data, which a writer always zeroes
 
+use super::bounded::Limits;
 use crate::metric;
 use crate::output::{Metrics, Values};
 use crate::value_key;
@@ -45,12 +48,15 @@ use std::collections::HashSet;
 mod tests;
 
 /// Metadata entries walked; real models carry a few dozen.
-const MAX_METADATA: u64 = 1 << 16;
+const MAX_METADATA: u64 = 1 << 20;
+/// Chat templates reported per model; real models carry one or a few.
+const MAX_TEMPLATES: usize = 1024;
 /// Tensors indexed; the largest mixture-of-experts models stay far below.
 const MAX_TENSORS: u64 = 1 << 20;
-/// Array elements and tensors visited in total. A vocabulary is ~260k
-/// strings and its merges ~500k; past this the walk stops rather than spin
-/// on a crafted count.
+/// Strings and arrays inside arrays, metadata entries and tensors visited in
+/// total. Scalar arrays are stepped over whole, whatever their length. A
+/// vocabulary is ~260k strings and its merges ~500k; past this the walk stops
+/// rather than spin on a crafted count.
 const MAX_ITEMS: u64 = 1 << 24;
 /// Bytes of a metadata key, a tensor name, or `general.architecture`.
 const MAX_NAME: u64 = 1 << 16;
@@ -200,10 +206,10 @@ impl<'a> Reader<'a> {
             T_ARRAY if depth < MAX_ARRAY_DEPTH => {
                 let elem = self.u32()?;
                 let count = self.len()?;
-                self.spend(count)?;
                 if let Some(width) = scalar_width(elem) {
                     return self.take(count.checked_mul(width)?).map(drop);
                 }
+                self.spend(count)?;
                 // Each string or array element consumes at least a length
                 // prefix, so a count larger than the input fails on read.
                 for _ in 0..count {
@@ -245,6 +251,9 @@ struct Header<'a> {
     /// Where the last tensor ends.
     data_end: Option<u64>,
     unknown_types: Vec<u32>,
+    /// Whether chat templates past [`MAX_TEMPLATES`] were left out.
+    templates_cut: bool,
+    limits: Limits,
 }
 
 /// Where a GGUF model's regions lie.
@@ -304,14 +313,22 @@ fn walk(data: &[u8]) -> Option<Header<'_>> {
     r.wide = h.version >= 2;
     h.tensor_count = r.len()?;
     h.metadata_count = r.len()?;
-    if h.metadata_count > MAX_METADATA || h.tensor_count > MAX_TENSORS {
-        return Some(h);
-    }
     let mut seen: HashSet<&[u8]> = HashSet::new();
-    for _ in 0..h.metadata_count {
+    for _ in 0..h.metadata_count.min(MAX_METADATA) {
         if read_entry(&mut r, &mut h, &mut seen).is_none() {
+            h.limits.push(
+                "metadata",
+                format!("cut off, malformed or over budget before byte {}", r.pos),
+            );
             return Some(h);
         }
+    }
+    if h.metadata_count > MAX_METADATA || h.tensor_count > MAX_TENSORS {
+        h.limits.push(
+            "metadata",
+            format!("more than {MAX_METADATA} entries or {MAX_TENSORS} tensors declared"),
+        );
+        return Some(h);
     }
     let mut data_size: Option<u64> = Some(0);
     for _ in 0..h.tensor_count {
@@ -323,7 +340,13 @@ fn walk(data: &[u8]) -> Option<Header<'_>> {
                     h.unknown_types.push(ggml_type);
                 }
             }
-            None => return Some(h),
+            None => {
+                h.limits.push(
+                    "tensors",
+                    format!("cut off, malformed or over budget before byte {}", r.pos),
+                );
+                return Some(h);
+            }
         }
     }
     h.index_end = Some(r.pos);
@@ -365,11 +388,15 @@ fn read_entry<'a>(
     match kind {
         T_STRING if is_template => {
             let (offset, text) = r.string()?;
-            h.templates.push(Template {
-                key,
-                offset,
-                length: text.len(),
-            });
+            if h.templates.len() < MAX_TEMPLATES {
+                h.templates.push(Template {
+                    key,
+                    offset,
+                    length: text.len(),
+                });
+            } else {
+                h.templates_cut = true;
+            }
         }
         T_STRING if key == KEY_ARCHITECTURE => {
             let (_, text) = r.string()?;
@@ -448,9 +475,16 @@ fn lossy(bytes: &[u8]) -> JsonValue {
     reason = "counts and sizes reported as f64 metrics"
 )]
 pub(crate) fn extract(bytes: &[u8], values: &mut Values, metrics: &mut Metrics) {
-    let Some(h) = walk(bytes) else {
+    let Some(mut h) = walk(bytes) else {
         return;
     };
+    if h.templates_cut {
+        h.limits.push(
+            "chat_templates",
+            format!("only the first {MAX_TEMPLATES} listed"),
+        );
+    }
+    h.limits.emit(values, value_key!("gguf.limits"));
     metrics.insert(metric!("gguf.version"), f64::from(h.version));
     metrics.insert(metric!("gguf.tensor_count"), h.tensor_count as f64);
     metrics.insert(metric!("gguf.metadata_count"), h.metadata_count as f64);

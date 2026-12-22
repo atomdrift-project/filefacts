@@ -13,6 +13,7 @@
 //! - `pe.code_ref_high_entropy_data_count` / `pe.code_ref_high_entropy_data_rvas`
 //!   — executable instructions pointing into high-entropy (`>= 7.4`) islands
 //!   embedded inside low-entropy (`<= 5.5`) non-executable sections.
+//!   `pe.limits` records a scan for them cut short.
 //! - `pe.rwx_handoff_site_count` — indirect register jump (`jmp reg`) preceded
 //!   by either an RWX constant setup (`0x1000` + `0x40` + call) or a tight
 //!   memory copy loop.
@@ -26,6 +27,7 @@ use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKi
 use serde_json::Value as JsonValue;
 
 use crate::bytes::sat_usize;
+use crate::formats::bounded::Limits;
 use crate::metric;
 use crate::output::{Metrics, Values};
 use crate::value_key;
@@ -72,7 +74,9 @@ pub(super) fn extract(pe: &PE<'_>, bytes: &[u8], values: &mut Values, metrics: &
         _ => return,
     };
 
-    let islands = find_high_entropy_islands(pe, bytes);
+    let mut limits = Limits::default();
+    let islands = find_high_entropy_islands(pe, bytes, &mut limits);
+    limits.emit(values, value_key!("pe.limits"));
 
     let mut tsc_spin_loops = 0_u32;
     let mut kuser_addrs: BTreeSet<u64> = BTreeSet::new();
@@ -188,10 +192,16 @@ pub(super) fn extract(pe: &PE<'_>, bytes: &[u8], values: &mut Values, metrics: &
     }
 }
 
-/// RVA intervals `[start, end)` of high-entropy (`>= 7.4`) 4 KiB block runs
-/// embedded inside low-entropy (`<= 5.5`) non-executable PE sections.
-fn find_high_entropy_islands(pe: &PE<'_>, bytes: &[u8]) -> Vec<(u32, u32)> {
+/// RVA intervals `[start, end)` of high-entropy (`>= 7.4`) block runs
+/// embedded inside low-entropy (`<= 5.5`) non-executable PE sections, sorted
+/// and disjoint. Each starts one block before its first dense aligned block,
+/// so an unaligned stage header (e.g. a 32-byte decryptor stub right ahead of
+/// the encrypted payload) still matches.
+fn find_high_entropy_islands(pe: &PE<'_>, bytes: &[u8], limits: &mut Limits) -> Vec<(u32, u32)> {
     let mut islands = Vec::new();
+    // Honest sections are disjoint slices of the file, so twice its length
+    // never runs out; sections all claiming the same bytes do.
+    let mut budget = bytes.len().saturating_mul(2);
     for sec in &pe.sections {
         if sec.characteristics & IMAGE_SCN_MEM_EXECUTE != 0 {
             continue;
@@ -208,6 +218,14 @@ fn find_high_entropy_islands(pe: &PE<'_>, bytes: &[u8]) -> Vec<(u32, u32)> {
         else {
             continue;
         };
+        let Some(left) = budget.checked_sub(data.len()) else {
+            limits.push(
+                "high-entropy-scan",
+                "sections overlap: some not searched for high-entropy islands",
+            );
+            break;
+        };
+        budget = left;
         if shannon_entropy(data) > 5.5 {
             continue;
         }
@@ -239,17 +257,29 @@ fn find_high_entropy_islands(pe: &PE<'_>, bytes: &[u8]) -> Vec<(u32, u32)> {
             islands.push((start, run_end));
         }
     }
+    let lead = u32::try_from(ISLAND_BLOCK_BYTES).unwrap_or(u32::MAX);
+    for island in &mut islands {
+        island.0 = island.0.saturating_sub(lead);
+    }
+    islands.sort_unstable();
+    islands.dedup_by(|next, kept| {
+        let joined = next.0 <= kept.1;
+        if joined {
+            kept.1 = kept.1.max(next.1);
+        }
+        joined
+    });
     islands
 }
 
+/// Whether `rva` lies in one of the sorted, disjoint `islands`. Asked once
+/// per data reference in the code, so it must not walk them all.
 fn rva_hits_island(rva: u32, islands: &[(u32, u32)]) -> bool {
-    islands.iter().any(|&(start, end)| {
-        // Allow up to one 4 KiB block before the first dense aligned block so
-        // an unaligned stage header (e.g. a 32-byte decryptor stub right ahead
-        // of the encrypted payload) still matches.
-        let lead = start.saturating_sub(u32::try_from(ISLAND_BLOCK_BYTES).unwrap_or(u32::MAX));
-        rva >= lead && rva < end
-    })
+    islands
+        .partition_point(|&(start, _)| start <= rva)
+        .checked_sub(1)
+        .and_then(|i| islands.get(i))
+        .is_some_and(|&(_, end)| rva < end)
 }
 
 fn shannon_entropy(data: &[u8]) -> f64 {
@@ -535,6 +565,7 @@ fn is_gpr(reg: Register) -> bool {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    use crate::formats::pe::tests::pe_with_overlapping_sections;
 
     #[test]
     fn detects_rdtsc_and_rdtscp_spin_loops_across_registers() {
@@ -827,5 +858,48 @@ mod tests {
             rvas.iter().any(|v| v.as_u64() == Some(0x3_170d)),
             "expected RVA 0x3170d in {rvas:?}"
         );
+    }
+
+    /// Sections that all claim the same bytes are not each scanned, and the cut
+    /// is reported.
+    #[test]
+    fn overlapping_sections_share_one_scan_budget() {
+        let run = |count| {
+            let mut bytes = pe_with_overlapping_sections(count, 128 * 1024);
+            // A dense run in an otherwise empty section: one island.
+            for (i, b) in bytes[64 * 1024..80 * 1024].iter_mut().enumerate() {
+                *b = (i % 251) as u8;
+            }
+            let pe = PE::parse(&bytes).unwrap();
+            let mut limits = Limits::default();
+            let islands = find_high_entropy_islands(&pe, &bytes, &mut limits);
+            let mut values = Values::new();
+            limits.emit(&mut values, value_key!("pe.limits"));
+            (islands, values.get("pe.limits").is_some())
+        };
+        let base = 0x1000 + 64 * 1024;
+        let island = vec![(base - 1024, base + 16 * 1024)];
+        assert_eq!(run(1), (island.clone(), false));
+        // Sections at one address give one merged island.
+        assert_eq!(run(2), (island.clone(), false));
+        assert_eq!(run(90), (island, true));
+    }
+
+    #[test]
+    fn island_lookup_matches_the_interval_bounds() {
+        let islands = [(10, 20), (30, 40)];
+        for (rva, hit) in [
+            (0, false),
+            (9, false),
+            (10, true),
+            (19, true),
+            (20, false),
+            (30, true),
+            (39, true),
+            (40, false),
+        ] {
+            assert_eq!(rva_hits_island(rva, &islands), hit, "{rva}");
+        }
+        assert!(!rva_hits_island(5, &[]));
     }
 }

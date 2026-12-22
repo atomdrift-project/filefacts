@@ -58,7 +58,7 @@ fn insert_list(values: &mut Values, key: crate::output::ValueKey, list: Vec<&str
 fn url_hosts(text: &str) -> Vec<&str> {
     static URL: OnceLock<Option<Regex>> = OnceLock::new();
     let Some(url) = URL
-        .get_or_init(|| Regex::new(r#"https?://([^\s"'<>()/?#]+)"#).ok())
+        .get_or_init(|| Regex::new(r#"(?i)https?://([^\s"'<>()/?#]+)"#).ok())
         .as_ref()
     else {
         return Vec::new();

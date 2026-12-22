@@ -76,10 +76,15 @@ pub(super) fn looks_like_dos_com(sniff: &Sniff<'_>) -> bool {
         || looks_like_dos_com_overwriter(data)
 }
 
-/// A compressed or signed container whose opaque body carries `int 21h` byte
+/// The initial magic of a Chromium Simple Cache entry (`0xfcfb6d1ba7725c30`,
+/// little-endian). Every Chromium and Electron app stores its HTTP cache this
+/// way: a header and URL key, then the cached response body.
+const SIMPLE_CACHE_MAGIC: &[u8] = b"\x30\x5C\x72\xA7\x1B\x6D\xFB\xFC";
+
+/// A compressed, signed or cached container whose opaque body carries `int 21h` byte
 /// pairs by chance: a Windows delta-compressed manifest (`DCM\x01` wrapping a
-/// `PA30` patch), or an Apple Image4 payload (a DER SEQUENCE whose first
-/// element is the IA5String `IM4P`).
+/// `PA30` patch), an Apple Image4 payload (a DER SEQUENCE whose first
+/// element is the IA5String `IM4P`), or a Chromium Simple Cache entry.
 fn is_foreign_container(data: &[u8]) -> bool {
     // Windows component-store files: `DCM`/`DCS`/`DCN`/`DCD` wrappers, or a
     // bare forward delta, whose `PA30`/`PA31` tag follows a CRC-32.
@@ -90,6 +95,7 @@ fn is_foreign_container(data: &[u8]) -> bool {
     let delta = matches!(data.get(4..8), Some(b"PA30" | b"PA31"));
     wrapped
         || delta
+        || data.starts_with(SIMPLE_CACHE_MAGIC)
         || (data.first() == Some(&0x30)
             && data
                 .get(..12)

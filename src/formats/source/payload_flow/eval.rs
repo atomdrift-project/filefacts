@@ -744,11 +744,7 @@ impl<'s> Analysis<'s> {
                 out.http = true;
                 return 0;
             }
-            if name == "socket"
-                && (self.source.contains("HTTP/1.")
-                    || self.source.contains("POST ")
-                    || self.source.contains("PUT "))
-            {
+            if name == "socket" && self.writes_http {
                 out.http = true;
                 return REQUEST;
             }
@@ -848,9 +844,7 @@ impl<'s> Analysis<'s> {
                     | "TcpStream::connect"
                     | "TcpStream::connect_timeout"
             )
-            && (self.source.contains("HTTP/1.")
-                || self.source.contains("POST ")
-                || self.source.contains("PUT "))
+            && self.writes_http
         {
             out.http = true;
             return REQUEST;
@@ -879,9 +873,7 @@ impl<'s> Analysis<'s> {
         }
         if self.language == Lang::Python
             && matches!(name.as_str(), "socket.create_connection" | "socket.socket")
-            && (self.source.contains("HTTP/1.")
-                || self.source.contains("POST ")
-                || self.source.contains("PUT "))
+            && self.writes_http
         {
             out.http = true;
             return REQUEST;
@@ -1113,10 +1105,7 @@ impl<'s> Analysis<'s> {
         ) {
             return CLIENT;
         }
-        if matches!(ty, "TcpClient" | "System.Net.Sockets.TcpClient" | "Socket")
-            && (self.source.contains("HTTP/1.")
-                || self.source.contains("POST ")
-                || self.source.contains("PUT "))
+        if matches!(ty, "TcpClient" | "System.Net.Sockets.TcpClient" | "Socket") && self.writes_http
         {
             out.http = true;
             return REQUEST;
@@ -1335,9 +1324,7 @@ impl<'s> Analysis<'s> {
         if matches!(
             full_name.as_str(),
             "TCPSocket.new" | "TCPSocket.open" | "Socket.tcp"
-        ) && (self.source.contains("HTTP/1.")
-            || self.source.contains("POST ")
-            || self.source.contains("PUT "))
+        ) && self.writes_http
         {
             out.http = true;
             if let Some(blk) = block {

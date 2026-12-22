@@ -144,6 +144,7 @@ pub(crate) fn emit(
 pub(crate) fn scan(data: &[u8]) -> Vec<EmbeddedBinary> {
     let mut results = Vec::new();
     scan_magic(data, b"MZ", 2, validate_pe, &mut results);
+    measure_installers(data, &mut results);
     scan_magic(data, b"\x7fELF", 4, validate_elf, &mut results);
     scan_base64(data, &mut results);
     results.sort_by_key(|e| e.offset);
@@ -290,15 +291,14 @@ fn take_stratified(items: Vec<EmbeddedBinary>, limit: usize) -> Vec<EmbeddedBina
 fn scan_base64(data: &[u8], results: &mut Vec<EmbeddedBinary>) {
     for (prefix, family) in [(ELF_BASE64_PREFIX, "elf"), (PE_BASE64_PREFIX, "pe")] {
         let mut quotas = Quotas::default();
+        // The end of the whole groups already read, so that anchors inside
+        // one run do not each read it to its end.
+        let mut read_to = 0;
         for start in memmem::find_iter(data, prefix) {
             let Some(bucket) = quotas.admit(start, data.len()) else {
                 continue;
             };
             let run = data.get(start..).unwrap_or_default();
-            let (run_len, size) = base64_extent(run);
-            if run_len < MIN_BASE64_RUN {
-                continue;
-            }
             // Decode just enough to confirm the magic: 256 chars, 192 bytes.
             let head = run.get(..256).unwrap_or_default();
             let Ok(decoded) =
@@ -312,7 +312,12 @@ fn scan_base64(data: &[u8], results: &mut Vec<EmbeddedBinary>) {
             else {
                 continue;
             };
-            if size < MIN_EMBEDDED_ELF_SIZE {
+            let known = read_to.max(start) - start;
+            let known = known - known % 4;
+            let (rest_len, rest_size) = base64_extent(run.get(known..).unwrap_or_default());
+            let size = known / 4 * 3 + rest_size;
+            read_to = read_to.max(start + size / 3 * 4);
+            if known + rest_len < MIN_BASE64_RUN || size < MIN_EMBEDDED_ELF_SIZE {
                 continue;
             }
             results.push(EmbeddedBinary {
@@ -448,60 +453,74 @@ fn validate_pe(data: &[u8], offset: usize) -> Option<EmbeddedBinary> {
     {
         physical = physical.max(end);
     }
-    let image = data.get(offset..)?;
-    let format = installer_format(image);
-    let installer_size = match format {
-        Some("nsis") => nsis_physical_size(image),
-        Some("inno") => Some(available),
-        _ => None,
-    };
     // SizeOfImage describes the mapped address space; on disk it would swallow
     // neighbouring resources into this child, so the physical span is used.
-    let size = physical.max(installer_size.unwrap_or(0)).min(available);
+    let size = physical.min(available);
     (size >= MIN_BINARY_SIZE).then_some(EmbeddedBinary {
         offset,
         kind,
         size,
         encoding: None,
-        format,
+        format: None,
     })
 }
 
-/// The installer a PE stub belongs to, from the bytes after its header.
-fn installer_format(image: &[u8]) -> Option<&'static str> {
-    if memmem::find(image, &[0xEF, 0xBE, 0xAD, 0xDE]).is_some()
-        && [
-            b"Nullsoft Install System".as_slice(),
-            b"NSIS Error",
-            b"nsis.sf.net/NSIS_Error",
-            b"/NCRC",
-        ]
-        .iter()
-        .any(|marker| memmem::find(image, marker).is_some())
-    {
-        return Some("nsis");
-    }
+/// Name the installer each PE stub in `images` belongs to, from the bytes
+/// after its header, and extend the stub over that installer's data. The
+/// markers are found once for the whole file: each of up to 1,024 stubs would
+/// otherwise search the rest of it.
+fn measure_installers(data: &[u8], images: &mut [EmbeddedBinary]) {
     // The setup-data marker must sit near the stub: an unbounded search also
     // matches a host installer's data far beyond an unrelated interior PE,
     // and the `inno` size (to end of file) then swallowed the rest of the
     // host -- a helper DLL in a 190 MB installer was analyzed as a 189 MB
     // binary. A real stub's data follows within ~100 KB; 1 MiB is generous.
     const INNO_MARKER_WINDOW: usize = 1 << 20;
-    let window = image.get(..INNO_MARKER_WINDOW).unwrap_or(image);
-    memmem::find(window, b"Inno Setup Setup Data")
-        .is_some()
-        .then_some("inno")
-}
+    const INNO_MARKER: &[u8] = b"Inno Setup Setup Data";
+    const NSIS_MAGIC: &[u8] = b"\xEF\xBE\xAD\xDE";
+    const NSIS_HEADER: &[u8] = b"\xEF\xBE\xAD\xDENullsoftInst";
 
-/// An NSIS installer's extent: its first header plus archive size, plus
-/// the three-byte tail 7-Zip reports separately.
-fn nsis_physical_size(image: &[u8]) -> Option<usize> {
-    let header = memmem::find_iter(image, &[0xEF, 0xBE, 0xAD, 0xDE]).find(|&pos| {
-        image.get(pos.saturating_add(4)..pos.saturating_add(16)) == Some(b"NullsoftInst".as_slice())
-    })?;
-    let archive_size = usize::try_from(u32_le(image, header.checked_add(20)?)?).ok()?;
-    let end = header.checked_add(archive_size)?.checked_add(3)?;
-    (end <= image.len()).then_some(end)
+    if images.is_empty() {
+        return;
+    }
+    let last_magic = memmem::rfind(data, NSIS_MAGIC);
+    let last_marker = [
+        b"Nullsoft Install System".as_slice(),
+        b"NSIS Error",
+        b"nsis.sf.net/NSIS_Error",
+        b"/NCRC",
+    ]
+    .iter()
+    .filter_map(|marker| memmem::rfind(data, marker))
+    .max();
+    let nsis_headers: Vec<usize> = memmem::find_iter(data, NSIS_HEADER).collect();
+    let inno_markers: Vec<usize> = memmem::find_iter(data, INNO_MARKER).collect();
+    let next = |positions: &[usize], offset: usize| {
+        positions
+            .get(positions.partition_point(|&at| at < offset))
+            .copied()
+    };
+
+    for image in images {
+        let after = |last: Option<usize>| last.is_some_and(|at| at >= image.offset);
+        if after(last_magic) && after(last_marker) {
+            image.format = Some("nsis");
+            // The first header plus the archive size it declares, plus the
+            // three-byte tail 7-Zip reports separately.
+            let end = next(&nsis_headers, image.offset).and_then(|header| {
+                let archive_size = usize::try_from(u32_le(data, header.checked_add(20)?)?).ok()?;
+                header.checked_add(archive_size)?.checked_add(3)
+            });
+            if let Some(end) = end.filter(|&end| end <= data.len()) {
+                image.size = image.size.max(end - image.offset);
+            }
+        } else if next(&inno_markers, image.offset)
+            .is_some_and(|at| at + INNO_MARKER.len() <= image.offset + INNO_MARKER_WINDOW)
+        {
+            image.format = Some("inno");
+            image.size = data.len() - image.offset;
+        }
+    }
 }
 
 // ── ELF ─────────────────────────────────────────────────────────────────────

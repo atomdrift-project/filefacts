@@ -561,3 +561,47 @@ fn magic_words_name_their_release() {
         assert_eq!(python_version_for_magic(word), release, "{word}");
     }
 }
+
+/// Each tuple holds the one before it twice, so the paths to the innermost
+/// string double at every level.
+#[test]
+fn shared_constant_tuples_are_read_once() {
+    let release = Version::three(7);
+    let reference = |index: u32| {
+        let mut out = vec![b'r'];
+        out.extend_from_slice(&index.to_le_bytes());
+        out
+    };
+    // FLAG_REF on a one-item tuple: it takes the next reference slot, before
+    // the item it holds.
+    let mut consts = vec![[&b"\xa9\x01"[..], &string(b'u', b"innermost")].concat()];
+    for level in 0..60 {
+        consts.push([&b"\xa9\x02"[..], &reference(level), &reference(level)].concat());
+    }
+    let pyc = build_pyc(
+        3394,
+        0,
+        0,
+        0,
+        &code_object(release, &consts, &string(b'u', b"m")),
+    );
+    let found = literals(&pyc);
+    let innermost = found.iter().filter(|(text, _)| text == "innermost");
+    assert_eq!(innermost.count(), 1);
+}
+
+#[test]
+fn deeply_nested_constant_tuples_keep_their_strings() {
+    let release = Version::three(7);
+    let nested = [&b")\x01".repeat(10)[..], &string(b'u', b"buried")].concat();
+    let consts = [string(b'u', b"first"), nested, string(b'u', b"last")];
+    let pyc = build_pyc(
+        3394,
+        0,
+        0,
+        0,
+        &code_object(release, &consts, &string(b'u', b"m")),
+    );
+    let found: Vec<_> = literals(&pyc).into_iter().map(|(text, _)| text).collect();
+    assert_eq!(found, ["first", "buried", "last"]);
+}

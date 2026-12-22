@@ -218,3 +218,36 @@ fn versions_outside_the_decoded_range_are_errors() {
     assert!(parse((5, 1, 0, 0), false, &[]).is_err());
     assert!(parse((7, 0, 0, 0), true, &[]).is_err());
 }
+
+/// A decoy block that fails its checksum or does not parse is passed over,
+/// and one that decodes is reported beside the real header, not instead.
+#[test]
+fn a_decoy_block_does_not_hide_the_real_header() {
+    const BANNER_TEXT: &str = "Inno Setup Setup Data (5.5.0)";
+    let app = |name: &str| {
+        let head = header((5, 5, 0, 0), false, name, None, &code_with(b"x"));
+        installer(BANNER_TEXT, &head, false)
+    };
+    let real = app("Real");
+    let mut corrupt = app("Corrupt");
+    *corrupt.last_mut().unwrap() ^= 0xff;
+    let unparsable = installer(BANNER_TEXT, b"short", false);
+    for decoy in [corrupt, unparsable] {
+        let setup = setup(&[decoy, real.clone()].concat()).unwrap();
+        assert_eq!(setup.app_name, "Real");
+        assert!(setup.others.is_empty());
+    }
+
+    let both = setup(&[app("Benign"), real.clone()].concat()).unwrap();
+    assert_eq!(both.app_name, "Benign");
+    assert_eq!(both.others[0].app_name, "Real");
+    assert_eq!(values(&both)["others"][0]["app_name"], "Real");
+    assert!(both.complete);
+    // One header alone has the shape it always had.
+    let one = values(&setup(&real).unwrap());
+    assert!(one.get("others").is_none() && one.get("complete").is_none());
+
+    let many = setup(&app("Benign").repeat(MAX_BLOCKS + 1)).unwrap();
+    assert_eq!(many.others.len(), MAX_BLOCKS - 1);
+    assert_eq!(values(&many)["complete"], false);
+}

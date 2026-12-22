@@ -1627,3 +1627,44 @@ fn raw_header_salvages_machine_class_and_order() {
     raw_header(b"MZ", &mut none);
     assert!(none.get("elf.machine").is_none());
 }
+
+/// Symbols that all name one unterminated run stop being scanned and hashed
+/// once the names cost twice the file.
+#[test]
+fn section_dynsym_names_spend_a_shared_budget() {
+    let count = 64usize;
+    let mut payload = Vec::new();
+    for i in 0..count {
+        let mut sym = [0u8; 24];
+        sym[0..4].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+        payload.extend_from_slice(&sym);
+    }
+    let dynstr_off = PAYLOAD + payload.len() as u64;
+    payload.extend_from_slice(&[b'a'; 8192]);
+    let secs = [
+        Sec {
+            name: ".dynsym",
+            ty: 11,
+            flags: 2,
+            off: PAYLOAD,
+            size: (count * 24) as u64,
+            link: 2,
+            ..Sec::default()
+        },
+        Sec {
+            name: ".dynstr",
+            ty: 3,
+            flags: 2,
+            off: dynstr_off,
+            size: 8192,
+            ..Sec::default()
+        },
+    ];
+    let bytes = elf_over_payload(&payload, &[(1, PAYLOAD, payload.len() as u64)], &secs);
+    let elf = Elf::parse(&bytes).unwrap();
+    let mut offsets = std::collections::HashMap::new();
+    let mut budget = NameBudget::new(bytes.len());
+    symbols::section_dynsym_names(&elf, &bytes, &mut offsets, &mut budget);
+    assert!(budget.refused());
+    assert!(offsets.len() < 4, "{}", offsets.len());
+}

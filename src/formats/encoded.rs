@@ -284,13 +284,17 @@ impl<'a> Scanner<'a> {
                 continue;
             };
             let words = self.run.tokens > 0 && self.run.chars / self.run.tokens < MIN_MEAN_TOKEN;
-            if self.run.element != element || (words && !joined && len >= LINE_TOKEN) {
+            // The same slice needs no comparing: an element's name can be
+            // megabytes long, and this runs for every token in it.
+            let same_element =
+                std::ptr::eq(self.run.element, element) || self.run.element == element;
+            if !same_element || (words && !joined && len >= LINE_TOKEN) {
                 self.finish();
             }
             let run = &mut self.run;
+            run.element = element;
             if run.tokens == 0 {
                 run.place = place;
-                run.element = element;
                 run.label = self.comment;
                 run.offset = start + at;
             }

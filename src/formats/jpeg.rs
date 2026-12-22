@@ -36,6 +36,7 @@ pub(super) fn extract(
     metrics: &mut Metrics,
 ) {
     extract_binary_strings(bytes, strings, XorScan::No);
+    let bytes = carrier::without_firefox_cache_metadata(bytes, values);
 
     if !bytes.starts_with(&[0xFF, 0xD8]) {
         carrier::emit(bytes, &Coverage::unrecognized(), values, metrics);

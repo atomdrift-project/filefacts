@@ -7,8 +7,13 @@
 //! raw-DEFLATE members carry their compressed size.
 //!
 //! `binary.dotnet_bundle` — `{version, header_offset, members[{path, offset,
-//! size, compressed_size}], notes[], error}`; `notes` say where a damaged
-//! manifest stopped, `error` why no manifest could be read at all.
+//! size, compressed_size}], notes[], error, others[]}`; `notes` say where a
+//! damaged manifest stopped, `error` why no manifest could be read at all.
+//! Which marker the host reads is compiled into it, so when a file carries
+//! several manifests the first leads and `others` holds the rest, in the same
+//! shape; an ordinary bundle has none.
+
+use std::collections::HashSet;
 
 use serde_json::{Map, Value as JsonValue, json};
 
@@ -27,7 +32,7 @@ const MAX_STRING: usize = 4096;
 const MAX_MARKERS: usize = 32;
 /// Most members listed.
 const MAX_MEMBERS: usize = 65_536;
-/// Manifest bytes read before the walk stops.
+/// Manifest bytes read, over every manifest, before the walk stops.
 const MANIFEST_BUDGET: usize = 8 * 1024 * 1024;
 
 /// A cursor over the manifest that fails rather than reading past the end.
@@ -79,8 +84,12 @@ impl Reader<'_> {
     }
 }
 
-/// The manifest at `header`.
-fn manifest(data: &[u8], header: usize) -> Result<Map<String, JsonValue>, String> {
+/// The manifest at `header`, taking what it reads from `budget`.
+fn manifest(
+    data: &[u8],
+    header: usize,
+    budget: &mut usize,
+) -> Result<Map<String, JsonValue>, String> {
     let mut reader = Reader {
         data: data.get(header..).ok_or("bundle header outside file")?,
         at: 0,
@@ -101,7 +110,7 @@ fn manifest(data: &[u8], header: usize) -> Result<Map<String, JsonValue>, String
     let mut members = Vec::new();
     let mut notes = Vec::new();
     for index in 0..count {
-        if reader.at > MANIFEST_BUDGET {
+        if reader.at > *budget {
             notes.push(JsonValue::from(
                 "bundle manifest exceeded 8 MiB parsing budget",
             ));
@@ -125,6 +134,7 @@ fn manifest(data: &[u8], header: usize) -> Result<Map<String, JsonValue>, String
             }
         }
     }
+    *budget = budget.saturating_sub(reader.at);
     let mut out = Map::new();
     out.insert("version".into(), JsonValue::from(major));
     out.insert("header_offset".into(), JsonValue::from(header));
@@ -135,12 +145,16 @@ fn manifest(data: &[u8], header: usize) -> Result<Map<String, JsonValue>, String
     Ok(out)
 }
 
-/// Read the bundle manifest a host carries, if it carries one.
+/// Read the bundle manifests a host carries, if it carries any.
 fn parse(data: &[u8]) -> Option<Map<String, JsonValue>> {
     let mut error = None;
+    let mut headers = HashSet::new();
+    let mut bundles = Vec::new();
+    let mut budget = MANIFEST_BUDGET;
+    let mut capped = false;
     for (index, marker) in memchr::memmem::find_iter(data, SIGNATURE).enumerate() {
         if index >= MAX_MARKERS {
-            error = Some("too many .NET bundle markers".to_string());
+            capped = true;
             break;
         }
         let Some(header) = marker
@@ -151,22 +165,36 @@ fn parse(data: &[u8]) -> Option<Map<String, JsonValue>> {
         else {
             continue;
         };
-        if header == 0 {
-            continue; // an unpatched apphost
+        // Zero is an unpatched apphost.
+        if header == 0 || !headers.insert(header) {
+            continue;
         }
         match usize::try_from(header)
             .map_err(|_| "bundle offset overflow".to_string())
-            .and_then(|header| manifest(data, header))
+            .and_then(|header| manifest(data, header, &mut budget))
         {
-            Ok(bundle) => return Some(bundle),
+            Ok(bundle) => bundles.push(bundle),
             Err(problem) => error = Some(problem),
         }
     }
-    error.map(|error| {
-        let mut out = Map::new();
-        out.insert("error".into(), JsonValue::from(error));
-        out
-    })
+    const TOO_MANY: &str = "too many .NET bundle markers";
+    let mut bundles = bundles.into_iter();
+    let Some(mut first) = bundles.next() else {
+        let error = if capped { Some(TOO_MANY.into()) } else { error }?;
+        return Some(Map::from_iter([("error".into(), JsonValue::from(error))]));
+    };
+    let others: Vec<JsonValue> = bundles.map(JsonValue::Object).collect();
+    if !others.is_empty() {
+        first.insert("others".into(), JsonValue::Array(others));
+    }
+    if capped
+        && let JsonValue::Array(notes) = first
+            .entry("notes")
+            .or_insert_with(|| JsonValue::Array(Vec::new()))
+    {
+        notes.push(TOO_MANY.into());
+    }
+    Some(first)
 }
 
 pub(super) fn emit(data: &[u8], values: &mut Values) {

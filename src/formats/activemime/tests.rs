@@ -87,3 +87,13 @@ fn many_fake_streams_are_tried_a_bounded_number_of_times() {
     assert_eq!(compound_file(&data, 8 << 20), None);
     assert!(start.elapsed().as_secs() < 10);
 }
+
+#[test]
+fn a_run_is_read_once_however_many_anchors_it_holds() {
+    let part = b64(&container(0x32, b"payload"));
+    // A run of anchors that never decodes to a part, then a real one.
+    let text = format!("<a>{}=</a><b>{part}</b>", "QWN0aXZlTWltZQ".repeat(5000));
+    let found = parts(text.as_bytes());
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0, text.find("<b>").unwrap() + 3);
+}

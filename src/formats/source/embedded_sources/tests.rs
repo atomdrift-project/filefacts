@@ -207,3 +207,66 @@ fn package_json_trailing_code_is_a_javascript_source() {
             .is_none()
     );
 }
+
+#[test]
+fn a_close_tag_in_a_string_or_comment_does_not_end_the_block() {
+    for block in [
+        "<?php $a='?>'; evil(); ?>",
+        "<?php $a=\"\\\"?>\"; evil(); ?>",
+        "<?php $a=\"{$b} ?>\"; evil(); ?>",
+        "<?php /* ?> */ evil(); ?>",
+        "<?php $a=<<<E\n?> it's\n  E . f(); evil(); ?>",
+        "<?php $a=<<<'E'\n?>\nEx\nE;\nevil(); ?>",
+        "<?php #[A('?>')]\nevil(); ?>",
+    ] {
+        assert_eq!(blocks(&format!("x({block}); y()")), [block]);
+    }
+    // A line comment ends at the tag; `//` in a string is not a comment.
+    assert_eq!(blocks("<?php a(); // b ?> c"), ["<?php a(); // b ?>"]);
+    assert_eq!(blocks("<?php a('//'); ?> c"), ["<?php a('//'); ?>"]);
+    // Unclosed, or closed only where a PHP parser can tell: to the end.
+    for whole in [
+        "<?php a(\"{$b[\"?>\"]}\"); evil(); ?> c",
+        "<?php $a = '?> c",
+    ] {
+        assert_eq!(blocks(whole), [whole]);
+    }
+}
+
+#[test]
+fn echo_tags_that_open_with_an_operator_or_comment_count() {
+    for block in [
+        "<?=/**/evil()?>",
+        "<?=-evil()?>",
+        "<?=[evil()][0]?>",
+        "<?=#\nevil()?>",
+    ] {
+        assert_eq!(blocks(&format!("x='{block}'")), [block]);
+    }
+}
+
+#[test]
+fn decoy_blocks_leave_no_block_out() {
+    let many = format!("{}<?php evil(); ?> tail", "<?php ?>".repeat(MAX_PHP_BLOCKS));
+    let last = blocks(&many).last().copied().unwrap();
+    assert!(last.contains("evil") && last.ends_with("tail"));
+}
+
+#[test]
+fn a_stray_byte_does_not_hide_edge_source() {
+    let mut source = b"// \xff\n".to_vec();
+    source.extend_from_slice(input("edge-js").as_bytes());
+    let parsed = OpenOptions::new()
+        .path(std::path::Path::new("input.js"))
+        .open(&source);
+    let entry = parsed.values().as_json()["embedded"]["sources"][0].clone();
+    assert_eq!(entry["language"], "csharp");
+    let offset = entry["offset"].as_u64().unwrap() as usize;
+    assert_eq!(&source[offset..offset + CSHARP.len()], CSHARP.as_bytes());
+}
+
+#[test]
+fn repeated_edge_declarations_do_not_hide_a_later_module() {
+    let decoys = "var e=require('edge-js');".repeat(50);
+    assert_eq!(run(&format!("{decoys}{}", input("edge-js"))), [CSHARP]);
+}

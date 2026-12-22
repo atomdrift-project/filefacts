@@ -389,6 +389,7 @@ pub(crate) fn recover_generic(data: &[u8]) -> Option<XorPayload> {
             && recover_text_key_for_period(sample, period, text_buf)
             && text_buf.iter().filter(|&&b| b == 0).count() * 2 < period
             && !text_buf.iter().all(|&b| b == 0x20)
+            && !zeros_become_symbols(decode_src, text_buf)
         {
             decode_into(decode_src, text_buf, &mut decoded_head);
             if let Some(ft) = validate_decoded_script(&decoded_head) {
@@ -1111,6 +1112,20 @@ fn recover_text_key_for_period(sample: &[u8], period: usize, out_key: &mut [u8])
     true
 }
 
+/// Whether a decode under `key` owes over an eighth of its text to zero bytes
+/// that turn into one punctuation mark. Binary records (length-prefixed names,
+/// a Go analysis cache) are readable strings between zeros, and a key of `:`
+/// makes a passable batch file of them; no script is one-eighth colons.
+/// Zeros that decode to whitespace or letters stay plausible source text.
+fn zeros_become_symbols(sample: &[u8], key: &[u8]) -> bool {
+    let symbols = sample
+        .iter()
+        .zip(key.iter().cycle())
+        .filter(|&(&b, k)| b == 0 && k.is_ascii_punctuation())
+        .count();
+    symbols * 8 > sample.len()
+}
+
 /// Heuristic character weights for source code / scripts. Heavily favors
 /// spaces, newlines, and lowercase letters while penalizing rare symbols so
 /// wrong key offsets that map punctuation to letters cannot outscore the true key.
@@ -1261,6 +1276,18 @@ fn validate_decoded_script(decoded_head: &[u8]) -> Option<FileType> {
     if matches!(ft, FileType::Text | FileType::Data | FileType::Unknown) {
         return None;
     }
+    // `<? ` turns up by chance in a wrong decode of a word list. PHP source
+    // opens with its tag, or spells it out after leading markup.
+    if ft == FileType::Php
+        && det.source == DetectionSource::Heuristic
+        && !decoded_head.trim_ascii_start().starts_with(b"<?")
+        // PHP matches its tag in any case.
+        && !decoded_head
+            .windows(5)
+            .any(|tag| tag.eq_ignore_ascii_case(b"<?php"))
+    {
+        return None;
+    }
     // A speculative decode can turn a resource bundle into one long line
     // whose punctuation scores as shell. Confirm the syntax of a candidate
     // that lacks both a shebang and a complete line in the sample.
@@ -1302,6 +1329,37 @@ mod tests {
             let _ = write!(out, "{b:02x}");
         }
         out
+    }
+
+    #[test]
+    fn stray_php_short_tag_does_not_validate_a_decode() {
+        let words = b"KHKD s{o42 GKQD Ivxv4 QMKKKG $6o <? QCENKJ LEH QCKBKH $_GET ".repeat(6);
+        assert_eq!(validate_decoded_script(&words), None);
+        let page = b"<?php\n$name = $_GET['a'];\necho $name;\n".repeat(4);
+        assert_eq!(validate_decoded_script(&page), Some(FileType::Php));
+    }
+
+    #[test]
+    fn length_prefixed_names_are_not_a_xored_script() {
+        // The shape of a gopls cache record: a count, then each name behind
+        // its little-endian length.
+        let mut record = b"frob\x0e\0\0\0".to_vec();
+        for name in [
+            "Process", "time", "Duration", "Time", "Daemon", "Config", "Listener", "Port",
+        ]
+        .iter()
+        .cycle()
+        .take(80)
+        {
+            record.extend_from_slice(&u32::try_from(name.len()).unwrap().to_le_bytes());
+            record.extend_from_slice(name.as_bytes());
+        }
+        assert!(zeros_become_symbols(&record, b":"));
+        assert_eq!(detect_encoded_payload(&record), None);
+        // The guard reads what the zeros become, not the key alone.
+        assert!(!zeros_become_symbols(&record, b" "));
+        let script = b"@echo off\r\nset a=1\r\ncopy /y a b\r\ngoto :end\r\n:end\r\n".repeat(8);
+        assert!(!zeros_become_symbols(&xor_with(&script, b":"), b":"));
     }
 
     fn minimal_elf64() -> Vec<u8> {

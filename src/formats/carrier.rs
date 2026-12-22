@@ -17,6 +17,7 @@
 //! - `media.stowaway[]` — what the unaccounted-for bytes turn out to be
 //! - `media.content_kind` — for a file with no valid container at all, what
 //!   its bytes actually are
+//! - `media.cache_metadata` — the browser whose cache record follows the image
 //! - `media.trailing_bytes` / `media.gap_bytes` / `media.stowaway_bytes` /
 //!   `media.stowaway_entropy`
 //!
@@ -33,7 +34,7 @@ use std::io::{Read, sink};
 
 use memchr::memmem;
 
-use crate::bytes::u32_le;
+use crate::bytes::{u32_be, u32_le};
 use crate::metric;
 use crate::output::{Metrics, Values};
 use crate::scan::{classify, entropy};
@@ -143,6 +144,83 @@ impl Coverage {
             self.problems.push(what);
         }
     }
+}
+
+/// The image in a Firefox `cache2` entry, without the metadata Firefox
+/// appends: the origin key, the TLS session and the response headers. Those
+/// kilobytes of Base64 describe the download, so measuring them as part of
+/// the image reports a smuggled payload in every cached picture. Any other
+/// file is returned whole.
+///
+/// The metadata has to parse exactly: a version, the length of a key that
+/// ends in NUL, NUL-terminated text, the version again in current releases,
+/// and a final word holding the image's own length. Bytes hidden between the
+/// image and the metadata still count as trailing.
+///
+/// Anyone can forge that framing around a payload, so a block that carries a
+/// program, an archive, PHP code or mostly non-ASCII bytes stays part of the
+/// image and is measured as appended data. What passes is still only claimed
+/// to be metadata: `media.cache_metadata` reports it, and callers read the
+/// strings of the whole file.
+/// <https://searchfox.org/mozilla-central/source/netwerk/cache2/CacheFileMetadata.h>
+pub(crate) fn without_firefox_cache_metadata<'a>(bytes: &'a [u8], values: &mut Values) -> &'a [u8] {
+    let Some(content) = firefox_cache_content(bytes) else {
+        return bytes;
+    };
+    values.insert_key(
+        value_key!("media.cache_metadata"),
+        JsonValue::from("firefox"),
+    );
+    content
+}
+
+fn firefox_cache_content(bytes: &[u8]) -> Option<&[u8]> {
+    /// Content bytes covered by each 16-bit checksum.
+    const CHUNK: usize = 256 * 1024;
+    /// Eight big-endian words, `keySize` the seventh.
+    const HEADER: usize = 32;
+    /// Room for a long certificate chain; observed entries stay under 40 KiB.
+    const MAX_METADATA: usize = 128 * 1024;
+
+    let end = bytes.len().checked_sub(4)?;
+    let content_len = usize::try_from(u32_be(bytes, end)?).ok()?;
+    let metadata = bytes.get(content_len..end)?;
+    if content_len == 0 || metadata.len() > MAX_METADATA {
+        return None;
+    }
+    let header = 4 + 2 * content_len.div_ceil(CHUNK);
+    let version = u32_be(metadata, header)?;
+    let key_len = usize::try_from(u32_be(metadata, header + 24)?).ok()?;
+    let text = metadata.get(header + HEADER..)?;
+    // Current releases repeat the version after the text.
+    let text = text.strip_suffix(&version.to_be_bytes()).unwrap_or(text);
+    let well_formed = (1..=4).contains(&version)
+        && key_len > 0
+        && text.get(key_len) == Some(&0)
+        && text.last() == Some(&0)
+        && text
+            .iter()
+            .all(|&b| b >= 0x20 || matches!(b, 0 | b'\t' | b'\r' | b'\n'))
+        // A header value may hold a few UTF-8 names, never a body of them.
+        && text.iter().filter(|b| !b.is_ascii()).count() <= text.len() / 10;
+    if !well_formed {
+        return None;
+    }
+    let payload = super::embedded_php::has_open_tag(text)
+        || !matches!(
+            classify_region(text),
+            None | Some("text" | "base64" | "encoded_text")
+        );
+    if payload {
+        tracing::debug!(
+            target: "filefacts::carrier",
+            offset = content_len,
+            len = metadata.len(),
+            "payload inside Firefox cache metadata; measured as appended data"
+        );
+        return None;
+    }
+    bytes.get(..content_len)
 }
 
 /// Fold a walker's coverage into the shared `media.*` facts.

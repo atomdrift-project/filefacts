@@ -48,11 +48,13 @@ const BANNER_LEN: usize = 64;
 const BLOCK_HEADER_LEN: usize = 9;
 /// Stored bytes between chunk checksums.
 const CHUNK_LEN: usize = 4096;
-/// Most banners tried; the loader stub holds one more copy of the text.
-const MAX_BANNERS: usize = 16;
+/// Most setup-0 blocks decoded. A real installer has one.
+const MAX_BLOCKS: usize = 16;
 /// Largest decompressed header accepted. Real ones are tens of kilobytes,
 /// a few megabytes with many files and languages.
 const MAX_HEADER_LEN: usize = 16 * 1024 * 1024;
+/// Decompressed header bytes after which no further block is decoded.
+const MAX_HEADERS_LEN: usize = 16 * 1024 * 1024;
 /// The smallest LZMA dictionary.
 const LZMA_MIN_DICT: u32 = 4096;
 /// Longest string tried as a password, in characters.
@@ -114,20 +116,62 @@ pub(crate) struct Setup {
     pub password_check: Option<PasswordCheck>,
     /// A string from the header that passes the password check.
     pub embedded_password: Option<String>,
+    /// Every later setup header in the file. The loader runs one of them;
+    /// an ordinary installer has no others.
+    pub others: Vec<Setup>,
+    /// Whether every setup-0 block was tried.
+    pub complete: bool,
 }
 
-/// Decode the setup header of the Inno installer `data`.
+/// Decode the setup header of the Inno installer `data`: the first block
+/// that decodes, with any later ones in [`Setup::others`].
 pub(crate) fn setup(data: &[u8]) -> Result<Setup, Error> {
-    let (version, unicode, header) = memmem::find_iter(data, BANNER)
-        .take(MAX_BANNERS)
-        .find_map(|at| setup_block(data, at))
-        .ok_or_else(|| Error::malformed(FORMAT, "no setup-0 block passes its checksum"))?;
-    parse(version, unicode, &header?)
+    let mut setups = Vec::new();
+    let mut failure = None;
+    let mut decoded = 0usize;
+    let mut complete = true;
+    let blocks = memmem::find_iter(data, BANNER).filter_map(|at| setup_block(data, at));
+    for (tried, block) in blocks.enumerate() {
+        if tried == MAX_BLOCKS || decoded >= MAX_HEADERS_LEN {
+            tracing::debug!(target: "filefacts::inno", tried, decoded, "setup-0 block limit reached; stopping");
+            complete = false;
+            break;
+        }
+        let setup = unchunk(block.stored)
+            .and_then(|payload| decompress(&payload, block.compressed))
+            .and_then(|header| {
+                decoded = decoded.saturating_add(header.len());
+                parse(block.version, block.unicode, &header)
+            });
+        match setup {
+            Ok(setup) => setups.push(setup),
+            Err(error) => {
+                tracing::debug!(target: "filefacts::inno", tried, %error, "setup-0 block not decoded");
+                failure.get_or_insert(error);
+            }
+        }
+    }
+    let mut setups = setups.into_iter();
+    let Some(mut first) = setups.next() else {
+        return Err(failure
+            .unwrap_or_else(|| Error::malformed(FORMAT, "no setup-0 block passes its checksum")));
+    };
+    first.others = setups.collect();
+    first.complete = complete;
+    Ok(first)
 }
 
-/// The version, Unicode flag and decompressed header of the setup-0 block
-/// at `at`, or `None` when no block header with a valid checksum is there.
-fn setup_block(data: &[u8], at: usize) -> Option<(Version, bool, Result<Vec<u8>, Error>)> {
+/// One setup-0 block: what its banner says, and its stored bytes.
+struct Block<'a> {
+    version: Version,
+    unicode: bool,
+    stored: &'a [u8],
+    compressed: bool,
+}
+
+/// The setup-0 block at `at`, or `None` when no block header with a valid
+/// checksum is there.
+fn setup_block(data: &[u8], at: usize) -> Option<Block<'_>> {
     let banner = data.get(at..at.checked_add(BANNER_LEN)?)?;
     let (version, unicode) = banner_version(banner)?;
     let start = at + BANNER_LEN;
@@ -140,11 +184,12 @@ fn setup_block(data: &[u8], at: usize) -> Option<(Version, bool, Result<Vec<u8>,
     let compressed = fields.get(4).is_some_and(|&flag| flag != 0);
     let body = start + BLOCK_HEADER_LEN;
     let stored = data.get(body..body.saturating_add(stored_len).min(data.len()))?;
-    Some((
+    Some(Block {
         version,
         unicode,
-        unchunk(stored).and_then(|payload| decompress(&payload, compressed)),
-    ))
+        stored,
+        compressed,
+    })
 }
 
 /// The version and Unicode flag the banner names.
@@ -351,6 +396,8 @@ fn parse(version: Version, unicode: bool, header: &[u8]) -> Result<Setup, Error>
         publisher,
         password_check,
         embedded_password,
+        others: Vec::new(),
+        complete: true,
     })
 }
 
@@ -471,6 +518,15 @@ pub(crate) fn values(setup: &Setup) -> JsonValue {
     }
     if let Some(password) = &setup.embedded_password {
         obj.insert("embedded_password".into(), password.clone().into());
+    }
+    if !setup.others.is_empty() {
+        obj.insert(
+            "others".into(),
+            setup.others.iter().map(values).collect::<Vec<_>>().into(),
+        );
+    }
+    if !setup.complete {
+        obj.insert("complete".into(), false.into());
     }
     JsonValue::Object(obj)
 }

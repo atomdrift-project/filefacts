@@ -307,7 +307,9 @@ pub(super) fn extract_from_archive<R: Read + Seek>(
     let mut dde_links: Vec<JsonValue> = Vec::new();
     let mut custom_ui_onload: Vec<JsonValue> = Vec::new();
     let mut xlm_calls = workbook::XlmCalls::default();
-    let mut book: Option<workbook::Workbook> = None;
+    // Which workbook part Excel opens is the package's choice, not the first
+    // or last one here: the sheets and names of every one are reported.
+    let mut book = workbook::Workbook::default();
     // Oversized parts are routine (a long document, a big sheet). They are a
     // coverage limit, not a parse failure, so they land in `office.limits`
     // like the other archive walkers' limits and stay out of `errors` (which
@@ -351,7 +353,11 @@ pub(super) fn extract_from_archive<R: Read + Seek>(
             .is_some_and(is_workbook_content_type)
         {
             match roxmltree::Document::parse(&text) {
-                Ok(doc) => book = Some(workbook::parse(&doc)),
+                Ok(doc) => {
+                    let part = workbook::parse(&doc);
+                    book.sheets.extend(part.sheets);
+                    book.names.extend(part.names);
+                }
                 Err(e) => errors.record_malformed(Stage::OoxmlParse, format!("{name}: {e}")),
             }
         }
@@ -408,9 +414,7 @@ pub(super) fn extract_from_archive<R: Read + Seek>(
     }
     limits.emit(values, value_key!("office.limits"));
     xlm_calls.emit(metrics);
-    if let Some(book) = book {
-        workbook::emit(book, values, metrics, &mut features);
-    }
+    workbook::emit(book, values, metrics, &mut features);
     if !dde_links.is_empty() {
         let count = dde_links.len() as f64;
         values.insert_key(value_key!("office.dde_links"), JsonValue::Array(dde_links));

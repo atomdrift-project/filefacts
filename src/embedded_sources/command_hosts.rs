@@ -4,14 +4,79 @@
 //! so downstream analyzers parse it with its real interpreter grammar while
 //! pooling its findings into the host file.
 
+use super::html::one_for_one;
 use super::{EmbeddedSource, Origin, ScriptScope};
 use crate::FileType;
 use crate::fileid::heuristics::{is_cron_field, is_crontab_env_line, looks_like_crontab};
 use crate::formats::systemd::{normalize_systemd_key, split_systemd_items};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::ops::Range;
 
-const MAX_BYTES: usize = 4 * 1024 * 1024;
-const MAX_UNITS: usize = 64;
+/// Most commands of one host emitted as units of their own. Later ones are
+/// joined, one to a line, into one more unit per language, so that a host
+/// full of decoys costs its reader a bounded number of units and still
+/// leaves no command out.
+const MAX_UNITS: usize = 256;
+
+/// The units found in one host.
+#[derive(Default)]
+struct Units<'a> {
+    own: Vec<EmbeddedSource<'a>>,
+    /// The commands past [`MAX_UNITS`], by language.
+    joined: Vec<EmbeddedSource<'a>>,
+}
+
+impl<'a> Units<'a> {
+    fn push(&mut self, unit: EmbeddedSource<'a>) {
+        if self.own.len() < MAX_UNITS {
+            self.own.push(unit);
+        } else if let Some(joined) = self
+            .joined
+            .iter_mut()
+            .find(|joined| joined.file_type == unit.file_type)
+        {
+            let source = joined.source.to_mut();
+            source.push('\n');
+            source.push_str(&unit.source);
+            if let Origin::Script { aligned, .. } = &mut joined.origin {
+                *aligned = false;
+            }
+        } else {
+            self.joined.push(unit);
+        }
+    }
+
+    fn into_vec(mut self) -> Vec<EmbeddedSource<'a>> {
+        self.own.append(&mut self.joined);
+        self.own
+    }
+}
+
+/// The script at `range` of the host, whose text there is `text`: borrowed
+/// from the host unless a byte of it is not UTF-8, which `text` holds as `?`.
+fn host_script<'a>(
+    host: &'a [u8],
+    range: Range<usize>,
+    text: &str,
+    pointer: String,
+    file_type: FileType,
+) -> EmbeddedSource<'a> {
+    let offset = range.start;
+    EmbeddedSource {
+        pointer,
+        source: host
+            .get(range)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .map_or_else(|| Cow::Owned(text.to_owned()), Cow::Borrowed),
+        file_type: Some(file_type),
+        origin: Origin::Script {
+            offset,
+            scope: ScriptScope::Classic,
+            aligned: true,
+        },
+    }
+}
 
 /// Common system-crontab usernames that are unambiguous in `/etc/crontab` and
 /// `/etc/cron.d/*` drop-ins even when followed by an unfamiliar command name.
@@ -172,13 +237,12 @@ const SHELL_COMMANDS: &[&str] = &[
 /// Extract the shell command column from each schedule line of a standalone
 /// Unix crontab file (`/etc/crontab`, `/etc/cron.d/*`, `/var/spool/cron/*`).
 pub(crate) fn crontab(bytes: &[u8]) -> Vec<EmbeddedSource<'_>> {
-    if bytes.len() > MAX_BYTES || !looks_like_crontab(bytes) {
+    if !looks_like_crontab(bytes) {
         return Vec::new();
     }
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
+    let text = one_for_one(bytes);
+    let mut out = Units::default();
+    let mut jobs = 0usize;
     let mut offset = 0usize;
     for raw_line in text.split_inclusive('\n') {
         let line_start = offset;
@@ -194,23 +258,18 @@ pub(crate) fn crontab(bytes: &[u8]) -> Vec<EmbeddedSource<'_>> {
             if cmd.is_empty() {
                 continue;
             }
-            let idx = out.len();
-            out.push(EmbeddedSource {
-                pointer: format!("/crontab/jobs/{idx}/command"),
-                source: Cow::Borrowed(cmd),
-                file_type: Some(FileType::Shell),
-                origin: Origin::Script {
-                    offset: line_start + leading_ws + cmd_rel,
-                    scope: ScriptScope::Classic,
-                    aligned: true,
-                },
-            });
-            if out.len() >= MAX_UNITS {
-                break;
-            }
+            let start = line_start + leading_ws + cmd_rel;
+            out.push(host_script(
+                bytes,
+                start..start + cmd.len(),
+                cmd,
+                format!("/crontab/jobs/{jobs}/command"),
+                FileType::Shell,
+            ));
+            jobs += 1;
         }
     }
-    out
+    out.into_vec()
 }
 
 /// Given a trimmed crontab schedule line, return `(byte_offset, command_slice)`
@@ -338,89 +397,129 @@ fn is_systemd_exec_key(key: &str) -> bool {
 /// Extract command lines from systemd unit `Exec*=` directives, respecting
 /// line continuations and empty-value resets (`ExecStart=`).
 pub(crate) fn systemd(bytes: &[u8]) -> Vec<EmbeddedSource<'_>> {
-    if bytes.len() > MAX_BYTES {
-        return Vec::new();
-    }
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return Vec::new();
-    };
+    let text = one_for_one(bytes);
     let mut current_section: Option<String> = None;
-    // Track `(section, key, pointer_idx, value, value_offset, aligned)` so an
-    // empty `ExecStart=` reset clears earlier occurrences of that same key.
-    let mut entries: Vec<(String, String, String, usize, bool)> = Vec::new();
+    // The values of each `(section, key)`, numbered in file order, so an
+    // empty `ExecStart=` clears the earlier ones of that key alone.
+    let mut entries: BTreeMap<(String, String), Vec<(usize, ExecValue)>> = BTreeMap::new();
+    let mut count = 0usize;
 
-    for (line, line_start, continued) in collect_systemd_logical_lines_with_offsets(text) {
-        let trimmed = line.trim();
-        if let Some(inner) = trimmed
+    each_systemd_line(&text, |line, line_start, continued| {
+        if let Some(inner) = line
             .strip_prefix('[')
             .and_then(|l| l.strip_suffix(']'))
             .map(str::trim)
             && !inner.is_empty()
         {
             current_section = Some(normalize_systemd_key(inner));
-            continue;
+            return;
         }
-        let Some(section) = current_section.as_deref() else {
-            continue;
+        let Some(section) = &current_section else {
+            return;
         };
-        let Some(eq_pos) = line.find('=') else {
-            continue;
+        let Some((raw_key, after_eq)) = line.split_once('=') else {
+            return;
         };
-        let raw_key = line[..eq_pos].trim();
-        if raw_key.is_empty() {
-            continue;
-        }
-        let key = normalize_systemd_key(raw_key);
+        let key = normalize_systemd_key(raw_key.trim());
         if !is_systemd_exec_key(&key) {
-            continue;
+            return;
         }
-        let after_eq = &line[eq_pos + 1..];
-        let trimmed_val = after_eq.trim();
-        if trimmed_val.is_empty() {
-            entries.retain(|(sec, k, _, _, _)| !(sec == section && k == &key));
-            continue;
+        let entry = (section.clone(), key);
+        let value = after_eq.trim();
+        if value.is_empty() {
+            entries.remove(&entry);
+            return;
         }
         let leading_ws = after_eq.len() - after_eq.trim_start().len();
-        let val_offset = line_start + eq_pos + 1 + leading_ws;
-        entries.push((
-            section.to_owned(),
-            key,
-            trimmed_val.to_owned(),
-            val_offset,
-            !continued,
+        entries.entry(entry).or_default().push((
+            count,
+            ExecValue {
+                text: value.to_owned(),
+                offset: line_start + raw_key.len() + 1 + leading_ws,
+                aligned: !continued,
+            },
         ));
-    }
+        count += 1;
+    });
 
-    let mut out = Vec::new();
-    for (idx, (section, key, raw_val, val_offset, aligned)) in entries.into_iter().enumerate() {
-        if out.len() >= MAX_UNITS {
-            break;
-        }
-        if let Some(unit) = exec_value_to_embedded(
-            bytes,
-            format!("/{section}/{key}/{idx}"),
-            &raw_val,
-            val_offset,
-            aligned,
-            true,
-        ) {
-            out.push(unit);
+    let mut kept: Vec<(usize, &(String, String), &ExecValue)> = entries
+        .iter()
+        .flat_map(|(entry, values)| values.iter().map(move |(at, value)| (*at, entry, value)))
+        .collect();
+    kept.sort_unstable_by_key(|&(at, ..)| at);
+    let mut out = Units::default();
+    for (idx, (_, (section, key), value)) in kept.into_iter().enumerate() {
+        for (nth, range) in systemd_commands(&value.text).into_iter().enumerate() {
+            let command = value.text.get(range.clone()).unwrap_or_default();
+            let prefix = command
+                .bytes()
+                .take_while(|b| matches!(b, b'-' | b'@' | b'+' | b'!' | b':'))
+                .count();
+            let pointer = match nth {
+                0 => format!("/{section}/{key}/{idx}"),
+                _ => format!("/{section}/{key}/{idx}/{nth}"),
+            };
+            push_exec(
+                &mut out,
+                bytes,
+                pointer,
+                command.get(prefix..).unwrap_or_default(),
+                value.offset + range.start + prefix,
+                value.aligned,
+            );
         }
     }
-    out
+    out.into_vec()
+}
+
+/// The value of one `Exec*=` line.
+struct ExecValue {
+    text: String,
+    /// Where it starts in the host.
+    offset: usize,
+    /// It is written there as `text` has it, not joined from several lines.
+    aligned: bool,
+}
+
+/// The ranges of `value` that hold one command each: systemd runs those
+/// between unquoted `;` arguments in turn.
+fn systemd_commands(value: &str) -> Vec<Range<usize>> {
+    let bytes = value.as_bytes();
+    let blank = |at: usize| bytes.get(at).is_none_or(|b| matches!(b, b' ' | b'\t'));
+    let mut commands = Vec::new();
+    let mut start = 0;
+    let mut quote = None;
+    let mut at = 0;
+    while let Some(&b) = bytes.get(at) {
+        let word_start = at == 0 || blank(at - 1);
+        match (quote, b) {
+            (_, b'\\') => at += 1,
+            (Some(open), _) if open == b => quote = None,
+            (None, b'\'' | b'"') if word_start => quote = Some(b),
+            (None, b';') if word_start && blank(at + 1) => {
+                commands.push(start..at);
+                start = at + 1;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    commands.push(start..value.len());
+    for range in &mut commands {
+        let text = value.get(range.clone()).unwrap_or_default();
+        range.start += text.len() - text.trim_start().len();
+        range.end = range.start + text.trim().len();
+    }
+    commands
 }
 
 /// Extract command lines from Freedesktop Desktop Entry `Exec=` directives
 /// (both `[Desktop Entry]` and `[Desktop Action *]`).
 pub(crate) fn desktop_entry(bytes: &[u8]) -> Vec<EmbeddedSource<'_>> {
-    if bytes.len() > MAX_BYTES {
-        return Vec::new();
-    }
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return Vec::new();
-    };
+    let text = one_for_one(bytes);
     let mut current_section: Option<String> = None;
-    let mut out = Vec::new();
+    let mut out = Units::default();
+    let mut commands = 0usize;
     let mut offset = 0usize;
 
     for raw_line in text.split_inclusive('\n') {
@@ -459,29 +558,23 @@ pub(crate) fn desktop_entry(bytes: &[u8]) -> Vec<EmbeddedSource<'_>> {
         }
         let leading_ws = after_eq.len() - after_eq.trim_start().len();
         let val_offset = line_start + eq_pos + 1 + leading_ws;
-        let idx = out.len();
-        if let Some(unit) = exec_value_to_embedded(
+        push_exec(
+            &mut out,
             bytes,
-            format!("/{section}/exec/{idx}"),
+            format!("/{section}/exec/{commands}"),
             trimmed_val,
             val_offset,
             true,
-            false,
-        ) {
-            out.push(unit);
-            if out.len() >= MAX_UNITS {
-                break;
-            }
-        }
+        );
+        commands += 1;
     }
-    out
+    out.into_vec()
 }
 
-/// Collect logical systemd lines along with the byte offset of each logical
-/// line's first non-whitespace byte and whether backslash continuation joined
-/// multiple physical lines.
-fn collect_systemd_logical_lines_with_offsets(text: &str) -> Vec<(String, usize, bool)> {
-    let mut lines = Vec::new();
+/// Hand `visit` each logical systemd line, with the byte offset of its first
+/// non-whitespace byte and whether backslash continuation joined it from
+/// several physical lines.
+fn each_systemd_line(text: &str, mut visit: impl FnMut(&str, usize, bool)) {
     let mut current = String::new();
     let mut start_offset: Option<usize> = None;
     let mut continuing = false;
@@ -524,11 +617,7 @@ fn collect_systemd_logical_lines_with_offsets(text: &str) -> Vec<(String, usize,
         } else {
             let logical = current.trim();
             if !logical.is_empty() {
-                lines.push((
-                    logical.to_owned(),
-                    start_offset.unwrap_or(line_start),
-                    was_continued,
-                ));
+                visit(logical, start_offset.unwrap_or(line_start), was_continued);
             }
             current.clear();
             start_offset = None;
@@ -539,134 +628,67 @@ fn collect_systemd_logical_lines_with_offsets(text: &str) -> Vec<(String, usize,
 
     let trailing = current.trim();
     if !trailing.is_empty() {
-        lines.push((
-            trailing.to_owned(),
-            start_offset.unwrap_or(0),
-            was_continued,
-        ));
+        visit(trailing, start_offset.unwrap_or(0), was_continued);
     }
-
-    lines
 }
 
-/// Convert a systemd `Exec*=` or desktop-entry `Exec=` value into an
-/// [`EmbeddedSource`]. When the command invokes an inline interpreter
-/// (`sh -c`, `python3 -c`, `perl -e`, `node -e`, `ruby -e`, `php -r`,
-/// optionally via `env`), unwrap the script body with its real [`FileType`];
-/// otherwise emit the command line itself as [`FileType::Shell`].
-fn exec_value_to_embedded<'a>(
-    host_bytes: &'a [u8],
+/// Add the units of one systemd `Exec*=` or desktop-entry `Exec=` command,
+/// which starts at `offset` of the host and is written there as is when
+/// `aligned`. When the command invokes an inline interpreter (`sh -c`,
+/// `python3 -c`, `perl -e`, `node -e`, `ruby -e`, `php -r`, optionally via
+/// `env`), the unit is the script body with its real [`FileType`]; otherwise
+/// it is the command line itself as [`FileType::Shell`]. Both are added when
+/// arguments follow the body, as the body can run them (`sh -c '"$@"' …`).
+fn push_exec<'a>(
+    out: &mut Units<'a>,
+    host: &'a [u8],
     pointer: String,
-    raw_val: &str,
-    val_offset: usize,
-    raw_aligned: bool,
-    strip_systemd_prefixes: bool,
-) -> Option<EmbeddedSource<'a>> {
-    let trimmed = raw_val.trim();
-    if trimmed.is_empty() {
-        return None;
+    command: &str,
+    offset: usize,
+    aligned: bool,
+) {
+    if command.is_empty() {
+        return;
     }
-    let (cleaned, prefix_len) = if strip_systemd_prefixes {
-        strip_systemd_exec_prefix(trimmed)
-    } else {
-        (trimmed, 0)
+    let mut unit = |text: &str, at: Option<usize>, pointer: String, file_type: FileType| {
+        let start = offset + at.unwrap_or(0);
+        let mut unit = host_script(host, start..start + text.len(), text, pointer, file_type);
+        if !aligned || at.is_none() {
+            // Decoding or a continuation changed the text: its offset is
+            // where the command starts.
+            unit.source = Cow::Owned(text.to_owned());
+            unit.origin = Origin::Script {
+                offset,
+                scope: ScriptScope::Classic,
+                aligned: false,
+            };
+        }
+        out.push(unit);
     };
-    if cleaned.is_empty() {
-        return None;
-    }
-
-    let argv = split_systemd_items(cleaned);
-    if let Some((ft, body)) = unwrap_inline_interpreter(&argv) {
+    let argv = split_systemd_items(command);
+    let mut body_pointer = None;
+    if let Some((file_type, body, arguments_follow)) = unwrap_inline_interpreter(&argv) {
         let body = body.trim();
         if !body.is_empty() {
-            // Try to locate the unwrapped body verbatim inside the host slice
-            // starting at `val_offset` so offsets stay byte-aligned when no
-            // escape decoding altered the text.
-            if raw_aligned
-                && let Some(tail) = host_bytes.get(val_offset..)
-                && let Some(rel) = memchr::memmem::find(tail, body.as_bytes())
-                && rel <= raw_val.len()
-            {
-                let start = val_offset + rel;
-                if let Some(slice) = host_bytes
-                    .get(start..start + body.len())
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                {
-                    return Some(EmbeddedSource {
-                        pointer,
-                        source: Cow::Borrowed(slice),
-                        file_type: Some(ft),
-                        origin: Origin::Script {
-                            offset: start,
-                            scope: ScriptScope::Classic,
-                            aligned: true,
-                        },
-                    });
-                }
+            unit(body, command.find(body), pointer.clone(), file_type);
+            if !arguments_follow {
+                return;
             }
-            return Some(EmbeddedSource {
-                pointer,
-                source: Cow::Owned(body.to_owned()),
-                file_type: Some(ft),
-                origin: Origin::Script {
-                    offset: val_offset + prefix_len,
-                    scope: ScriptScope::Classic,
-                    aligned: false,
-                },
-            });
+            body_pointer = Some(format!("{pointer}/command"));
         }
     }
-
-    // Direct command invocation: emit the cleaned command line as Shell so
-    // shell call/argument rules (curl, nc, ssh, chmod, etc.) see real calls.
-    let cmd_offset = val_offset + prefix_len;
-    if raw_aligned
-        && let Some(slice) = host_bytes
-            .get(cmd_offset..cmd_offset + cleaned.len())
-            .and_then(|b| std::str::from_utf8(b).ok())
-        && slice == cleaned
-    {
-        return Some(EmbeddedSource {
-            pointer,
-            source: Cow::Borrowed(slice),
-            file_type: Some(FileType::Shell),
-            origin: Origin::Script {
-                offset: cmd_offset,
-                scope: ScriptScope::Classic,
-                aligned: true,
-            },
-        });
-    }
-    Some(EmbeddedSource {
-        pointer,
-        source: Cow::Owned(cleaned.to_owned()),
-        file_type: Some(FileType::Shell),
-        origin: Origin::Script {
-            offset: cmd_offset,
-            scope: ScriptScope::Classic,
-            aligned: false,
-        },
-    })
-}
-
-/// Strip systemd's special `ExecStart=` prefix flags (`-`, `@`, `+`, `!`, `:`)
-/// from the start of a command value.
-fn strip_systemd_exec_prefix(s: &str) -> (&str, usize) {
-    let mut idx = 0usize;
-    let bytes = s.as_bytes();
-    while bytes
-        .get(idx)
-        .is_some_and(|b| matches!(b, b'-' | b'@' | b'+' | b'!' | b':'))
-    {
-        idx += 1;
-    }
-    (s.get(idx..).unwrap_or_default(), idx)
+    unit(
+        command,
+        Some(0),
+        body_pointer.unwrap_or(pointer),
+        FileType::Shell,
+    );
 }
 
 /// If `argv` invokes a known inline-code interpreter (e.g. `sh -c '...'`,
 /// `bash -lc '...'`, `env python3 -c '...'`, `perl -e '...'`, `node -e '...'`),
-/// return `(FileType, inline_body)`.
-fn unwrap_inline_interpreter(argv: &[String]) -> Option<(FileType, &str)> {
+/// return its type, the body, and whether arguments follow the body.
+fn unwrap_inline_interpreter(argv: &[String]) -> Option<(FileType, &str, bool)> {
     let mut i = 0usize;
     let first = argv.first()?.as_str();
     if matches!(first.rsplit('/').next()?, "env") {
@@ -683,7 +705,7 @@ fn unwrap_inline_interpreter(argv: &[String]) -> Option<(FileType, &str)> {
     let interp = argv.get(i)?.rsplit('/').next()?;
     let tail = argv.get(i + 1..)?;
 
-    match interp {
+    let (file_type, (body, arguments_follow)) = match interp {
         "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" => find_flag_body(tail, |f| {
             f == "-c"
                 || (f.starts_with('-')
@@ -707,13 +729,17 @@ fn unwrap_inline_interpreter(argv: &[String]) -> Option<(FileType, &str)> {
             .map(|body| (FileType::JavaScript, body)),
         "php" => find_flag_body(tail, |f| f == "-r").map(|body| (FileType::Php, body)),
         _ => None,
-    }
+    }?;
+    Some((file_type, body, arguments_follow))
 }
 
-fn find_flag_body(args: &[String], is_flag: impl Fn(&str) -> bool) -> Option<&str> {
+/// The argument after the first one `is_flag` accepts, and whether more
+/// follow it.
+fn find_flag_body(args: &[String], is_flag: impl Fn(&str) -> bool) -> Option<(&str, bool)> {
     for (idx, arg) in args.iter().enumerate() {
         if is_flag(arg) {
-            return args.get(idx + 1).map(String::as_str);
+            let body = args.get(idx + 1)?;
+            return Some((body, args.len() > idx + 2));
         }
         // Stop scanning flags once a non-flag positional script path is reached.
         if !arg.starts_with('-') {

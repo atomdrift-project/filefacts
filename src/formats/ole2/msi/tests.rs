@@ -298,3 +298,50 @@ fn truncated_tables_do_not_panic() {
     let mut values = Values::new();
     extract(&mut comp, &mut values, &mut Errors::new());
 }
+
+/// A `Wide` table whose cells all name one long string is decoded without a
+/// copy per cell, up to a shared text budget whose end is reported.
+#[test]
+fn cell_text_is_bounded_across_tables() {
+    let long = "A".repeat(60_000);
+    let rows = MAX_TEXT / long.len() + 10;
+    let v = run(&build_msi(
+        &[Table {
+            name: "CustomAction",
+            columns: &[("Action", STR), ("Type", I2), ("Target", STR)],
+            rows: (0..rows)
+                .map(|_| vec![Cell::S("a"), Cell::I2(50), Cell::S(&long)])
+                .collect(),
+        }],
+        &[],
+    ));
+    let actions = v.get("msi.custom_actions").unwrap().as_array().unwrap();
+    assert!(actions.len() < rows);
+    // A cell itself is whole: past 4,096 bytes a command would lose its end.
+    assert_eq!(actions[0]["target"], long.as_str());
+    let limits = v.get("msi.limits").unwrap();
+    assert_eq!(limits[0]["stage"], "text-cap");
+}
+
+/// The tables are found however many streams come before them, and a listing
+/// cut short says so.
+#[test]
+fn a_run_of_streams_does_not_hide_the_tables() {
+    let table = Table {
+        name: "Property",
+        columns: &[("Property", STR), ("Value", STR)],
+        rows: vec![vec![Cell::S("ProductName"), Cell::S("Real")]],
+    };
+    let names: Vec<String> = (0..super::super::MAX_STREAMS + 8)
+        .map(|i| char::from_u32(0x5000 + i as u32).unwrap().to_string())
+        .collect();
+    let extra: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b""[..])).collect();
+    let v = run(&build_msi(&[table], &extra));
+    assert_eq!(v.get("msi.properties").unwrap()["ProductName"], "Real");
+    assert_eq!(
+        v.get("msi.streams").unwrap().as_array().unwrap().len(),
+        MAX_STREAMS
+    );
+    assert_eq!(v.get("msi.limits").unwrap()[0]["stage"], "stream-list-cap");
+    assert!(run(&sample()).get("msi.limits").is_none());
+}

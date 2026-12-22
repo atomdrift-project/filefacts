@@ -44,3 +44,16 @@ fn shell_function_statements_are_not_parameters() {
     assert_eq!(metrics.get("functions.max_params"), None);
     assert_eq!(metrics.get("functions.avg_params"), None);
 }
+
+/// Swift's grammar has no `parameters` field: a declaration holds its
+/// parameters directly, a closure inside its type.
+#[test]
+fn swift_parameters_are_counted() {
+    let src = b"func none() -> Int { return 1 }\nfunc load(from url: String, _ n: Int = 3) -> String { return url }\nlet c = { (p: Int, q: Int, r: Int) in p + q + r }\nlet d = { print(1) }\n";
+    let parsed = crate::OpenOptions::new()
+        .path(std::path::Path::new("f.swift"))
+        .open(src);
+    let metrics = parsed.metrics();
+    assert_eq!(metrics.get("functions.no_params_count"), Some(2.0));
+    assert_eq!(metrics.get("functions.max_params"), Some(3.0));
+}

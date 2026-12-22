@@ -233,3 +233,37 @@ fn metadata_partition_blocks_resolve_through_the_metadata_file() {
     assert_eq!(vol.resolve(Some(0), 3), Some(3));
     assert_eq!(vol.resolve(None, 2), None);
 }
+
+/// Lookups across a metadata file in many pieces land in the right one, and
+/// blocks between and past the pieces do not resolve.
+#[test]
+fn fragmented_metadata_files_resolve_every_block() {
+    let mut bytes = vec![0_u8; 4 * SECTOR];
+    let fe = &mut bytes[SECTOR..2 * SECTOR];
+    fe[0..2].copy_from_slice(&tag::FILE_ENTRY.to_le_bytes());
+    let pieces = 200_u32;
+    fe[172..176].copy_from_slice(&(pieces * 8).to_le_bytes());
+    for i in 0..pieces {
+        // Alternately one and two blocks, each at 1000 * its index.
+        let at = 176 + 8 * i as usize;
+        let len = (1 + i % 2) * SECTOR as u32;
+        fe[at..at + 4].copy_from_slice(&len.to_le_bytes());
+        fe[at + 4..at + 8].copy_from_slice(&(1000 * i).to_le_bytes());
+    }
+    let mut vol = Volume {
+        bytes: &bytes,
+        partition_start: 0,
+        block_size: SECTOR as u32,
+        metadata: None,
+    };
+    vol.metadata = Some((1, metadata_extents(&vol, 1)));
+    let mut logical = 0;
+    for i in 0..pieces {
+        for within in 0..=i % 2 {
+            assert_eq!(vol.resolve(None, logical), Some(1000 * i + within));
+            logical += 1;
+        }
+    }
+    assert_eq!(vol.resolve(None, logical), None);
+    assert_eq!(vol.resolve(None, u32::MAX), None);
+}

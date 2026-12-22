@@ -313,3 +313,15 @@ fn delta_compressed_manifest_is_not_dos_com() {
     data[0x100..0x104].copy_from_slice(&[0xB4, 0x4C, 0xCD, 0x21]);
     assert!(!is_com(&data));
 }
+
+#[test]
+fn chromium_simple_cache_entry_is_not_dos_com() {
+    let mut data = b"\x30\x5C\x72\xA7\x1B\x6D\xFB\xFC\x05\0\0\0\x1c\0\0\0".to_vec();
+    data.extend_from_slice(b"\x69\x07\x16\xa6\0\0\0\x001/0/https://example.com/a.png");
+    data.resize(512, 0x80);
+    data[0x100..0x104].copy_from_slice(&[0xB4, 0x4C, 0xCD, 0x21]);
+    assert!(!is_com(&data));
+    // Without the magic the same bytes are an ordinary COM candidate.
+    data[0] = 0x31;
+    assert!(is_com(&data));
+}

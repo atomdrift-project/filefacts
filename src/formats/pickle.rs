@@ -21,10 +21,12 @@
 //!   INST / OBJ / NEWOBJ / NEWOBJ_EX / BUILD invocations, and
 //!   [`embedded_sources`] for code/command strings (including bounded
 //!   zlib/gzip/lzma/base64-decoded payloads) passed to known execution callables.
+//! - `pickle.limits[]` — where a bound cut the walk short, so what it missed
+//!   is unknown rather than absent.
 
 use crate::FileType;
 use crate::embedded_sources::{EmbeddedSource, Origin, ScriptScope};
-use crate::formats::bounded::{OnError, inflate_capped, xz_decoder};
+use crate::formats::bounded::{Limits, OnError, inflate_capped, xz_decoder};
 use crate::formats::common::{XorScan, extract_binary_strings, put_str};
 use crate::metric;
 use crate::output::{
@@ -42,9 +44,9 @@ pub(crate) mod ops;
 
 use ops::{Arg, Op};
 
-/// Cap on opcode-stream bytes scanned. Real malicious payloads are
-/// tiny; the cap guards against pathological model files
-/// (multi-GB joblib/pytorch).
+/// Cap on opcode-stream bytes scanned, not counting the contents of bytes
+/// operands, which are stepped over: array data in front of a payload does
+/// not hide it. The cap guards against pathological model files.
 const MAX_BYTES_SCANNED: usize = 8 * 1024 * 1024;
 
 /// Maximum concatenated pickle streams walked when subsequent streams open
@@ -57,8 +59,9 @@ const MAX_LITERALS: usize = 8192;
 const MAX_LITERAL_BYTES: usize = 2 * 1024 * 1024;
 
 /// Cap on synthesized/unescaped strings kept in the VM arena.
-const MAX_OWNED_STRINGS: usize = 2048;
-/// Cap on cumulative bytes of synthesized/unescaped strings in the VM arena.
+const MAX_OWNED_STRINGS: usize = 1 << 18;
+/// Cap on cumulative bytes of synthesized strings in the VM arena. Unescaped
+/// operands are not charged: they are no longer than the scan.
 const MAX_OWNED_BYTES: usize = 1024 * 1024;
 /// Maximum length of a single string produced by `operator.add` / `join` / decode.
 const MAX_SYNTH_STRING_LEN: usize = 256 * 1024;
@@ -70,15 +73,24 @@ const MAX_OWNED_BLOB_BYTES: usize = 1024 * 1024;
 /// Maximum bytes produced by a single decompress/decode operation.
 const MAX_DECODE_OUTPUT: usize = 256 * 1024;
 
-/// Cap on sequence (tuple/list) containers tracked by the VM.
-const MAX_CONTAINERS: usize = 2048;
+/// Cap on tuples and lists, and separately on dicts, tracked by the VM.
+const MAX_CONTAINERS: usize = 1 << 18;
 /// Cap on elements retained per sequence container.
 const MAX_CONTAINER_ITEMS: usize = 16;
+/// Cap on elements retained across every sequence container.
+const MAX_SEQ_ITEMS_TOTAL: usize = 1 << 20;
+/// Cap on memo entries.
+const MAX_MEMO: usize = 1 << 20;
+/// The dict keys BUILD and NEWOBJ_EX look up; other entries are not kept.
+const DICT_KEYS: [&str; 3] = ["args", "__setstate__", "__reduce__"];
 
-/// Cap on dict containers tracked by the VM (for BUILD / NEWOBJ_EX kwargs).
-const MAX_DICTS: usize = 512;
-/// Cap on key-value entries retained per dict.
-const MAX_DICT_ENTRIES: usize = 16;
+/// Longest module or attribute name of a callable that is evaluated or
+/// recorded as a call. Each call copies the name.
+const MAX_NAME_BYTES: usize = 1024;
+/// Bytes evaluated calls may read and decode in one walk. A memoized argument
+/// costs two opcode bytes to pass again, so the scan cap alone does not bound
+/// the work. A decoder is charged [`MAX_DECODE_OUTPUT`] whatever it yields.
+const MAX_EVAL_BYTES: usize = 64 * 1024 * 1024;
 
 /// Cap on `Symbol::Call` facts emitted per pickle.
 const MAX_CALLS: usize = 1024;
@@ -220,10 +232,16 @@ struct PickleStack<'a> {
     /// Bounded tuple/list contents referenced by `StackValue::Seq`.
     containers: Vec<Vec<StackValue<'a>>>,
     /// Bounded dict contents referenced by `StackValue::Dict`.
-    dicts: Vec<Vec<(TextRef<'a>, StackValue<'a>)>>,
-    /// STACK_GLOBAL operand pairs already admitted.
+    dicts: Vec<Vec<(&'static str, StackValue<'a>)>>,
+    /// Elements held by `containers`.
+    seq_items_total: usize,
+    /// Bytes charged against [`MAX_EVAL_BYTES`].
+    eval_bytes: usize,
+    /// Bounds hit, as `(stage, reason)`; a set, since each can recur.
+    limits: BTreeSet<(&'static str, &'static str)>,
+    /// `(module, attr)` pairs already considered for recording.
     resolved: HashSet<(TextId, TextId)>,
-    /// Bytes of STACK_GLOBAL operands admitted so far.
+    /// Bytes of the pairs admitted so far.
     resolved_bytes: usize,
 }
 
@@ -232,31 +250,69 @@ impl<'a> PickleStack<'a> {
         self.values.pop().unwrap_or(StackValue::Other)
     }
 
-    fn pop_n(&mut self, count: usize) {
-        for _ in 0..count {
-            self.pop();
-        }
-    }
-
-    fn pop_through_mark(&mut self) -> Vec<StackValue<'a>> {
-        let mut items = Vec::new();
-        while let Some(value) = self.values.pop() {
-            if matches!(value, StackValue::Mark) {
-                items.reverse();
-                return items;
-            }
-            if items.len() < MAX_CONTAINER_ITEMS {
-                items.push(value);
-            }
-        }
-        items.reverse();
+    /// Remove everything through the topmost MARK, returning the first `keep`
+    /// values above it.
+    fn pop_through_mark(&mut self, keep: usize) -> Vec<StackValue<'a>> {
+        let mark = self
+            .values
+            .iter()
+            .rposition(|value| matches!(value, StackValue::Mark));
+        let above = mark.map_or(0, |mark| mark + 1);
+        let items = self.values.iter().skip(above).take(keep).copied().collect();
+        self.values.truncate(mark.unwrap_or(0));
         items
     }
 
     fn memo_put(&mut self, index: usize) {
-        if let Some(&value) = self.values.last() {
+        let Some(&value) = self.values.last() else {
+            return;
+        };
+        if self.memo.len() < MAX_MEMO || self.memo.contains_key(&index) {
             self.memo.insert(index, value);
+        } else {
+            self.limits.insert(("memo", "memo entries past the cap"));
         }
+    }
+
+    /// Charge `bytes` of evaluation work, or refuse it once
+    /// [`MAX_EVAL_BYTES`] are spent.
+    fn spend(&mut self, bytes: usize) -> bool {
+        let total = self.eval_bytes.saturating_add(bytes);
+        if total > MAX_EVAL_BYTES {
+            self.limits.insert((
+                "calls",
+                "evaluation budget spent; later calls lack arguments",
+            ));
+            return false;
+        }
+        self.eval_bytes = total;
+        true
+    }
+
+    /// Whether every one of `names` is short enough to resolve.
+    fn resolvable(&mut self, names: &[TextRef<'a>]) -> bool {
+        let short = names
+            .iter()
+            .all(|name| self.text_str(*name).len() <= MAX_NAME_BYTES);
+        if !short {
+            self.limits.insert((
+                "names",
+                "a callable with an overlong name was not evaluated",
+            ));
+        }
+        short
+    }
+
+    /// Text and bytes in `args` and in the sequences directly inside it.
+    fn arg_bytes(&self, args: &[StackValue<'a>]) -> usize {
+        let scalar = |value: &StackValue<'a>| match *value {
+            StackValue::Text(text) | StackValue::FileHandle(text) => self.text_str(text).len(),
+            StackValue::Bytes(blob) => self.bytes_slice(blob).len(),
+            _ => 0,
+        };
+        args.iter()
+            .map(|arg| scalar(arg) + self.seq_items(*arg).iter().map(scalar).sum::<usize>())
+            .sum()
     }
 
     fn text_str<'s>(&'s self, text: TextRef<'a>) -> &'s str
@@ -288,38 +344,97 @@ impl<'a> PickleStack<'a> {
         }
     }
 
-    fn intern_owned(&mut self, at: usize, text: String, aligned: bool) -> Option<TextRef<'a>> {
-        if self.owned_strings.len() >= MAX_OWNED_STRINGS
-            || self.owned_bytes.saturating_add(text.len()) > MAX_OWNED_BYTES
-        {
+    /// Keep the unescaped text of a string operand.
+    fn intern_operand(&mut self, at: usize, text: String, aligned: bool) -> Option<TextRef<'a>> {
+        if self.owned_strings.len() >= MAX_OWNED_STRINGS {
+            self.limits
+                .insert(("strings", "decoded strings past the cap"));
             return None;
         }
         let id = self.owned_strings.len();
-        self.owned_bytes += text.len();
         self.owned_strings.push(text);
         Some(TextRef::Owned { at, id, aligned })
     }
 
-    fn intern_blob(&mut self, at: usize, data: Vec<u8>) -> Option<BytesRef<'a>> {
-        if self.owned_blobs.len() >= MAX_OWNED_BLOBS
-            || self.owned_blob_bytes.saturating_add(data.len()) > MAX_OWNED_BLOB_BYTES
-        {
+    /// Keep a string an evaluated call produced.
+    fn intern_owned(&mut self, at: usize, text: String, aligned: bool) -> Option<TextRef<'a>> {
+        let total = self.owned_bytes.saturating_add(text.len());
+        if total > MAX_OWNED_BYTES {
+            self.limits
+                .insert(("strings", "synthesized string bytes past the cap"));
+            return None;
+        }
+        self.owned_bytes = total;
+        self.intern_operand(at, text, aligned)
+    }
+
+    /// Run a bounded decoder over a text or bytes argument and keep its output.
+    fn decode_blob(
+        &mut self,
+        input: StackValue<'a>,
+        decode: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+    ) -> Option<StackValue<'a>> {
+        let at = match input {
+            StackValue::Bytes(blob) => blob.at(),
+            StackValue::Text(text) => text.at(),
+            _ => return None,
+        };
+        if self.owned_blobs.len() >= MAX_OWNED_BLOBS || !self.spend(MAX_DECODE_OUTPUT) {
+            self.limits
+                .insert(("decode", "decoded payloads past the cap"));
+            return None;
+        }
+        let raw = match input {
+            StackValue::Bytes(blob) => self.bytes_slice(blob),
+            StackValue::Text(text) => self.text_str(text).as_bytes(),
+            _ => return None,
+        };
+        let Some(data) = decode(raw) else {
+            self.limits
+                .insert(("decode", "a payload was malformed or too large to decode"));
+            return None;
+        };
+        let total = self.owned_blob_bytes.saturating_add(data.len());
+        if total > MAX_OWNED_BLOB_BYTES {
+            self.limits
+                .insert(("decode", "decoded payloads past the cap"));
             return None;
         }
         let id = self.owned_blobs.len();
-        self.owned_blob_bytes += data.len();
+        self.owned_blob_bytes = total;
         self.owned_blobs.push(data);
-        Some(BytesRef::Owned { at, id })
+        Some(StackValue::Bytes(BytesRef::Owned { at, id }))
     }
 
     fn push_seq(&mut self, mut items: Vec<StackValue<'a>>) -> StackValue<'a> {
-        if self.containers.len() >= MAX_CONTAINERS {
+        items.truncate(MAX_CONTAINER_ITEMS);
+        let total = self.seq_items_total + items.len();
+        if self.containers.len() >= MAX_CONTAINERS || total > MAX_SEQ_ITEMS_TOTAL {
+            self.limits
+                .insert(("containers", "tuples and lists past the cap"));
             return StackValue::Other;
         }
-        items.truncate(MAX_CONTAINER_ITEMS);
+        self.seq_items_total = total;
         let id = self.containers.len();
         self.containers.push(items);
         StackValue::Seq(id)
+    }
+
+    /// Append `items` to the list on top of the stack.
+    fn extend_top_seq(&mut self, items: &[StackValue<'a>]) {
+        if let Some(&StackValue::Seq(id)) = self.values.last()
+            && let Some(seq) = self.containers.get_mut(id)
+        {
+            let room = MAX_CONTAINER_ITEMS.saturating_sub(seq.len());
+            let kept = items.get(..room).unwrap_or(items);
+            if self.seq_items_total + kept.len() > MAX_SEQ_ITEMS_TOTAL {
+                self.limits
+                    .insert(("containers", "tuples and lists past the cap"));
+                return;
+            }
+            self.seq_items_total += kept.len();
+            seq.extend_from_slice(kept);
+        }
     }
 
     fn seq_items(&self, val: StackValue<'a>) -> &[StackValue<'a>] {
@@ -329,14 +444,35 @@ impl<'a> PickleStack<'a> {
         }
     }
 
-    fn push_dict(&mut self, mut entries: Vec<(TextRef<'a>, StackValue<'a>)>) -> StackValue<'a> {
-        if self.dicts.len() >= MAX_DICTS {
+    fn push_dict(&mut self) -> StackValue<'a> {
+        if self.dicts.len() >= MAX_CONTAINERS {
+            self.limits.insert(("containers", "dicts past the cap"));
             return StackValue::Other;
         }
-        entries.truncate(MAX_DICT_ENTRIES);
         let id = self.dicts.len();
-        self.dicts.push(entries);
+        self.dicts.push(Vec::new());
         StackValue::Dict(id)
+    }
+
+    /// Store the alternating keys and values of `items` in the dict on top of
+    /// the stack, as far as they name one of [`DICT_KEYS`]. The last value of
+    /// a repeated key wins, as in Python.
+    fn extend_top_dict(&mut self, items: &[StackValue<'a>]) {
+        let Some(&StackValue::Dict(id)) = self.values.last() else {
+            return;
+        };
+        for &[key, value] in items.as_chunks::<2>().0 {
+            let StackValue::Text(key) = key else {
+                continue;
+            };
+            let name = self.text_str(key);
+            if let Some(name) = DICT_KEYS.into_iter().find(|known| *known == name)
+                && let Some(dict) = self.dicts.get_mut(id)
+            {
+                dict.retain(|(known, _)| *known != name);
+                dict.push((name, value));
+            }
+        }
     }
 
     fn dict_get(&self, val: StackValue<'a>, key: &str) -> Option<StackValue<'a>> {
@@ -344,21 +480,22 @@ impl<'a> PickleStack<'a> {
             return None;
         };
         let entries = self.dicts.get(id)?;
-        entries
-            .iter()
-            .rev()
-            .find(|(k, _)| self.text_str(*k) == key)
-            .map(|(_, v)| *v)
+        entries.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
     }
 
-    /// Whether STACK_GLOBAL operands `module` and `attr` should be recorded.
+    /// Whether the resolved pair `module` and `attr` should be recorded.
     fn admit_global(&mut self, module: TextRef<'a>, attr: TextRef<'a>) -> bool {
         if !self.resolved.insert((module.id(), attr.id())) {
             return false;
         }
         let added = self.text_str(module).len() + self.text_str(attr).len();
-        self.resolved_bytes = self.resolved_bytes.saturating_add(added);
-        self.resolved_bytes <= MAX_BYTES_SCANNED
+        let total = self.resolved_bytes.saturating_add(added);
+        if total > MAX_BYTES_SCANNED {
+            self.limits.insert(("names", "resolved names past the cap"));
+            return false;
+        }
+        self.resolved_bytes = total;
+        true
     }
 }
 
@@ -405,10 +542,15 @@ impl<'a, 'out> WalkState<'a, 'out> {
         let Some(literals) = self.literals.as_deref_mut() else {
             return;
         };
-        if text.is_empty()
-            || self.literal_count >= MAX_LITERALS
+        if text.is_empty() {
+            return;
+        }
+        if self.literal_count >= MAX_LITERALS
             || self.literal_bytes.saturating_add(text.len()) > MAX_LITERAL_BYTES
         {
+            self.stack
+                .limits
+                .insert(("literals", "string operands past the cap"));
             return;
         }
         self.literal_count += 1;
@@ -432,27 +574,41 @@ impl<'a, 'out> WalkState<'a, 'out> {
         (module.to_owned(), attr.to_owned())
     }
 
-    fn record_call(&mut self, module: &str, attr: &str, args: &[StackValue<'a>], at: usize) {
+    /// Record a call, charging its arguments to the evaluation budget.
+    /// Returns whether the budget covers evaluating it; once it does not, the
+    /// call is recorded without its arguments.
+    fn record_call(
+        &mut self,
+        module: &str,
+        attr: &str,
+        args: &[StackValue<'a>],
+        at: usize,
+    ) -> bool {
+        let affordable = self.stack.spend(self.stack.arg_bytes(args));
         if !is_pickle_ident(module) || !is_pickle_ident(attr) {
-            return;
+            return affordable;
         }
+        let args = if affordable { args } else { &[] };
         let target = format!("{module}.{attr}");
-        if let Some(symbols) = self.calls.as_deref_mut()
-            && self.call_count < MAX_CALLS
-        {
-            self.call_count += 1;
-            let converted: Vec<SymbolArg> = args
-                .iter()
-                .take(MAX_CONTAINER_ITEMS)
-                .map(|val| stack_value_to_arg(&self.stack, *val))
-                .collect();
-            symbols.push(Symbol::Call {
-                target: Some(target.clone()),
-                args: converted,
-                offset: Some(at as u64),
-            });
+        if let Some(symbols) = self.calls.as_deref_mut() {
+            if self.call_count < MAX_CALLS {
+                self.call_count += 1;
+                let converted: Vec<SymbolArg> = args
+                    .iter()
+                    .take(MAX_CONTAINER_ITEMS)
+                    .map(|val| stack_value_to_arg(&self.stack, *val))
+                    .collect();
+                symbols.push(Symbol::Call {
+                    target: Some(target.clone()),
+                    args: converted,
+                    offset: Some(at as u64),
+                });
+            } else {
+                self.stack.limits.insert(("calls", "calls past the cap"));
+            }
         }
         self.maybe_record_embedded(&target, args);
+        affordable
     }
 
     fn maybe_record_embedded(&mut self, target: &str, args: &[StackValue<'a>]) {
@@ -538,13 +694,18 @@ pub(super) fn extract(
     if bytes.is_empty() {
         return;
     }
-    let scan = bytes.get(..MAX_BYTES_SCANNED).unwrap_or(bytes);
     let mut state = WalkState::new(Some(&mut strings.literals), Some(symbols), None);
-    walk_streams(scan, &mut state);
+    walk_streams(bytes, &mut state);
 
     if state.opcodes.is_empty() && state.modules.is_empty() && state.protocol.is_none() {
         return;
     }
+
+    let mut limits = Limits::default();
+    for (stage, reason) in std::mem::take(&mut state.stack.limits) {
+        limits.push(stage, reason);
+    }
+    limits.emit(values, value_key!("pickle.limits"));
 
     if let Some(protocol) = state.protocol {
         metrics.insert(metric!("pickle.protocol"), f64::from(protocol));
@@ -609,10 +770,9 @@ pub(crate) fn embedded_sources(bytes: &[u8]) -> Vec<EmbeddedSource<'_>> {
     if bytes.is_empty() {
         return Vec::new();
     }
-    let scan = bytes.get(..MAX_BYTES_SCANNED).unwrap_or(bytes);
     let mut extracted = Vec::new();
     let mut state = WalkState::new(None, None, Some(&mut extracted));
-    walk_streams(scan, &mut state);
+    walk_streams(bytes, &mut state);
     extracted
         .into_iter()
         .enumerate()
@@ -648,6 +808,7 @@ fn walk_streams<'a>(scan: &'a [u8], state: &mut WalkState<'a, '_>) {
         MAX_CONCAT_STREAMS
     };
     let mut i = npy_start.unwrap_or(0);
+    let mut scanned = 0usize;
     while let Ok((op, next)) = ops::decode(scan, i) {
         // Unsupported PROTO operands are not protocol declarations.
         if matches!(op.arg, Arg::Int(p) if op.code == 0x80 && p > 5) {
@@ -657,13 +818,28 @@ fn walk_streams<'a>(scan: &'a [u8], state: &mut WalkState<'a, '_>) {
             state.opcodes.insert(name);
         }
         apply_side_effects(&op, i, state);
+        let skipped = decode_bytes_operand(&op, i).map_or(0, |(data, _)| data.len());
+        scanned += next - i - skipped;
         i = next;
+        if scanned > MAX_BYTES_SCANNED {
+            state
+                .stack
+                .limits
+                .insert(("opcodes", "opcode stream past the scan cap"));
+            break;
+        }
         if op.code == b'.' {
             streams_left -= 1;
             if streams_left == 0 {
                 break;
             }
-            state.stack = PickleStack::default();
+            // Budgets and the limits hit belong to the file, not one stream.
+            state.stack = PickleStack {
+                eval_bytes: state.stack.eval_bytes,
+                resolved_bytes: state.stack.resolved_bytes,
+                limits: std::mem::take(&mut state.stack.limits),
+                ..PickleStack::default()
+            };
             if torch_legacy {
                 // This bounded legacy variant uses protocol-2 headers for every
                 // pickle; a corrupt next frame is not a raw-storage opcode scan.
@@ -911,10 +1087,14 @@ fn stack_value_to_arg<'a>(stack: &PickleStack<'a>, val: StackValue<'a>) -> Symbo
         StackValue::Bool(b) => SymbolArg::Bool { value: b },
         StackValue::NoneVal => SymbolArg::Null,
         StackValue::Global(g) => SymbolArg::Identifier {
-            name: format!("{}.{}", stack.text_str(g.module), stack.text_str(g.attr)),
+            name: format!(
+                "{}.{}",
+                truncate_utf8(stack.text_str(g.module), MAX_NAME_BYTES),
+                truncate_utf8(stack.text_str(g.attr), MAX_NAME_BYTES)
+            ),
         },
         StackValue::Module(m) => SymbolArg::Identifier {
-            name: stack.text_str(m).to_owned(),
+            name: truncate_utf8(stack.text_str(m), MAX_NAME_BYTES),
         },
         StackValue::FileHandle(p) => SymbolArg::String {
             value: truncate_utf8(stack.text_str(p), MAX_CALL_ARG_BYTES),
@@ -1059,35 +1239,34 @@ fn decode_python_repr_string(raw: &str) -> Option<(Cow<'_, str>, usize, bool)> {
         if bytes.get(i) == Some(&b'\\')
             && let Some(&next_byte) = bytes.get(i + 1)
         {
+            let simple = match next_byte {
+                b'n' => Some('\n'),
+                b'r' => Some('\r'),
+                b't' => Some('\t'),
+                b'a' => Some('\x07'),
+                b'b' => Some('\x08'),
+                b'v' => Some('\x0b'),
+                b'f' => Some('\x0c'),
+                b'\\' | b'\'' | b'"' => Some(char::from(next_byte)),
+                _ => None,
+            };
+            if let Some(ch) = simple {
+                out.push(ch);
+                i += 2;
+                continue;
+            }
             match next_byte {
-                b'n' => {
-                    out.push('\n');
-                    i += 2;
-                    continue;
-                }
-                b'r' => {
-                    out.push('\r');
-                    i += 2;
-                    continue;
-                }
-                b't' => {
-                    out.push('\t');
-                    i += 2;
-                    continue;
-                }
-                b'\\' => {
-                    out.push('\\');
-                    i += 2;
-                    continue;
-                }
-                b'\'' => {
-                    out.push('\'');
-                    i += 2;
-                    continue;
-                }
-                b'"' => {
-                    out.push('"');
-                    i += 2;
+                // One to three octal digits, of which the low byte counts.
+                b'0'..=b'7' => {
+                    let digits = bytes.iter().skip(i + 1).take(3);
+                    let (mut code, mut len) = (0u32, 0usize);
+                    for digit in digits.take_while(|b| matches!(b, b'0'..=b'7')) {
+                        code = code * 8 + u32::from(digit - b'0');
+                        len += 1;
+                    }
+                    let [low, ..] = code.to_le_bytes();
+                    out.push(char::from(low));
+                    i += 1 + len;
                     continue;
                 }
                 b'x' if i + 4 <= bytes.len() => {
@@ -1110,6 +1289,37 @@ fn decode_python_repr_string(raw: &str) -> Option<(Cow<'_, str>, usize, bool)> {
         }
     }
     Some((Cow::Owned(out), 1, true))
+}
+
+/// A decimal line as Python's `int()` reads it: surrounding whitespace and
+/// digit-group underscores allowed. With `prefixed`, a `0x`, `0o`, `0b` or
+/// C-style leading `0` picks the base, as the C unpickler does for INT.
+fn parse_python_int(line: &[u8], prefixed: bool) -> Option<i64> {
+    let text = std::str::from_utf8(line).ok()?.trim().replace('_', "");
+    let (sign, digits) = match text.strip_prefix('-') {
+        Some(digits) => ("-", digits),
+        None => ("", text.strip_prefix('+').unwrap_or(&text)),
+    };
+    let (radix, digits) = match digits.as_bytes() {
+        [b'0', b'x' | b'X', ..] if prefixed => (16, digits.get(2..)?),
+        [b'0', b'o' | b'O', ..] if prefixed => (8, digits.get(2..)?),
+        [b'0', b'b' | b'B', ..] if prefixed => (2, digits.get(2..)?),
+        [b'0', _, ..] if prefixed => (8, digits),
+        _ => (10, digits),
+    };
+    i64::from_str_radix(&format!("{sign}{digits}"), radix).ok()
+}
+
+/// The value of a LONG1/LONG4 operand: little-endian two's complement of any
+/// width. `None` past 64 bits.
+fn parse_long(bytes: &[u8]) -> Option<i64> {
+    let fill = match bytes.last() {
+        Some(high) if high & 0x80 != 0 => 0xFF,
+        _ => 0,
+    };
+    let mut wide = [fill; 8];
+    wide.get_mut(..bytes.len())?.copy_from_slice(bytes);
+    Some(i64::from_le_bytes(wide))
 }
 
 fn parse_hex_char(hex: &str) -> Option<char> {
@@ -1341,18 +1551,6 @@ pub(crate) fn renpy_pycode_sources(bytes: &[u8]) -> Vec<String> {
     out
 }
 
-/// Extract raw bytes and origin offset from a `Bytes` or `Text` stack value.
-fn extract_input_bytes<'s, 'a: 's>(
-    stack: &'s PickleStack<'a>,
-    val: StackValue<'a>,
-) -> Option<(&'s [u8], usize)> {
-    match val {
-        StackValue::Bytes(b) => Some((stack.bytes_slice(b), b.at())),
-        StackValue::Text(t) => Some((stack.text_str(t).as_bytes(), t.at())),
-        _ => None,
-    }
-}
-
 /// Evaluate a bounded, inert callable invocation (`REDUCE`, `NEWOBJ`, `BUILD`
 /// `__setstate__`, `MethodCaller`, `Partial`).
 fn eval_call<'a>(
@@ -1363,12 +1561,17 @@ fn eval_call<'a>(
 ) -> StackValue<'a> {
     match func {
         StackValue::Global(g) => {
+            if !state.stack.resolvable(&[g.module, g.attr]) {
+                return StackValue::Other;
+            }
             let raw_mod = state.stack.text_str(g.module).to_owned();
             let raw_attr = state.stack.text_str(g.attr).to_owned();
             let (norm_mod, norm_attr) = compat::find_class(state.protocol, &raw_mod, &raw_attr);
             let module = norm_mod.to_owned();
             let attr = norm_attr.to_owned();
-            state.record_call(&module, &attr, args, at);
+            if !state.record_call(&module, &attr, args, at) {
+                return StackValue::Other;
+            }
 
             match (module.as_str(), attr.as_str(), args) {
                 // `operator.add(str_a, str_b)` -> concatenated string
@@ -1445,10 +1648,9 @@ fn eval_call<'a>(
                     "getattr",
                     [target_obj, StackValue::Text(attr_ref), ..],
                 ) => {
-                    let attr_name = state.stack.text_str(*attr_ref).to_owned();
                     let mod_ref = match *target_obj {
                         StackValue::Module(m) => Some(m),
-                        StackValue::Global(pg) => {
+                        StackValue::Global(pg) if state.stack.resolvable(&[pg.module, pg.attr]) => {
                             let combined = format!(
                                 "{}.{}",
                                 state.stack.text_str(pg.module),
@@ -1458,10 +1660,15 @@ fn eval_call<'a>(
                         }
                         _ => None,
                     };
-                    if let Some(m_ref) = mod_ref {
+                    if let Some(m_ref) = mod_ref
+                        && state.stack.resolvable(&[m_ref, *attr_ref])
+                    {
                         let mod_name = state.stack.text_str(m_ref).to_owned();
+                        let attr_name = state.stack.text_str(*attr_ref).to_owned();
                         if is_pickle_ident(&mod_name) && is_pickle_ident(&attr_name) {
-                            state.record_global(&mod_name, &attr_name, at);
+                            if state.stack.admit_global(m_ref, *attr_ref) {
+                                state.record_global(&mod_name, &attr_name, at);
+                            }
                             return StackValue::Global(GlobalRef {
                                 module: m_ref,
                                 attr: *attr_ref,
@@ -1497,29 +1704,23 @@ fn eval_call<'a>(
                         StackValue::Int(w) => Some(w),
                         _ => None,
                     });
-                    if let Some((raw, origin_at)) = extract_input_bytes(&state.stack, *data_val)
-                        && let Some(inflated) = decompress_zlib(raw, wbits)
-                        && let Some(blob) = state.stack.intern_blob(origin_at, inflated)
+                    if let Some(blob) = state
+                        .stack
+                        .decode_blob(*data_val, |raw| decompress_zlib(raw, wbits))
                     {
-                        return StackValue::Bytes(blob);
+                        return blob;
                     }
                 }
                 // `gzip.decompress(data)` -> Bytes
                 ("gzip", "decompress", [data_val, ..]) => {
-                    if let Some((raw, origin_at)) = extract_input_bytes(&state.stack, *data_val)
-                        && let Some(inflated) = decompress_gzip(raw)
-                        && let Some(blob) = state.stack.intern_blob(origin_at, inflated)
-                    {
-                        return StackValue::Bytes(blob);
+                    if let Some(blob) = state.stack.decode_blob(*data_val, decompress_gzip) {
+                        return blob;
                     }
                 }
                 // `lzma.decompress(data)` -> Bytes
                 ("lzma", "decompress", [data_val, ..]) => {
-                    if let Some((raw, origin_at)) = extract_input_bytes(&state.stack, *data_val)
-                        && let Some(inflated) = decompress_xz(raw)
-                        && let Some(blob) = state.stack.intern_blob(origin_at, inflated)
-                    {
-                        return StackValue::Bytes(blob);
+                    if let Some(blob) = state.stack.decode_blob(*data_val, decompress_xz) {
+                        return blob;
                     }
                 }
                 // `base64.b64decode` / `urlsafe_b64decode` / `standard_b64decode` / `binascii.a2b_base64`
@@ -1530,22 +1731,19 @@ fn eval_call<'a>(
                 )
                 | ("binascii", b_attr @ "a2b_base64", [data_val, ..]) => {
                     let urlsafe = b_attr == "urlsafe_b64decode";
-                    if let Some((raw, origin_at)) = extract_input_bytes(&state.stack, *data_val)
-                        && let Some(decoded) = decode_base64_bytes(raw, urlsafe)
-                        && let Some(blob) = state.stack.intern_blob(origin_at, decoded)
+                    if let Some(blob) = state
+                        .stack
+                        .decode_blob(*data_val, |raw| decode_base64_bytes(raw, urlsafe))
                     {
-                        return StackValue::Bytes(blob);
+                        return blob;
                     }
                 }
                 // `base64.b16decode` / `binascii.unhexlify` / `a2b_hex` / `bytes.fromhex`
                 ("base64", "b16decode", [data_val, ..])
                 | ("binascii", "unhexlify" | "a2b_hex", [data_val, ..])
                 | ("builtins" | "__builtin__", "bytes.fromhex", [data_val, ..]) => {
-                    if let Some((raw, origin_at)) = extract_input_bytes(&state.stack, *data_val)
-                        && let Some(decoded) = decode_hex_bytes(raw)
-                        && let Some(blob) = state.stack.intern_blob(origin_at, decoded)
-                    {
-                        return StackValue::Bytes(blob);
+                    if let Some(blob) = state.stack.decode_blob(*data_val, decode_hex_bytes) {
+                        return blob;
                     }
                 }
                 // `codecs.decode(data, encoding)` -> Text or Bytes
@@ -1566,30 +1764,25 @@ fn eval_call<'a>(
                             }
                         }
                         "base64" | "base64_codec" => {
-                            if let Some((raw, origin_at)) =
-                                extract_input_bytes(&state.stack, *data_val)
-                                && let Some(decoded) = decode_base64_bytes(raw, false)
-                                && let Some(blob) = state.stack.intern_blob(origin_at, decoded)
+                            if let Some(blob) = state
+                                .stack
+                                .decode_blob(*data_val, |raw| decode_base64_bytes(raw, false))
                             {
-                                return StackValue::Bytes(blob);
+                                return blob;
                             }
                         }
                         "hex" | "hex_codec" => {
-                            if let Some((raw, origin_at)) =
-                                extract_input_bytes(&state.stack, *data_val)
-                                && let Some(decoded) = decode_hex_bytes(raw)
-                                && let Some(blob) = state.stack.intern_blob(origin_at, decoded)
+                            if let Some(blob) = state.stack.decode_blob(*data_val, decode_hex_bytes)
                             {
-                                return StackValue::Bytes(blob);
+                                return blob;
                             }
                         }
                         "zlib" | "zip" => {
-                            if let Some((raw, origin_at)) =
-                                extract_input_bytes(&state.stack, *data_val)
-                                && let Some(inflated) = decompress_zlib(raw, None)
-                                && let Some(blob) = state.stack.intern_blob(origin_at, inflated)
+                            if let Some(blob) = state
+                                .stack
+                                .decode_blob(*data_val, |raw| decompress_zlib(raw, None))
                             {
-                                return StackValue::Bytes(blob);
+                                return blob;
                             }
                         }
                         "utf-8" | "utf8" | "utf_8" | "ascii" | "latin-1" | "latin1" => {
@@ -1620,11 +1813,15 @@ fn eval_call<'a>(
         }
         // `operator.attrgetter(attr)(module)` -> Global
         StackValue::AttrGetter(attr_ref) => {
-            if let [StackValue::Module(m_ref)] = args {
+            if let [StackValue::Module(m_ref)] = args
+                && state.stack.resolvable(&[*m_ref, attr_ref])
+            {
                 let mod_name = state.stack.text_str(*m_ref).to_owned();
                 let attr_name = state.stack.text_str(attr_ref).to_owned();
                 if is_pickle_ident(&mod_name) && is_pickle_ident(&attr_name) {
-                    state.record_global(&mod_name, &attr_name, at);
+                    if state.stack.admit_global(*m_ref, attr_ref) {
+                        state.record_global(&mod_name, &attr_name, at);
+                    }
                     return StackValue::Global(GlobalRef {
                         module: *m_ref,
                         attr: attr_ref,
@@ -1636,13 +1833,19 @@ fn eval_call<'a>(
         // `operator.methodcaller(name, *bound_args)(obj)`
         StackValue::MethodCaller { name, args_seq } => {
             let bound = state.stack.seq_items(StackValue::Seq(args_seq)).to_vec();
+            let work = state.stack.arg_bytes(&bound) + state.stack.arg_bytes(args);
+            if !state.stack.resolvable(&[name]) || !state.stack.spend(work) {
+                return StackValue::Other;
+            }
             let method_name = state.stack.text_str(name).to_owned();
             if let [receiver] = args {
                 match *receiver {
-                    StackValue::Module(m_ref) => {
+                    StackValue::Module(m_ref) if state.stack.resolvable(&[m_ref]) => {
                         let mod_name = state.stack.text_str(m_ref).to_owned();
                         if is_pickle_ident(&mod_name) && is_pickle_ident(&method_name) {
-                            state.record_global(&mod_name, &method_name, at);
+                            if state.stack.admit_global(m_ref, name) {
+                                state.record_global(&mod_name, &method_name, at);
+                            }
                             let g = GlobalRef {
                                 module: m_ref,
                                 attr: name,
@@ -1691,7 +1894,10 @@ fn eval_call<'a>(
                         call_args.extend(bound);
                         state.record_call("builtins.open", &method_name, &call_args, at);
                     }
-                    StackValue::Global(g) if is_pickle_ident(&method_name) => {
+                    StackValue::Global(g)
+                        if is_pickle_ident(&method_name)
+                            && state.stack.resolvable(&[g.module, g.attr]) =>
+                    {
                         let owner = format!(
                             "{}.{}",
                             state.stack.text_str(g.module),
@@ -1749,7 +1955,9 @@ fn apply_side_effects<'a>(op: &Op<'a>, i: usize, state: &mut WalkState<'a, '_>) 
     let index = match op.arg {
         Arg::Int(n) => usize::try_from(n).ok(),
         // A decimal memo index on a text line.
-        Arg::Line(line) => std::str::from_utf8(line).ok().and_then(|s| s.parse().ok()),
+        Arg::Line(line) if matches!(op.code, b'g' | b'p') => {
+            parse_python_int(line, false).and_then(|n| usize::try_from(n).ok())
+        }
         _ => None,
     };
     match op.code {
@@ -1792,7 +2000,7 @@ fn apply_side_effects<'a>(op: &Op<'a>, i: usize, state: &mut WalkState<'a, '_>) 
                     }),
                     Cow::Owned(s) => state
                         .stack
-                        .intern_owned(data_offset, s, aligned)
+                        .intern_operand(data_offset, s, aligned)
                         .map_or(StackValue::Other, StackValue::Text),
                 };
                 state.stack.values.push(val);
@@ -1833,20 +2041,26 @@ fn apply_side_effects<'a>(op: &Op<'a>, i: usize, state: &mut WalkState<'a, '_>) 
             let val = match op.arg {
                 Arg::Line(b"01") => StackValue::Bool(true),
                 Arg::Line(b"00") => StackValue::Bool(false),
-                Arg::Line(line) => std::str::from_utf8(line)
-                    .ok()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .map_or(StackValue::Other, StackValue::Int),
+                Arg::Line(line) => {
+                    parse_python_int(line, true).map_or(StackValue::Other, StackValue::Int)
+                }
                 _ => StackValue::Other,
             };
             state.stack.values.push(val);
         }
         b'L' => {
             let val = match op.arg {
-                Arg::Line(line) => std::str::from_utf8(line)
-                    .ok()
-                    .and_then(|s| s.trim_end_matches('L').parse::<i64>().ok())
-                    .map_or(StackValue::Other, StackValue::Int),
+                Arg::Line(line) => {
+                    let digits = line.strip_suffix(b"L").unwrap_or(line);
+                    parse_python_int(digits, true).map_or(StackValue::Other, StackValue::Int)
+                }
+                _ => StackValue::Other,
+            };
+            state.stack.values.push(val);
+        }
+        0x8A | 0x8B => {
+            let val = match op.arg {
+                Arg::Bytes(bytes) => parse_long(bytes).map_or(StackValue::Other, StackValue::Int),
                 _ => StackValue::Other,
             };
             state.stack.values.push(val);
@@ -1859,7 +2073,7 @@ fn apply_side_effects<'a>(op: &Op<'a>, i: usize, state: &mut WalkState<'a, '_>) 
             state.stack.pop();
         }
         b'1' => {
-            let _ = state.stack.pop_through_mark();
+            let _ = state.stack.pop_through_mark(0);
         }
         b'2' => {
             if let Some(&value) = state.stack.values.last() {
@@ -1894,7 +2108,7 @@ fn apply_side_effects<'a>(op: &Op<'a>, i: usize, state: &mut WalkState<'a, '_>) 
             state.stack.values.push(resolved);
         }
         // Remaining scalars, extension-registry results and out-of-band buffers.
-        b'F' | b'G' | 0x82 | 0x83 | 0x84 | 0x8A | 0x8B | 0x97 | b'P' => {
+        b'F' | b'G' | 0x82 | 0x83 | 0x84 | 0x97 | b'P' => {
             state.stack.values.push(StackValue::Other)
         }
         // Empty tuples and lists.
@@ -1904,87 +2118,51 @@ fn apply_side_effects<'a>(op: &Op<'a>, i: usize, state: &mut WalkState<'a, '_>) 
         }
         // Empty dict.
         b'}' => {
-            let dict = state.stack.push_dict(Vec::new());
+            let dict = state.stack.push_dict();
             state.stack.values.push(dict);
         }
         // Empty set.
         0x8F => state.stack.values.push(StackValue::Other),
         // MARK-delimited tuple and list constructors.
         b't' | b'l' => {
-            let items = state.stack.pop_through_mark();
+            let items = state.stack.pop_through_mark(MAX_CONTAINER_ITEMS);
             let seq = state.stack.push_seq(items);
             state.stack.values.push(seq);
         }
         // MARK-delimited dict constructor.
         b'd' => {
-            let items = state.stack.pop_through_mark();
-            let mut entries = Vec::new();
-            for [k, v] in items.as_chunks::<2>().0 {
-                if let StackValue::Text(k) = k {
-                    entries.push((*k, *v));
-                }
-            }
-            let dict = state.stack.push_dict(entries);
+            let items = state.stack.pop_through_mark(usize::MAX);
+            let dict = state.stack.push_dict();
             state.stack.values.push(dict);
+            state.stack.extend_top_dict(&items);
         }
         // MARK-delimited frozenset constructor.
         0x91 => {
-            let _ = state.stack.pop_through_mark();
+            let _ = state.stack.pop_through_mark(0);
             state.stack.values.push(StackValue::Other);
         }
         // List APPEND / APPENDS retain the list on the stack.
         b'a' => {
             let item = state.stack.pop();
-            if let Some(&StackValue::Seq(id)) = state.stack.values.last()
-                && let Some(seq) = state.stack.containers.get_mut(id)
-                && seq.len() < MAX_CONTAINER_ITEMS
-            {
-                seq.push(item);
-            }
+            state.stack.extend_top_seq(&[item]);
         }
         b'e' => {
-            let items = state.stack.pop_through_mark();
-            if let Some(&StackValue::Seq(id)) = state.stack.values.last()
-                && let Some(seq) = state.stack.containers.get_mut(id)
-            {
-                for item in items {
-                    if seq.len() >= MAX_CONTAINER_ITEMS {
-                        break;
-                    }
-                    seq.push(item);
-                }
-            }
+            let items = state.stack.pop_through_mark(MAX_CONTAINER_ITEMS);
+            state.stack.extend_top_seq(&items);
         }
         // Dict SETITEMS / set ADDITEMS consume through MARK and retain container.
         b'u' => {
-            let items = state.stack.pop_through_mark();
-            if let Some(&StackValue::Dict(id)) = state.stack.values.last()
-                && let Some(dict) = state.stack.dicts.get_mut(id)
-            {
-                for [k, v] in items.as_chunks::<2>().0 {
-                    if dict.len() >= MAX_DICT_ENTRIES {
-                        break;
-                    }
-                    if let StackValue::Text(k) = k {
-                        dict.push((*k, *v));
-                    }
-                }
-            }
+            let items = state.stack.pop_through_mark(usize::MAX);
+            state.stack.extend_top_dict(&items);
         }
         0x90 => {
-            let _ = state.stack.pop_through_mark();
+            let _ = state.stack.pop_through_mark(0);
         }
         // Dict SETITEM consumes key and value and retains dict.
         b's' => {
             let val = state.stack.pop();
             let key = state.stack.pop();
-            if let StackValue::Text(k) = key
-                && let Some(&StackValue::Dict(id)) = state.stack.values.last()
-                && let Some(dict) = state.stack.dicts.get_mut(id)
-                && dict.len() < MAX_DICT_ENTRIES
-            {
-                dict.push((k, val));
-            }
+            state.stack.extend_top_dict(&[key, val]);
         }
         // Fixed-arity tuples.
         0x85 => {
@@ -2053,7 +2231,7 @@ fn apply_side_effects<'a>(op: &Op<'a>, i: usize, state: &mut WalkState<'a, '_>) 
             }
         }
         b'i' => {
-            let args = state.stack.pop_through_mark();
+            let args = state.stack.pop_through_mark(MAX_CONTAINER_ITEMS);
             if let Some((module, attr)) = inline_global(op) {
                 let (norm_mod, norm_attr) = state.record_global(module, attr, i);
                 state.record_call(&norm_mod, &norm_attr, &args, i);
@@ -2061,7 +2239,8 @@ fn apply_side_effects<'a>(op: &Op<'a>, i: usize, state: &mut WalkState<'a, '_>) 
             state.stack.values.push(StackValue::Other);
         }
         b'o' => {
-            let mut items = state.stack.pop_through_mark();
+            // The callable, then its arguments.
+            let mut items = state.stack.pop_through_mark(MAX_CONTAINER_ITEMS + 1);
             if !items.is_empty() {
                 let func = items.remove(0);
                 let _ = eval_call(func, &items, i, state);
@@ -2069,7 +2248,7 @@ fn apply_side_effects<'a>(op: &Op<'a>, i: usize, state: &mut WalkState<'a, '_>) 
             state.stack.values.push(StackValue::Other);
         }
         b'Q' => {
-            state.stack.pop_n(1);
+            state.stack.pop();
             state.stack.values.push(StackValue::Other);
         }
         // PROTO, FRAME, STOP and READONLY_BUFFER have no modeled stack effect.

@@ -38,11 +38,19 @@ pub const MAX_COMMANDS: usize = 200_000;
 
 /// Longest single string decoded, in characters.
 const MAX_STRING_CHARS: usize = 8 * 1024;
+/// Longest registry value name read for a shell folder. The names NSIS uses
+/// (`ProgramFilesDir`) are far shorter.
+const MAX_VALUE_NAME_CHARS: usize = 256;
+/// Most bytes of decoded argument text in one script. Entries may all name
+/// one long string, so the text can far outgrow the header that holds it.
+const MAX_SCRIPT_TEXT: usize = 16 * 1024 * 1024;
 /// Most rendered commands and most items per command list published as
 /// values.
 const MAX_PUBLISHED: usize = 1024;
 /// The bytes that follow a first header's flags.
 const FIRST_HEADER_MAGIC: &[u8] = b"\xef\xbe\xad\xdeNullsoftInst";
+/// The flags a first header may set (`FH_FLAGS_MASK`).
+const FIRST_HEADER_FLAGS: u32 = 0xf;
 /// First header length.
 const FIRST_HEADER_LEN: usize = 28;
 /// First headers sit on 512-byte boundaries.
@@ -103,6 +111,9 @@ pub struct Script {
     pub declared: usize,
     /// The decoded instructions, in entry order.
     pub commands: Vec<Command>,
+    /// Whether every declared entry was decoded; `false` when the script
+    /// passes [`MAX_COMMANDS`] or the bound on decoded text.
+    pub complete: bool,
 }
 
 impl Script {
@@ -152,22 +163,28 @@ pub fn script(data: &[u8]) -> Result<Script, Error> {
         .and_then(|len| entries_at.checked_add(len))
         .and_then(|end| header.get(entries_at..end))
         .ok_or_else(|| Error::malformed(FORMAT, "entry table outside the header"))?;
-    let commands = entries
-        .as_chunks::<ENTRY_LEN>()
-        .0
-        .iter()
-        .take(MAX_COMMANDS)
-        .map(|raw| {
-            let mut entry = [0i32; 7];
-            for (field, bytes) in entry.iter_mut().zip(raw.as_chunks::<4>().0) {
-                *field = i32::from_le_bytes(*bytes);
-            }
-            decode(&strings, &entry)
-        })
-        .collect();
+    let mut commands = Vec::new();
+    let mut text = 0usize;
+    for raw in entries.as_chunks::<ENTRY_LEN>().0.iter().take(MAX_COMMANDS) {
+        let mut entry = [0i32; 7];
+        for (field, bytes) in entry.iter_mut().zip(raw.as_chunks::<4>().0) {
+            *field = i32::from_le_bytes(*bytes);
+        }
+        let command = decode(&strings, &entry);
+        text = command
+            .args
+            .iter()
+            .fold(text, |sum, arg| sum.saturating_add(arg.len()));
+        if text > MAX_SCRIPT_TEXT {
+            tracing::debug!(target: "filefacts::nsis", decoded = commands.len(), declared, "decoded text limit reached; stopping");
+            break;
+        }
+        commands.push(command);
+    }
     Ok(Script {
         unicode: strings.unicode,
         declared,
+        complete: commands.len() == declared,
         commands,
     })
 }
@@ -207,13 +224,17 @@ fn header(data: &[u8]) -> Result<Vec<u8>, Error> {
     }
 }
 
-/// The offset of the first header: the first 512-byte boundary followed by
-/// the NSIS signature.
+/// The offset of the first header: the first 512-byte boundary holding
+/// flags NSIS defines and its signature, the test the installer's own stub
+/// makes. A signature after any other flags is skipped, as the stub does.
 pub(crate) fn first_header(data: &[u8]) -> Option<usize> {
     (0..data.len()).step_by(FIRST_HEADER_ALIGN).find(|&at| {
-        at.checked_add(4)
-            .and_then(|start| data.get(start..))
-            .is_some_and(|rest| rest.starts_with(FIRST_HEADER_MAGIC))
+        data.get(at..)
+            .and_then(|rest| rest.split_first_chunk::<4>())
+            .is_some_and(|(flags, rest)| {
+                rest.starts_with(FIRST_HEADER_MAGIC)
+                    && u32::from_le_bytes(*flags) & !FIRST_HEADER_FLAGS == 0
+            })
     })
 }
 
@@ -598,8 +619,16 @@ impl Strings {
     fn shell_name(&self, current: u8, all_users: u8) -> String {
         if current & 0x80 != 0 {
             // A folder read from the registry under `CurrentVersion`; the
-            // value name sits in the string table.
-            let name = self.get(i32::from(current & 0x3f));
+            // value name sits in the string table. It is read as plain text:
+            // expanding codes in it could name this same string again.
+            let name: String = self
+                .units
+                .iter()
+                .skip(usize::from(current & 0x3f))
+                .take_while(|&&unit| unit != 0)
+                .take(MAX_VALUE_NAME_CHARS)
+                .map(|&unit| self.char_of(unit))
+                .collect();
             return match name.as_str() {
                 "ProgramFilesDir" => "$PROGRAMFILES".to_string(),
                 "CommonFilesDir" => "$COMMONFILES".to_string(),
@@ -839,16 +868,21 @@ fn decode(strings: &Strings, entry: &[i32; 7]) -> Command {
 /// The script's install commands as values: `commands` (each rendered as a
 /// script line) and, by kind, `exec`, `exec_wait`, `exec_shell`, `files`,
 /// `deletes`, `file_attributes`, `registry_writes`, `shortcuts` and
-/// `dll_calls`. Each list holds at most [`MAX_PUBLISHED`] items.
+/// `dll_calls`. Each list holds at most [`MAX_PUBLISHED`] items; `complete`
+/// is `false` when a list or the script itself was cut short.
 pub(crate) fn values(script: &Script) -> JsonValue {
     let mut lists: Map<String, JsonValue> = Map::new();
+    let mut complete = script.complete;
     let mut push = |key: &str, value: JsonValue| {
         if let JsonValue::Array(items) = lists
             .entry(key)
             .or_insert_with(|| JsonValue::Array(Vec::new()))
-            && items.len() < MAX_PUBLISHED
         {
-            items.push(value);
+            if items.len() < MAX_PUBLISHED {
+                items.push(value);
+            } else {
+                complete = false;
+            }
         }
     };
     for command in &script.commands {
@@ -883,6 +917,7 @@ pub(crate) fn values(script: &Script) -> JsonValue {
     }
     lists.insert("unicode".into(), script.unicode.into());
     lists.insert("entry_count".into(), script.declared.into());
+    lists.insert("complete".into(), complete.into());
     JsonValue::Object(lists)
 }
 

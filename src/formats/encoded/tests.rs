@@ -446,3 +446,21 @@ fn reads_json_strings() {
         assert_eq!(scan(&ordinary), Some(0.0), "{}", &ordinary[..30]);
     }
 }
+
+#[test]
+fn a_run_continues_across_siblings_of_one_name() {
+    let text = STANDARD.encode(noise(3000));
+    let siblings = |names: [&str; 2]| {
+        let pieces = text.as_bytes().chunks(100).map(String::from_utf8_lossy);
+        let body: String = pieces
+            .zip(names.into_iter().cycle())
+            .map(|(piece, name)| format!("<{name}>{piece}</{name}>"))
+            .collect();
+        blocks(&svg(&body))
+    };
+    let same = siblings(["desc", "desc"]);
+    assert_eq!(same.len(), 1);
+    assert_eq!(same[0]["element"], "desc");
+    assert_eq!(same[0]["bytes"], text.len());
+    assert!(siblings(["desc", "text"]).is_empty());
+}

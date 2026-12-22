@@ -364,8 +364,17 @@ fn metadata_map(lvd: &[u8]) -> Option<MetadataMap> {
     None
 }
 
-/// The metadata file's extents as (physical block, block count), in order.
-fn metadata_extents(vol: &Volume<'_>, location: u32) -> Vec<(u32, u32)> {
+/// A run of the metadata file's blocks.
+struct MetadataExtent {
+    /// The file's own number for the first block.
+    logical: u64,
+    /// The physical block it lies at.
+    physical: u32,
+    blocks: u32,
+}
+
+/// The metadata file's extents, in order.
+fn metadata_extents(vol: &Volume<'_>, location: u32) -> Vec<MetadataExtent> {
     let Some(block) = vol.physical(location) else {
         return Vec::new();
     };
@@ -390,7 +399,16 @@ fn metadata_extents(vol: &Volume<'_>, location: u32) -> Vec<(u32, u32)> {
         .iter()
         .filter_map(|ad| Some((u32_le(ad, 4)?, u32_le(ad, 0)? & 0x3FFF_FFFF)))
         .take_while(|&(_, len)| len > 0)
-        .map(|(start, len)| (start, len.div_ceil(vol.block_size)))
+        .scan(0u64, |next, (physical, len)| {
+            let blocks = len.div_ceil(vol.block_size);
+            let logical = *next;
+            *next += u64::from(blocks);
+            Some(MetadataExtent {
+                logical,
+                physical,
+                blocks,
+            })
+        })
         .collect()
 }
 
@@ -401,7 +419,7 @@ struct Volume<'a> {
     partition_start: u32,
     block_size: u32,
     /// The metadata partition's reference number and extents, when mapped.
-    metadata: Option<(u16, Vec<(u32, u32)>)>,
+    metadata: Option<(u16, Vec<MetadataExtent>)>,
 }
 
 impl<'a> Volume<'a> {
@@ -415,14 +433,16 @@ impl<'a> Volume<'a> {
         if reference.is_some_and(|r| r != *partition) {
             return Some(block);
         }
-        let mut left = block;
-        for &(start, blocks) in extents {
-            if left < blocks {
-                return start.checked_add(left);
-            }
-            left -= blocks;
-        }
-        None
+        // Asked for every entry and directory, so the extents, of which a
+        // file may declare thousands, are searched rather than walked.
+        let extent = extents
+            .partition_point(|extent| extent.logical <= u64::from(block))
+            .checked_sub(1)
+            .and_then(|i| extents.get(i))?;
+        let within = u32::try_from(u64::from(block) - extent.logical).ok()?;
+        (within < extent.blocks)
+            .then(|| extent.physical.checked_add(within))
+            .flatten()
     }
 
     /// Where physical-partition block `block` starts in the image.

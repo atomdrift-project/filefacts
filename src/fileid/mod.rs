@@ -85,6 +85,8 @@ use sniff::Sniff;
 use stng::{RepeatingXorKey, recover_repeating_xor_pe};
 use text::strip_utf8_bom;
 
+use crate::formats::embedded_php;
+
 /// Result of file-format identification.
 ///
 /// `FileId` is the public face of file detection: it carries the
@@ -1353,8 +1355,21 @@ fn named_text(sniff: &Sniff<'_>) -> Option<Detection> {
 /// A language name on a body that is not that language: object code, a
 /// page, or another language the line grammars and the scorer are sure of
 /// while finding nothing of the claimed one. UTF-16 source is text here.
+///
+/// PHP copies whatever surrounds its tags to the output and runs what is
+/// between them, so a `.php` file holding a tag is PHP however binary the
+/// rest is; a few NULs in front would otherwise hide a web shell. `cmd.exe`
+/// likewise reports a line it cannot run and carries on with the next.
 fn foreign_body(sniff: &Sniff<'_>) -> Option<Detection> {
     let ext = sniff.claim().filter(|c| c.claims_language())?.file_type;
+    let runs_anyway = match ext {
+        FileType::Php => embedded_php::has_open_tag(sniff.data),
+        FileType::Batch => scripts::batch_behind_binary(sniff.data),
+        _ => false,
+    };
+    if runs_anyway {
+        return None;
+    }
     let found = if sniff.binary_not_source() {
         headerless_program(sniff).unwrap_or(FileType::Data)
     } else {

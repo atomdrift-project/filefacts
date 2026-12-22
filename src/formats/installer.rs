@@ -16,9 +16,14 @@
 //! (`name`, absolute `offset`, `stored_size`) from its stream table, which
 //! [`installshield`] decodes. An NSIS installer whose header decodes adds
 //! `script`: its install commands, rendered and by kind (see
-//! [`nsis::script`]). An Inno Setup installer whose setup header decodes
-//! adds `setup`: its version, product, password check, and any password the
-//! header itself carries (see [`inno::setup`]).
+//! [`nsis::script`]); one that does not decode adds `script_error`, the
+//! reason. An Inno Setup installer whose setup header decodes adds `setup`:
+//! its version, product, password check, and any password the header itself
+//! carries (see [`inno::setup`]).
+//!
+//! A file that also carries another installer's data lists it in `also`, in
+//! the same shape: one format's marker, cheap to plant, must not hide the
+//! installer that runs.
 
 pub(crate) mod inno;
 pub(crate) mod installshield;
@@ -53,7 +58,19 @@ pub(crate) fn emit(data: &[u8], embedded: &[EmbeddedBinary], values: &mut Values
     let Some((kind, marker_offset)) = detect(data, embedded) else {
         return;
     };
-    emit_detected(data, kind, marker_offset, values);
+    let mut obj = describe(data, kind, marker_offset);
+    let also: Vec<JsonValue> = windows_installers(data, embedded)
+        .into_iter()
+        .filter(|&(other, _)| other != kind)
+        .map(|(other, at)| (other, describe(data, other, Some(at))))
+        // Inno's banner alone is only text; its setup block has checksums.
+        .filter(|(other, obj)| *other != "inno" || obj.contains_key("setup"))
+        .map(|(_, obj)| JsonValue::Object(obj))
+        .collect();
+    if !also.is_empty() {
+        obj.insert("also".into(), JsonValue::Array(also));
+    }
+    values.insert_key(value_key!("binary.installer"), JsonValue::Object(obj));
 }
 
 /// Emit `binary.installer` for cross-platform self-extracting Python bundles
@@ -67,15 +84,16 @@ pub(crate) fn emit_python_bundle(data: &[u8], embedded: &[EmbeddedBinary], value
     let Some((kind, marker_offset)) = detect_python_bundle(data, embedded) else {
         return;
     };
-    emit_detected(data, kind, marker_offset, values);
+    let obj = describe(data, kind, marker_offset);
+    values.insert_key(value_key!("binary.installer"), JsonValue::Object(obj));
 }
 
-fn emit_detected(
+/// The `binary.installer` facts of the `kind` installer at `marker_offset`.
+fn describe(
     data: &[u8],
     kind: &'static str,
     marker_offset: Option<usize>,
-    values: &mut Values,
-) {
+) -> Map<String, JsonValue> {
     let mut obj = Map::new();
     obj.insert("kind".into(), kind.into());
     if let Some(offset) = marker_offset {
@@ -106,10 +124,11 @@ fn emit_detected(
             }
             Err(error) => {
                 tracing::debug!(target: "filefacts::nsis", %error, "NSIS install script not decoded");
+                obj.insert("script_error".into(), error.to_string().into());
             }
         }
     }
-    values.insert_key(value_key!("binary.installer"), JsonValue::Object(obj));
+    obj
 }
 
 /// Most `ISSetupStream` entries listed in the values.
@@ -158,23 +177,13 @@ pub(crate) fn detect(
     data: &[u8],
     embedded: &[EmbeddedBinary],
 ) -> Option<(&'static str, Option<usize>)> {
-    let outside = |marker: &[u8]| marker_outside(data, marker, embedded);
-    if let Some(at) = installshield::find(data).filter(|&at| !inside_image(at, embedded)) {
-        return Some(("installshield", Some(at)));
+    if let Some(&(kind, at)) = windows_installers(data, embedded).first() {
+        return Some((kind, Some(at)));
     }
-    // A real outer NSIS header must take precedence over an Inno banner
-    // occurring inside one of its compressed members.
-    if let Some(header) = nsis::first_header(data)
-        && !inside_image(header, embedded)
-        && NSIS_STRINGS.iter().any(|s| outside(s).is_some())
-    {
-        return Some(("nsis", Some(header + 4)));
-    }
-    if let Some(at) = outside(INNO_MARKER) {
-        return Some(("inno", Some(at)));
-    }
-    if let Some(at) = outside(NSIS_DEADBEEF)
-        && NSIS_STRINGS.iter().any(|s| outside(s).is_some())
+    if let Some(at) = marker_outside(data, NSIS_DEADBEEF, embedded)
+        && NSIS_STRINGS
+            .iter()
+            .any(|s| marker_outside(data, s, embedded).is_some())
     {
         return Some(("nsis", Some(at)));
     }
@@ -185,6 +194,26 @@ pub(crate) fn detect(
         return Some(("iexpress", Some(at)));
     }
     None
+}
+
+/// Each Windows installer format whose data `data` holds outside its embedded
+/// images, with its marker's offset, most telling first.
+///
+/// A first header where NSIS's own stub looks for it comes before an
+/// `ISSetupStream` or an Inno banner, either of which may be a stored member's
+/// bytes.
+fn windows_installers(data: &[u8], embedded: &[EmbeddedBinary]) -> Vec<(&'static str, usize)> {
+    let outside = |marker: &[u8]| marker_outside(data, marker, embedded);
+    let nsis = nsis::first_header(data)
+        .filter(|&at| {
+            !inside_image(at, embedded) && NSIS_STRINGS.iter().any(|s| outside(s).is_some())
+        })
+        .map(|header| ("nsis", header + 4));
+    let installshield = installshield::find(data)
+        .filter(|&at| !inside_image(at, embedded))
+        .map(|at| ("installshield", at));
+    let inno = outside(INNO_MARKER).map(|at| ("inno", at));
+    [nsis, installshield, inno].into_iter().flatten().collect()
 }
 
 /// Detect cross-platform Python single-file bundles (PyInstaller and Nuitka)

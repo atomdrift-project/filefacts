@@ -144,3 +144,29 @@ fn firefox_exempts_only_its_own_signing_files() {
         assert!(Scheme::Mozilla.needs_digest(name), "{name}");
     }
 }
+
+/// A manifest of tiny lines, which deflates to nothing and would take many
+/// times its size to hold, is not parsed; the check says why.
+#[test]
+fn a_manifest_over_the_line_cap_is_unverifiable() {
+    assert!(!over_line_cap(&b"a: \r\n".repeat(MAX_LINES)));
+    assert!(over_line_cap(&b"a: \r\n".repeat(MAX_LINES + 1)));
+    assert!(over_line_cap(&b"\n".repeat(MAX_LINES + 1)));
+    assert!(over_line_cap(&b"\r".repeat(MAX_LINES + 1)));
+
+    let many = b"a: \n".repeat(MAX_LINES + 1);
+    let mut zip = archive(&[("META-INF/MANIFEST.MF", &many)]);
+    assert_eq!(
+        Verifier::new(Scheme::Android, MAX_HASHED_BYTES).bind(&mut zip, BOUND_SF),
+        Binding::Unverifiable("manifest over the line cap")
+    );
+    let mut zip = archive(&[
+        ("AndroidManifest.xml", b"not axml"),
+        ("classes.dex", b"dex\n035\0"),
+        ("META-INF/MANIFEST.MF", BOUND_MF),
+    ]);
+    assert_eq!(
+        Verifier::new(Scheme::Android, MAX_HASHED_BYTES).bind(&mut zip, &many),
+        Binding::Unverifiable("signature file over the line cap")
+    );
+}

@@ -28,9 +28,9 @@ use crate::value_key;
 const MAX_INFO_BYTES: u64 = 64 * 1024;
 
 /// Highest spin count the default-password check will run. Office writes
-/// 100,000 (agile) or a fixed 50,000 (standard); the format allows up to
+/// 100,000 (agile) or a fixed 50,000 (standard) and opens any count up to
 /// 10,000,000, which a forged header could use to stall the scan.
-const MAX_SPIN_COUNT: u32 = 100_000;
+const MAX_SPIN_COUNT: u32 = 1_000_000;
 
 /// The password Excel applies when it encrypts a workbook without one the
 /// user chose, and tries on its own when opening one.
@@ -92,6 +92,12 @@ pub(super) fn extract<R: Read + Seek>(
         put_str(values, value_key!("office.encryption.method"), "unknown");
         return;
     };
+    if let Some(spins) = facts.spin_count.filter(|&n| n > MAX_SPIN_COUNT) {
+        limits.push(
+            "encryption-spin-count",
+            format!("default password not tried: {spins} spins, over {MAX_SPIN_COUNT}"),
+        );
+    }
     facts.emit(values, metrics);
 }
 
@@ -209,7 +215,7 @@ fn agile_password_opens(key: &roxmltree::Node<'_, '_>, spins: u32, password: &st
     let salt = b64("saltValue")?;
     let input = b64("encryptedVerifierHashInput")?;
     let value = b64("encryptedVerifierHashValue")?;
-    let key_len = key.attribute("keyBits")?.parse::<usize>().ok()? / 8;
+    let key_len = aes_key_len(key.attribute("keyBits")?.parse().ok()?)?;
     let hash_len: usize = key.attribute("hashSize")?.parse().ok()?;
     let iv: [u8; 16] = salt.get(..16)?.try_into().ok()?;
     let hash: fn(&[&[u8]]) -> Vec<u8> = match key.attribute("hashAlgorithm")? {
@@ -236,6 +242,18 @@ fn agile_password_opens(key: &roxmltree::Node<'_, '_>, spins: u32, password: &st
     let expected = aes_decrypt(&derive(&BLOCK_VERIFIER_HASH), Some(iv), &value)?;
     let actual = hash(&[verifier.get(..salt.len())?]);
     Some(actual.get(..hash_len)? == expected.get(..hash_len)?)
+}
+
+/// The bytes in an AES key of `bits`, or `None` when AES has no such key.
+/// The size is the file's own claim and becomes an allocation, so it is
+/// checked before any key is derived.
+fn aes_key_len(bits: u32) -> Option<usize> {
+    match bits {
+        128 => Some(16),
+        192 => Some(24),
+        256 => Some(32),
+        _ => None,
+    }
 }
 
 /// Standard encryption: a binary `EncryptionHeader` and verifier.
@@ -272,8 +290,8 @@ fn standard(info: &[u8]) -> Option<Facts> {
     });
     if (0x660E..=0x6610).contains(&alg_id) {
         let verifier = info.get(12 + header_size..)?;
-        facts.default_password =
-            standard_password_opens(verifier, key_bits as usize / 8, DEFAULT_PASSWORD);
+        facts.default_password = aes_key_len(key_bits)
+            .and_then(|key_len| standard_password_opens(verifier, key_len, DEFAULT_PASSWORD));
     }
     Some(facts)
 }
@@ -284,9 +302,6 @@ fn standard_password_opens(verifier: &[u8], key_len: usize, password: &str) -> O
     let salt = verifier.get(4..4 + salt_size)?;
     let encrypted_verifier = verifier.get(4 + salt_size..20 + salt_size)?;
     let encrypted_hash = verifier.get(24 + salt_size..56 + salt_size)?;
-    if key_len > 40 {
-        return None;
-    }
 
     let mut h = digest::<Sha1>(&[salt, &utf16le(password)]);
     for i in 0..STANDARD_SPIN_COUNT {

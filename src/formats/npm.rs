@@ -19,6 +19,7 @@
 
 use crate::formats::ExtractCtx;
 use serde_json::Value as JsonValue;
+use std::collections::HashMap;
 
 use super::bounded::{
     Limits, MAX_MANIFEST_BYTES, MAX_TARGZ_SEARCH, TarGzSearch, find_targz_member,
@@ -183,12 +184,15 @@ pub(super) fn emit(manifest: &JsonValue, values: &mut Values, metrics: &mut Metr
 }
 
 /// The scripts npm runs by itself around install and publish.
-pub(super) const LIFECYCLE_HOOKS: [&str; 9] = [
+pub(super) const LIFECYCLE_HOOKS: [&str; 12] = [
     "preinstall",
     "install",
     "postinstall",
     "prepublish",
+    "preprepare",
     "prepare",
+    "postprepare",
+    "prepublishOnly",
     "prepack",
     "postpack",
     "publish",
@@ -212,10 +216,10 @@ pub(super) fn dependency_imports(manifest: &JsonValue, bytes: &[u8], symbols: &m
             continue;
         };
         let section_start = text.find(&format!("\"{section}\"")).unwrap_or(0);
+        let offsets = quoted_offsets(text.get(section_start..).unwrap_or_default());
         for (name, spec) in entries {
-            let offset = text
-                .get(section_start..)
-                .and_then(|rest| rest.find(&format!("\"{name}\"")))
+            let offset = offsets
+                .get(name.as_str())
                 .map(|rel| (section_start + rel) as u64);
             let spec = spec.as_str();
             // `"axois": "npm:axios@1"` installs axios under another name:
@@ -233,6 +237,20 @@ pub(super) fn dependency_imports(manifest: &JsonValue, bytes: &[u8], symbols: &m
             });
         }
     }
+}
+
+/// Where each text between two consecutive quotes first stands, from its
+/// opening quote. One pass serves every key of a section, where a search for
+/// each would reread the manifest as often.
+fn quoted_offsets(text: &str) -> HashMap<&str, usize> {
+    let mut offsets = HashMap::new();
+    let mut quotes = text.match_indices('"').map(|(at, _)| at).peekable();
+    while let Some(open) = quotes.next() {
+        if let Some(quoted) = quotes.peek().and_then(|&close| text.get(open + 1..close)) {
+            offsets.entry(quoted).or_insert(open);
+        }
+    }
+    offsets
 }
 
 /// The package an `npm:` alias spec installs (`npm:@scope/pkg@1` →

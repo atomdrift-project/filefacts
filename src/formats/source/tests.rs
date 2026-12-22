@@ -1227,6 +1227,13 @@ fn swift_imports_and_definitions() {
 }
 
 #[test]
+fn swift_operator_functions_are_definitions() {
+    let src = b"struct A {\n  static func == (a: A, b: A) -> Bool { return true }\n  func load() -> Swift.Int { return 1 }\n}\n";
+    let (_, functions) = parse_source("app.swift", src);
+    assert_eq!(functions, ["==", "load", "A"]);
+}
+
+#[test]
 fn perl_imports_and_definitions() {
     let src = b"use strict;\nuse warnings;\nuse Foo::Bar;\npackage My::Class;\nsub greet { return 1 }\nsub add { my ($a, $b) = @_; return $a + $b }\n";
     let (imports, functions) = parse_source("app.pl", src);

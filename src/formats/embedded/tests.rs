@@ -446,3 +446,51 @@ fn images_inside_the_signature_are_not_payloads() {
     assert!(values.get("binary.embedded").is_none());
     assert_eq!(metrics.get("binary.embedded_binaries"), None);
 }
+
+#[test]
+fn base64_anchors_inside_one_run_are_measured_from_where_they_stand() {
+    // Each anchor decodes to an MZ head, and all share one run.
+    let mut data = b"TVqQAAAA".repeat(3000);
+    data.extend_from_slice(b"TVo= tail");
+    let mut found = Vec::new();
+    scan_base64(&data, &mut found);
+    assert!(found.len() > 100);
+    for binary in &found {
+        assert_eq!(binary.size, base64_extent(&data[binary.offset..]).1);
+    }
+}
+
+#[test]
+fn installer_markers_apply_to_the_stubs_before_them() {
+    let mut data = vec![0u8; 1024];
+    make_synthetic_pe(&mut data, 1024);
+    make_synthetic_pe(&mut data, 8192);
+    data.resize(20_000, 0);
+    let header = 14_000;
+    data[header..header + 16].copy_from_slice(b"\xEF\xBE\xAD\xDENullsoftInst");
+    data[header + 20..header + 24].copy_from_slice(&3000u32.to_le_bytes());
+    data[12_500..12_510].copy_from_slice(b"NSIS Error");
+    let found = scan(&data);
+    assert_eq!(found.len(), 2);
+    for binary in &found {
+        assert_eq!(binary.format, Some("nsis"));
+        assert_eq!(binary.offset + binary.size, header + 3003);
+    }
+
+    // Inno's marker names the stub it stands near, up to the end of the file;
+    // a stub after it, or too far before it, is not an installer.
+    let mut data = vec![0u8; 1024];
+    make_synthetic_pe(&mut data, 1024);
+    let near = (1 << 20) + 8192;
+    make_synthetic_pe(&mut data, near);
+    data.extend_from_slice(b"Inno Setup Setup Data");
+    let after = data.len().next_multiple_of(4096);
+    make_synthetic_pe(&mut data, after);
+    let formats: Vec<_> = scan(&data)
+        .iter()
+        .map(|b| (b.offset, b.format, b.offset + b.size == data.len()))
+        .collect();
+    assert_eq!(formats[0], (1024, None, false));
+    assert_eq!(formats[1], (near, Some("inno"), true));
+    assert_eq!((formats[2].0, formats[2].1), (after, None));
+}

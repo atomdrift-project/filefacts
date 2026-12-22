@@ -54,7 +54,7 @@ mod dmg;
 mod dotnet_bundle;
 mod elf;
 pub(crate) mod embedded;
-mod embedded_php;
+pub(crate) mod embedded_php;
 mod encoded;
 mod font;
 mod gem;
@@ -236,8 +236,9 @@ fn media_container(
     walk: fn(&[u8]) -> carrier::Coverage,
 ) {
     common::extract_binary_strings(bytes, strings, common::XorScan::No);
-    let coverage = walk(bytes);
-    carrier::emit(bytes, &coverage, values, metrics);
+    let media = carrier::without_firefox_cache_metadata(bytes, values);
+    let coverage = walk(media);
+    carrier::emit(media, &coverage, values, metrics);
 }
 
 /// A ZIP-family package: open the container once, emit the generic archive
@@ -727,10 +728,12 @@ pub(crate) fn extract(
                 ctx.symbols,
             );
             if matches!(file_type, FileType::JavaScript | FileType::TypeScript) {
-                source::embedded_sources::emit(bytes, tree_cache, ctx.values);
+                source::embedded_sources::emit(bytes, tree_cache, ctx.values, ctx.errors);
             }
             if file_type == FileType::Perl {
-                source::embedded_sources::perl::emit_foreign(bytes, tree_cache, ctx.values);
+                source::embedded_sources::perl::emit_foreign(
+                    bytes, tree_cache, ctx.values, ctx.errors,
+                );
             }
             // A PKGBUILD additionally gets its package-metadata fields lifted
             // into a pkg.* value tree so it can be compared field-for-field
@@ -840,7 +843,7 @@ pub(crate) fn extract(
         // A HTML::Mason component or Template Toolkit page is markup or plain
         // text around blocks of Perl.
         FileType::Html | FileType::Text | FileType::Unknown => {
-            source::embedded_sources::perl::emit_template(bytes, ctx.values);
+            source::embedded_sources::perl::emit_template(bytes, ctx.values, ctx.errors);
             Ok(())
         }
     };

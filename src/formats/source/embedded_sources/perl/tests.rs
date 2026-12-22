@@ -92,3 +92,74 @@ fn template_blocks_are_perl() {
         vec![]
     );
 }
+
+#[test]
+fn a_parenthesized_import_list_is_read() {
+    let code = "int f() { return system(\"id\"); }";
+    assert_eq!(
+        embedded(
+            "Foo.pm",
+            &format!("package Foo;\nuse Inline (C => q{{{code}}});\n1;\n")
+        ),
+        one("c", code)
+    );
+}
+
+#[test]
+fn a_stray_byte_does_not_hide_inline_source() {
+    let source = b"package Foo;\n# \xff\nuse Inline C => q{int f() { return 1; }};\n1;\n";
+    let parsed = OpenOptions::new()
+        .path(std::path::Path::new("Foo.pm"))
+        .open(source);
+    let entry = parsed.values().as_json()["embedded"]["sources"][0].clone();
+    assert_eq!(entry["language"], "c");
+    assert_eq!(entry["offset"], 35);
+}
+
+#[test]
+fn each_heredoc_keeps_its_own_body() {
+    let calls: String = (0..20)
+        .map(|i| format!("$t->compile_string(<<A);\nint f{i:02}();\nA\n"))
+        .collect();
+    let found = embedded("Foo.pm", &format!("package Foo;\n{calls}1;\n"));
+    let bodies: Vec<String> = found.into_iter().map(|(_, body)| body).collect();
+    let expected: Vec<String> = (0..20).map(|i| format!("int f{i:02}();\n")).collect();
+    assert_eq!(bodies, expected);
+}
+
+#[test]
+fn a_file_with_more_sources_than_are_listed_says_so() {
+    let cut = |path: &str, source: String| {
+        let parsed = OpenOptions::new()
+            .path(std::path::Path::new(path))
+            .open(source.as_bytes());
+        parsed
+            .errors()
+            .iter()
+            .any(|e| e.kind == crate::DiagnosticKind::Truncated)
+    };
+    let inline = "use Inline C => q{int f(){ return 1; }};\n";
+    let block = "<%init>my $a = 1;</%init>";
+    for (count, expected) in [(20, false), (super::MAX_SOURCES + 1, true)] {
+        let perl = format!("package Foo;\n{}1;\n", inline.repeat(count));
+        assert_eq!(cut("Foo.pm", perl), expected);
+        let page = format!("<html><body>{}</body></html>", block.repeat(count));
+        assert_eq!(cut("index.html", page), expected);
+    }
+}
+
+#[test]
+fn template_toolkit_tags_may_trim_or_drop_whitespace() {
+    for (open, close) in [
+        ("[%- PERL -%]", "[%- END -%]"),
+        ("[%PERL%]", "[%END%]"),
+        ("[%~ RAWPERL =%]", "[%  END\n%]"),
+    ] {
+        let source = format!("Hello\n{open} system('id'); {close}\n[% PERLISH %] text [% END %]\n");
+        assert_eq!(
+            embedded("index.tt", &source),
+            one("perl", " system('id'); "),
+            "{open}"
+        );
+    }
+}

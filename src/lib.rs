@@ -459,7 +459,7 @@ impl<'a> ParsedFile<'a> {
         )
         .then_some((self.bytes, file_type));
         embedded_sources::github_actions(actions)
-            .chain(embedded_sources::ci_yaml(yaml))
+            .chain(embedded_sources::ci_yaml(yaml, self.basename.as_deref()))
             .chain(embedded_sources::msbuild_xml(xml))
             .chain(embedded_sources::rpm(rpm))
             .chain(embedded_sources::rpyc(rpyc))
@@ -1074,24 +1074,24 @@ fn run_extraction(
     // the format extractors wrote; never fetches.
     let references = guarded(Stage::FormatExtract.as_str(), || {
         let mut references = formats::references::derive(file_type, bytes, &values);
-        if matches!(file_type, FileType::JavaScript | FileType::TypeScript)
-            && let Some(cache) = tree_cache
-        {
-            formats::references::browser::extend(cache, &mut references);
-        }
-        if file_type == FileType::Html {
-            for load in embedded_sources::html::external_loads(bytes).take(128) {
-                formats::references::browser::push_reference(
-                    &mut references,
-                    load.url.into_owned(),
-                    if load.frame {
-                        "browser.html-frame"
-                    } else {
-                        "browser.html-script"
-                    },
-                    load.offset,
-                );
+        let complete = match (file_type, tree_cache) {
+            (FileType::JavaScript | FileType::TypeScript, Some(cache)) => {
+                formats::references::browser::extend(cache, &mut references)
             }
+            (FileType::Html, _) => {
+                formats::references::browser::extend_html(bytes, &mut references)
+            }
+            _ => true,
+        };
+        (references, complete)
+    })
+    .map(|(references, complete)| {
+        if !complete {
+            errors.record(
+                DiagnosticKind::Truncated,
+                Stage::FormatExtract,
+                "references: search limit reached; later scripts and frames are not listed",
+            );
         }
         references
     })

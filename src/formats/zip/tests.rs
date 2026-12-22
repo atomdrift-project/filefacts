@@ -1383,3 +1383,20 @@ fn mixed_offset_conventions_locate_every_member() {
     assert_eq!(listed_payload(&mixed, &members[0]), b"alpha");
     assert_eq!(listed_payload(&mixed, &members[1]), b"bravo");
 }
+
+/// A stored name that is not UTF-8 keeps its own bytes and length in the
+/// rebuilt directory; its decoded form is longer.
+#[test]
+fn a_rebuilt_directory_keeps_names_that_are_not_utf8() {
+    let z = build_zip(&[("caf\u{7f}.txt", b"body", CompressionMethod::Stored)]);
+    let cd = memchr::memmem::find(&z, b"PK\x01\x02").unwrap();
+    let mut cut = z[..cd].to_vec();
+    let at = cut.iter().position(|&b| b == 0x7f).unwrap();
+    cut[at] = 0xE9; // Latin-1 e-acute
+    let rebuilt = with_rebuilt_directory(&cut).unwrap();
+    let record = memchr::memmem::find(&rebuilt, b"PK\x01\x02").unwrap();
+    assert_eq!(rebuilt[record + 28..record + 30], 8u16.to_le_bytes());
+    assert_eq!(&rebuilt[record + 46..record + 54], b"caf\xE9.txt");
+    assert_eq!(&rebuilt[record + 54..record + 58], b"PK\x05\x06");
+    assert_eq!(ZipArchive::new(Cursor::new(rebuilt)).unwrap().len(), 1);
+}

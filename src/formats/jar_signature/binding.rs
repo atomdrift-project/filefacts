@@ -67,6 +67,10 @@ impl Scheme {
 /// Manifest bytes read. The manifest holds a section per member, so it grows
 /// with the archive; this is well past what the member cap allows for.
 const MAX_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
+/// Lines read of a manifest or signature file: each may become an attribute
+/// that takes many times the line's own bytes. A member takes about five, and
+/// an archive's 65,536 listed members fit with room to spare.
+const MAX_LINES: usize = 1 << 19;
 /// Bytes hashed, per algorithm, to check every signature in one archive:
 /// the members, the manifest and its sections. Past it, a signature is
 /// unverifiable.
@@ -157,6 +161,9 @@ impl Archive {
             }
             Err(MemberError::Zip(_)) => return Err(Binding::Unverifiable("manifest unreadable")),
         };
+        if over_line_cap(&manifest) {
+            return Err(Binding::Unverifiable("manifest over the line cap"));
+        }
         let mut sections = sections(&manifest).ok_or(manifest_broken)?;
         if !sections.is_empty() {
             sections.remove(0);
@@ -225,6 +232,9 @@ impl Archive {
     /// every needed member.
     fn binds(&self, signature_file: &[u8], budget: &mut u64) -> Binding {
         let broken = Binding::Broken(Failure::JarManifestMismatch);
+        if over_line_cap(signature_file) {
+            return Binding::Unverifiable("signature file over the line cap");
+        }
         let Some(mut entries) = sections(signature_file) else {
             return broken;
         };
@@ -340,6 +350,15 @@ impl Section {
         let (_, name) = names.next()?;
         names.next().is_none().then_some(name.as_slice())
     }
+}
+
+/// Whether `text` holds more than [`MAX_LINES`] lines, counted as
+/// [`sections`] ends them.
+fn over_line_cap(text: &[u8]) -> bool {
+    memchr::memchr2_iter(b'\r', b'\n', text)
+        .filter(|&at| text.get(at..at + 2) != Some(b"\r\n"))
+        .nth(MAX_LINES)
+        .is_some()
 }
 
 /// Split a manifest or signature file into sections: runs of `Key: value`

@@ -661,7 +661,10 @@ impl<'a> TreeCache<'a> {
             // comment nodes back into individual lines against `source`.
             let normalized = match file_type {
                 FileType::Shell => normalize_bash_case_modification(source),
-                FileType::Python => normalize_python_comment_runs(source),
+                FileType::Python => {
+                    let lines = normalize_python_line_ends(source);
+                    normalize_python_comment_runs(lines.as_deref().unwrap_or(source)).or(lines)
+                }
                 _ => None,
             };
             let parser_source = normalized.as_deref().unwrap_or(source);
@@ -920,6 +923,22 @@ fn bash_case_modification_operator(
     // contain nested expansions; this check only rejects obviously truncated
     // input and does not parse that pattern.
     (last_close >= index + operator_len).then_some((index, operator_len))
+}
+
+/// Python ends a line at a lone carriage return, but the grammar does not: a
+/// comment before one would swallow the code after it. Spelling it as a line
+/// feed keeps every byte offset.
+fn normalize_python_line_ends(source: &str) -> Option<String> {
+    let bytes = source.as_bytes();
+    let mut normalized: Option<Vec<u8>> = None;
+    for at in memchr::memchr_iter(b'\r', bytes) {
+        if bytes.get(at + 1) != Some(&b'\n')
+            && let Some(byte) = normalized.get_or_insert_with(|| bytes.to_vec()).get_mut(at)
+        {
+            *byte = b'\n';
+        }
+    }
+    String::from_utf8(normalized?).ok()
 }
 
 /// Minimum consecutive full-line `#` comments before

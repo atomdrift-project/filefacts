@@ -52,3 +52,14 @@ fn lifecycle_dot_paths_are_unfiltered_tokens() {
         Some(&serde_json::json!(["./.hidden/x", "/tmp/.p", "~/.npmrc"]))
     );
 }
+
+#[test]
+fn a_url_scheme_is_matched_in_any_case() {
+    let (v, _) = facts(&serde_json::json!({
+        "scripts": {"postinstall": "curl HTTPS://qzx.xyz/x"},
+    }));
+    assert_eq!(
+        v.get("npm.script_hosts"),
+        Some(&serde_json::json!(["qzx.xyz"]))
+    );
+}

@@ -67,6 +67,7 @@ pub(super) fn extract(
     metrics: &mut Metrics,
 ) {
     extract_binary_strings(bytes, strings, XorScan::No);
+    let bytes = carrier::without_firefox_cache_metadata(bytes, values);
 
     if bytes.first_chunk::<8>() != Some(SIGNATURE) {
         // Named `.png` but not a PNG. Report what the bytes actually are so

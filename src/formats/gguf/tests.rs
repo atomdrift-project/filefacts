@@ -499,3 +499,50 @@ fn long_metadata_strings_outside_the_tokenizer_are_reported() {
         Some(payload.len() as f64)
     );
 }
+
+#[test]
+fn long_scalar_arrays_and_many_entries_do_not_hide_the_template() {
+    let elements = MAX_ITEMS + 1;
+    let mut b = Builder::new();
+    b.key("scores", T_ARRAY);
+    b.kv.extend_from_slice(&0u32.to_le_bytes()); // UINT8
+    b.kv.extend_from_slice(&elements.to_le_bytes());
+    b.kv.resize(b.kv.len() + elements as usize, 0);
+    let (v, _) = run(&b.string("tokenizer.chat_template", TEMPLATE).build(&[]));
+    assert!(v.lookup(value_key!("gguf.chat_templates")).is_some());
+    assert!(v.lookup(value_key!("gguf.limits")).is_none());
+
+    let mut b = Builder::new();
+    for i in 0..=1 << 16 {
+        b = b.u32(&format!("k{i}"), 0);
+    }
+    let (v, _) = run(&b.string("tokenizer.chat_template", TEMPLATE).build(&[]));
+    assert!(v.lookup(value_key!("gguf.chat_templates")).is_some());
+    assert!(v.lookup(value_key!("gguf.limits")).is_none());
+}
+
+#[test]
+fn an_unfinished_header_walk_is_reported() {
+    let mut b = Builder::new();
+    b.key("tokenizer.ggml.tokens", T_ARRAY);
+    b.kv.extend_from_slice(&T_STRING.to_le_bytes());
+    b.kv.extend_from_slice(&u64::MAX.to_le_bytes());
+    let (v, _) = run(&b.string("tokenizer.chat_template", TEMPLATE).build(&[]));
+    let limits = v.lookup(value_key!("gguf.limits")).unwrap();
+    assert_eq!(limits[0]["stage"], "metadata");
+}
+
+#[test]
+fn templates_past_the_cap_are_reported_once() {
+    let mut b = Builder::new();
+    for i in 0..MAX_TEMPLATES + 10 {
+        b = b.string(&format!("tokenizer.chat_template.t{i}"), "x");
+    }
+    let (v, _) = run(&b.build(&[]));
+    let listed = |key| v.lookup(key).and_then(|l| l.as_array()).map(Vec::len);
+    assert_eq!(
+        listed(value_key!("gguf.chat_templates")),
+        Some(MAX_TEMPLATES)
+    );
+    assert_eq!(listed(value_key!("gguf.limits")), Some(1));
+}

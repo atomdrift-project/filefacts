@@ -505,6 +505,13 @@ fn eval_call_is_not_kotlin_val() {
 }
 
 #[test]
+fn val_placeholder_in_comments_is_not_kotlin() {
+    // The header of Nikto's `db_tests`.
+    let src = b"# Match prefixes:\n#  HEADER:name:val   - Match a header\n#  COOKIE:name:val   - Match a cookie\n\"000001\",\"\",\"b\",\"/a\",\"GET\"\n";
+    assert_ne!(detect_from_content(src), Some(FileType::Kotlin));
+}
+
+#[test]
 fn kotlin_val_bindings_still_detected() {
     let data = b"fun main() {\n  val count = 1\n  val total = count\n}\n";
     assert_eq!(detect_from_content(data), Some(FileType::Kotlin));
@@ -1240,4 +1247,10 @@ fn wrapped_package_prose_is_not_kotlin() {
 package content but sometimes an executable has to be created; run\n\
 package generators from the command line.\n";
     assert_eq!(detect_from_content(data), None);
+}
+
+#[test]
+fn webpack_chunk_registration_is_javascript() {
+    let chunk = b"(self.webpackChunk_N_E=self.webpackChunk_N_E||[]).push([[195,465],{61410:(e,s,_)=>{Promise.resolve().then(_.bind(_,10623))}},e=>{e.O(0,[9207],()=>e(e.s=61410)),_N_E=e.O()}]);";
+    assert_eq!(detect_from_content(chunk), Some(FileType::JavaScript));
 }

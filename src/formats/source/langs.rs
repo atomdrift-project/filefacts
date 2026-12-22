@@ -1202,7 +1202,7 @@ static SWIFT: LangConfig = LangConfig {
         (import_declaration (identifier) @import)
     ",
     function_query: r#"
-        (function_declaration name: (simple_identifier) @fn)
+        (function_declaration "func" . name: _ @fn)
         (init_declaration "init" @fn)
     "#,
     class_query: r"

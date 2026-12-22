@@ -91,3 +91,34 @@ fn non_archive_lists_nothing() {
     let (_, _, members) = run(b"!<thin>\nnot here");
     assert!(members.is_empty());
 }
+
+/// A long-name table without a terminator is not copied whole into every
+/// member that names it, and the cut names are reported.
+#[test]
+fn unterminated_long_names_are_cut_and_reported() {
+    let mut ar = AR_MAGIC.to_vec();
+    member(&mut ar, "//", &vec![b'a'; MAX_NAME * 4]);
+    member(&mut ar, "/0", b"first");
+    member(&mut ar, "/1", b"second");
+    member(&mut ar, "last.o/", b"third");
+    let (values, _, members) = run(&ar);
+    let lengths: Vec<usize> = members.iter().map(|m| m.path.len()).collect();
+    assert_eq!(lengths, [MAX_NAME, MAX_NAME, 6]);
+    assert_eq!(values.get("ar.complete").unwrap(), false);
+}
+
+/// The names of all members together are bounded too.
+#[test]
+fn member_names_share_one_budget() {
+    let mut ar = AR_MAGIC.to_vec();
+    let mut table = vec![b'a'; MAX_NAME - 1];
+    table.push(b'\n');
+    member(&mut ar, "//", &table);
+    let fit = MAX_PATH_BYTES / (MAX_NAME - 1);
+    for _ in 0..fit + 5 {
+        member(&mut ar, "/0", b"");
+    }
+    let mut members = Vec::new();
+    assert!(!index(&ar, &mut members, MAX_ARCHIVE_MEMBERS));
+    assert_eq!(members.len(), fit);
+}

@@ -369,6 +369,9 @@ const PATTERNS: &[(&[u8], Lang, u8)] = &[
     (b"'use strict';", Lang::JavaScript, 10),
     (b"\"use strict\";", Lang::JavaScript, 10),
     (b"(function(", Lang::JavaScript, 5),
+    // The global a webpack chunk registers with; longer than Python's `self.`,
+    // which `self.webpackChunk_N_E` otherwise scores twice on its first line.
+    (b"self.webpackChunk", Lang::JavaScript, 10),
     (b"===", Lang::JavaScript, 5),
     // `console.log(` (the JS call), not bare `console.` — the latter matches
     // source filenames like `console.cpp` / `reporter_console.cpp` listed in
@@ -622,6 +625,16 @@ fn scan_scores(data: &[u8]) -> Scores {
             m,
             b"let " | b"var " | b"const " | b"def " | b"except " | b"self." | b"val "
         ) && prev.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            continue;
+        }
+        // A `val` binding names something: an identifier, a quoted one, a
+        // destructuring list or a type parameter. "HEADER:name:val  - Match"
+        // in a rule file's comments does not.
+        if m == b"val "
+            && !rest.trim_ascii_start().first().is_some_and(|&b| {
+                b.is_ascii_alphabetic() || !b.is_ascii() || matches!(b, b'_' | b'`' | b'(' | b'<')
+            })
         {
             continue;
         }
@@ -1165,20 +1178,21 @@ pub(super) fn scored_type(sniff: &Sniff<'_>) -> Option<FileType> {
 /// `KEY=VALUE` cron environment assignments, and at least one 5-field or
 /// `@macro` cron schedule line). Every cron entry executes through `/bin/sh`,
 /// so standalone crontabs classify as [`FileType::Shell`].
+///
+/// Reads the first 64 lines that are not blank or a comment, so neither a
+/// long header nor a stray byte in one hides the jobs after it.
 pub(crate) fn looks_like_crontab(head: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(head) else {
-        return false;
-    };
     let mut jobs = 0usize;
-    for raw_line in text.lines().take(64) {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+    let lines = head
+        .split(|&b| b == b'\n')
+        .map(<[u8]>::trim_ascii)
+        .filter(|line| !line.is_empty() && !line.starts_with(b"#"));
+    for line in lines.take(64) {
+        let line = String::from_utf8_lossy(line);
+        if is_crontab_env_line(&line) {
             continue;
         }
-        if is_crontab_env_line(line) {
-            continue;
-        }
-        if is_crontab_schedule_line(line) {
+        if is_crontab_schedule_line(&line) {
             jobs += 1;
             continue;
         }

@@ -963,6 +963,7 @@ impl State {
             && let Some(callee) = callee
             && let Some(prefix) = source.as_bytes().get(..callee.start_byte())
             && (prefix.ends_with(b"'\\\n") || prefix.ends_with(b"\"\\\n"))
+            && follows_quoted_word(callee)
         {
             return;
         }
@@ -1143,6 +1144,30 @@ fn arg_shape(node: Node<'_>, config: &LangConfig) -> ArgShape {
     } else {
         ArgShape::Expression
     }
+}
+
+/// Whether the token before `callee` ends at the quote of a `'…'\` line, so
+/// that the backslash continues a word. A comment that ends the same way
+/// holds the backslash itself and continues nothing.
+fn follows_quoted_word(callee: Node<'_>) -> bool {
+    let mut node = callee;
+    let mut before = loop {
+        if let Some(sibling) = node.prev_sibling() {
+            break sibling;
+        }
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        node = parent;
+    };
+    while let Some(last) = before
+        .child_count()
+        .checked_sub(1)
+        .and_then(|last| before.child(last))
+    {
+        before = last;
+    }
+    before.end_byte() + b"\\\n".len() == callee.start_byte()
 }
 
 /// Build an [`Arg`] for a single argument-position node, capturing the

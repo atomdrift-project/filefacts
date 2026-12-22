@@ -354,3 +354,60 @@ fn scanning_ends_on_hostile_input() {
         let _ = units(page, FileType::Svg);
     }
 }
+
+/// The external URLs of an HTML page.
+fn loads(page: &str) -> Vec<String> {
+    external_loads(page.as_bytes())
+        .map(|load| load.url.into_owned())
+        .collect()
+}
+
+#[test]
+fn scripts_in_foreign_content_are_found() {
+    // Inside `<svg>`, `<style>` and `<title>` hold markup.
+    assert_eq!(
+        bodies("<svg><style><script>a()</script></style><title><script>b()</script></title></svg>"),
+        ["a()", "b()"]
+    );
+    // A `<p>` closes the `<svg>`, so this `<style>` is text after all: its
+    // comment cannot hide the script after it.
+    assert_eq!(
+        bodies("<svg><p><style><!--</style><script>a()</script>"),
+        ["a()"]
+    );
+    assert_eq!(
+        bodies("<svg><![CDATA[ > <!-- ]]><script>a()</script>"),
+        ["a()"]
+    );
+    // After the `</svg>`, raw text is text again.
+    assert!(bodies("<svg></svg><textarea><script>no()</script></textarea>").is_empty());
+    assert!(bodies("<svg/><textarea><script>no()</script></textarea>").is_empty());
+    // A template opened in text does not make what follows inert.
+    assert_eq!(
+        loads("<svg><p><style><template></style><script src=a.js></script>"),
+        ["a.js"]
+    );
+    assert_eq!(
+        loads("<svg><script href=a.js /><script xlink:href=b.js></script></svg>"),
+        ["a.js", "b.js"]
+    );
+    assert!(loads("<script href=no.js></script>").is_empty());
+}
+
+#[test]
+fn self_closed_svg_scripts_do_not_multiply_the_page() {
+    let page = format!("<svg>{}<script>last()</script>", "<script/>".repeat(500));
+    let found = bodies(&page);
+    assert_eq!(found.len(), 501);
+    assert_eq!(found.last(), Some(&"last()"));
+    assert!(found.iter().map(|body| body.len()).sum::<usize>() < 2 * page.len());
+}
+
+#[test]
+fn comment_ends_after_runs_of_dashes() {
+    for comment in ["<!-- ---->", "<!-- ----!>", "<!---->", "<!-- -- -!> -->"] {
+        let page = format!("{comment}<script>a()</script>");
+        assert_eq!(bodies(&page), ["a()"], "{comment}");
+    }
+    assert!(bodies("<!-- -- > <script>no()</script>").is_empty());
+}

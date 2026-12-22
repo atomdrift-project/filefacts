@@ -389,3 +389,109 @@ fn installer_values_include_the_script() {
     assert_eq!(installer["kind"], json!("nsis"));
     assert_eq!(installer["script"]["exec"], json!([RUNDLL]));
 }
+
+/// A shell code whose registry value name holds a shell code naming the same
+/// string. Expanding it once more would never end.
+#[test]
+fn shell_value_names_are_not_expanded() {
+    let mut t = Table::new(false, CODES_V2);
+    t.units.extend([CODES_V2.shell, 0x81, 0x81, 0]);
+    let header = header(&[[6, 1, 0, 0, 0, 0, 0]], &t);
+    let decoded = script(&non_solid(&header, &lzma(&header))).unwrap();
+    assert!(decoded.commands[0].args[0].starts_with("$SHELL["));
+
+    let mut t = Table::new(false, CODES_V2);
+    let name = u16::try_from(t.add("ProgramFilesDir")).unwrap();
+    let at = i32::try_from(t.units.len()).unwrap();
+    t.units.extend([CODES_V2.shell, 0x80 | name, 0x26, 0]);
+    let header = self::header(&[[6, at, 0, 0, 0, 0, 0]], &t);
+    let decoded = script(&non_solid(&header, &lzma(&header))).unwrap();
+    assert_eq!(decoded.commands[0].args, ["$PROGRAMFILES"]);
+}
+
+/// Entries sharing one long string stop at the text budget and say so.
+#[test]
+fn decoded_text_is_bounded_and_the_cut_reported() {
+    let mut t = Table::new(false, CODES_V2);
+    let long = t.add(&"A".repeat(MAX_STRING_CHARS));
+    let entries = vec![[6, long, 0, 0, 0, 0, 0]; 3000];
+    let header = header(&entries, &t);
+    let decoded = script(&non_solid(&header, &lzma(&header))).unwrap();
+    assert_eq!(decoded.declared, 3000);
+    assert_eq!(decoded.commands.len(), MAX_SCRIPT_TEXT / MAX_STRING_CHARS);
+    assert!(!decoded.complete);
+    assert_eq!(values(&decoded)["complete"], json!(false));
+}
+
+#[test]
+fn a_list_cut_at_the_publishing_cap_is_reported() {
+    let mut t = Table::new(false, CODES_V2);
+    let text = t.add("x");
+    for (count, complete) in [(MAX_PUBLISHED, true), (MAX_PUBLISHED + 1, false)] {
+        let header = header(&vec![[6, text, 0, 0, 0, 0, 0]; count], &t);
+        let decoded = script(&non_solid(&header, &lzma(&header))).unwrap();
+        assert!(decoded.complete);
+        let values = values(&decoded);
+        assert_eq!(values["entry_count"], json!(count));
+        assert_eq!(values["complete"], json!(complete));
+    }
+}
+
+/// NSIS's stub skips a signature after flags it does not define; a decoy
+/// written that way must not stand in for the header the stub reads.
+#[test]
+fn a_first_header_with_unknown_flags_is_skipped() {
+    let mut t = Table::new(false, CODES_V2);
+    let benign = t.add("Benign");
+    let decoy = header(&[[6, benign, 0, 0, 0, 0, 0]], &t);
+    let mut data = non_solid(&decoy, &lzma(&decoy));
+    data[FIRST_HEADER_ALIGN..FIRST_HEADER_ALIGN + 4].copy_from_slice(&0x10u32.to_le_bytes());
+    assert!(first_header(&data).is_none());
+    data.resize(data.len().next_multiple_of(FIRST_HEADER_ALIGN), 0);
+    let real_at = data.len() + FIRST_HEADER_ALIGN;
+    let real = trojan_script(false, CODES_V2);
+    data.extend(non_solid(&real, &lzma(&real)));
+    // Every defined flag is accepted.
+    data[real_at..real_at + 4].copy_from_slice(&0xfu32.to_le_bytes());
+    assert_eq!(first_header(&data), Some(real_at));
+    assert_trojan_script(&script(&data).unwrap());
+}
+
+/// A script that is not decoded says why.
+#[test]
+fn an_undecoded_script_reports_the_reason() {
+    let mut bzip2 = (0x64_u32 | 0x8000_0000).to_le_bytes().to_vec();
+    bzip2.extend_from_slice(&[0x31, 9]);
+    bzip2.resize(104, 0);
+    let mut data = installer(100, &bzip2);
+    data.extend_from_slice(b"Nullsoft Install System");
+    let mut values = crate::output::Values::default();
+    super::super::emit(&data, &[], &mut values);
+    let installer = values.get("binary.installer").unwrap();
+    assert!(installer.get("script").is_none());
+    let reason = installer["script_error"].as_str().unwrap();
+    assert!(reason.contains("bzip2"), "{reason}");
+}
+
+/// Another installer's data planted ahead of the NSIS header neither hides
+/// the script nor goes unreported.
+#[test]
+fn a_planted_installshield_stream_does_not_hide_the_script() {
+    let header = trojan_script(false, CODES_V2);
+    let mut data = non_solid(&header, &lzma(&header));
+    data.extend_from_slice(b"Nullsoft Install System");
+    let at = data.len();
+    data.extend_from_slice(b"ISSetupStream\0\x01\0");
+    data.resize(at + 46, 0);
+    // One entry: a one-byte name and no data.
+    data.extend_from_slice(&1u32.to_le_bytes());
+    data.resize(at + 46 + 24, 0);
+    data.push(b'a');
+    let mut values = crate::output::Values::default();
+    super::super::emit(&data, &[], &mut values);
+    let installer = values.get("binary.installer").unwrap();
+    assert_eq!(installer["kind"], json!("nsis"));
+    assert_eq!(installer["script"]["exec"], json!([RUNDLL]));
+    assert_eq!(installer["also"][0]["kind"], json!("installshield"));
+    assert_eq!(installer["also"][0]["entries"][0]["name"], json!("a"));
+}

@@ -48,7 +48,12 @@ pub(super) fn scan<R: Read + Seek>(
         let Ok(()) = stream.read_exact(&mut head) else {
             continue;
         };
-        let object = if entry.path.ends_with("\u{1}Ole10Native") {
+        // Compound file names compare without regard to case.
+        let native = entry
+            .path
+            .to_ascii_lowercase()
+            .ends_with("\u{1}ole10native");
+        let object = if native {
             package(&head, entry)
         } else {
             embedded_kind(&head).map(|kind| {

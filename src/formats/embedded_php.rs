@@ -87,6 +87,11 @@ pub(crate) fn extract(bytes: &[u8], values: &mut Values) {
     }
 }
 
+/// Whether `bytes` hold a tag that opens PHP code.
+pub(crate) fn has_open_tag(bytes: &[u8]) -> bool {
+    memchr::memmem::find_iter(bytes, b"<?").any(|offset| is_php_open_tag_at(bytes, offset))
+}
+
 /// Whether the `<?` at `offset` in `bytes` opens PHP code.
 fn is_php_open_tag_at(bytes: &[u8], offset: usize) -> bool {
     bytes.get(offset + 2..).is_some_and(looks_like_php_open_tag)

@@ -204,6 +204,19 @@ pub(super) fn binary_batch_prologue(sniff: &Sniff<'_>) -> bool {
     batch_opener(first) && sniff.evidence().verdict() == Some(FileType::Batch)
 }
 
+/// Whether a readable line of `data` opens a batch file, whatever the bytes
+/// before it: `cmd.exe` runs a `.bat` line by line past those it cannot.
+pub(super) fn batch_behind_binary(data: &[u8]) -> bool {
+    data.get(..WINDOW)
+        .unwrap_or(data)
+        .split(|b| matches!(b, b'\r' | b'\n'))
+        .any(|line| {
+            line.iter()
+                .all(|&b| b == b'\t' || b == b' ' || b.is_ascii_graphic())
+                && batch_opener(line)
+        })
+}
+
 /// A UTF-16LE byte-order mark glued onto ASCII makes editors and scanners
 /// decode the file as CJK text, while cmd.exe still runs the `&cls` and
 /// everything after it.

@@ -92,6 +92,8 @@ struct Prepared<'t> {
 
 struct Analysis<'s> {
     source: &'s str,
+    /// The source spells an HTTP request by hand, so a raw socket carries one.
+    writes_http: bool,
     language: Lang,
     config: &'static LangConfig,
     model: &'static Model,
@@ -438,6 +440,9 @@ fn analyse(
     };
     let mut a = Analysis {
         source,
+        writes_http: ["HTTP/1.", "POST ", "PUT "]
+            .iter()
+            .any(|text| source.contains(text)),
         language,
         config,
         model,

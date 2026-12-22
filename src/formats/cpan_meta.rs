@@ -6,6 +6,8 @@
 //! (`requires`, `build_requires`). A CPAN client installs both, so each module
 //! named in either becomes an import, as an npm dependency does.
 
+use std::collections::HashMap;
+
 use serde_json::Value as JsonValue;
 
 use crate::output::Values;
@@ -31,15 +33,16 @@ pub(super) fn dependency_imports(bytes: &[u8], values: &Values, symbols: &mut cr
         return;
     }
     let text = String::from_utf8_lossy(bytes);
+    let offsets = word_offsets(&text);
     for section in FLAT_SECTIONS {
-        emit(values.get(section), &text, symbols);
+        emit(values.get(section), &offsets, symbols);
     }
     let Some(phases) = values.get("prereqs").and_then(JsonValue::as_object) else {
         return;
     };
     for phase in phases.values() {
         for relationship in RELATIONSHIPS {
-            emit(phase.get(relationship), &text, symbols);
+            emit(phase.get(relationship), &offsets, symbols);
         }
     }
 }
@@ -62,7 +65,7 @@ fn is_cpan_meta(values: &Values) -> bool {
     named && (spec || generator)
 }
 
-fn emit(modules: Option<&JsonValue>, text: &str, symbols: &mut crate::Symbols) {
+fn emit(modules: Option<&JsonValue>, offsets: &HashMap<&str, usize>, symbols: &mut crate::Symbols) {
     let Some(modules) = modules.and_then(JsonValue::as_object) else {
         return;
     };
@@ -80,25 +83,29 @@ fn emit(modules: Option<&JsonValue>, text: &str, symbols: &mut crate::Symbols) {
             name: name.clone(),
             alias: None,
             library,
-            offset: key_offset(text, name),
+            offset: offsets.get(name.as_str()).map(|&at| at as u64),
             ordinal: None,
         });
     }
 }
 
-/// Where `name` first stands alone in `text`, so `Foo::Bar` is not found
-/// inside `Foo::Bar::Baz`.
-fn key_offset(text: &str, name: &str) -> Option<u64> {
-    let part_of_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    text.match_indices(name)
-        .find(|(at, _)| {
-            let before = text.get(..*at).unwrap_or_default();
-            let after = text.get(at + name.len()..).unwrap_or_default();
-            !before.ends_with(|c| part_of_name(c) || c == ':')
-                && !after.starts_with(part_of_name)
-                && !after.starts_with("::")
-        })
-        .map(|(at, _)| at as u64)
+/// Where each word of `text` first stands, a word being what JSON and YAML
+/// punctuation or whitespace sets apart, less the `:` after a YAML key: so
+/// `Foo::Bar` is not found inside `Foo::Bar::Baz`. One pass serves every
+/// module, where a search for each would reread the document as often.
+fn word_offsets(text: &str) -> HashMap<&str, usize> {
+    let apart = |c: char| c.is_whitespace() || "\"'{}[],".contains(c);
+    let mut offsets = HashMap::new();
+    let mut at = 0;
+    for piece in text.split_inclusive(apart) {
+        let word = piece.trim_end_matches(apart);
+        let word = word.strip_suffix(':').unwrap_or(word);
+        if !word.is_empty() {
+            offsets.entry(word).or_insert(at);
+        }
+        at += piece.len();
+    }
+    offsets
 }
 
 #[cfg(test)]

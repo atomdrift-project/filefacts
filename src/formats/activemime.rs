@@ -35,7 +35,13 @@ fn is_base64(b: u8) -> bool {
 /// text starts at.
 pub(super) fn parts(bytes: &[u8]) -> Vec<(usize, Vec<u8>)> {
     let mut out = Vec::new();
+    // The end of the last run read. A run holds one part, and a run that did
+    // not decode is not read again from each anchor inside it.
+    let mut read_to = 0;
     for start in memchr::memmem::find_iter(bytes, ANCHOR) {
+        if start < read_to {
+            continue;
+        }
         // The anchor must open its run, or it is not the container's start.
         if start > 0 && bytes.get(start - 1).copied().is_some_and(is_base64) {
             continue;
@@ -46,6 +52,7 @@ pub(super) fn parts(bytes: &[u8]) -> Vec<(usize, Vec<u8>)> {
             .take(MAX_ENCODED.saturating_add(1))
             .take_while(|&&b| is_base64(b) || b.is_ascii_whitespace())
             .count();
+        read_to = start + len;
         if len > MAX_ENCODED {
             continue;
         }

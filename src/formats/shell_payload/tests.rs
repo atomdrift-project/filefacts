@@ -141,3 +141,24 @@ fn makeself_installer_specimen_payload_and_header() {
     assert_eq!(installer["target_dir"], "makeself-98498-20260818124750");
     assert_eq!(installer["encrypted"], false);
 }
+
+#[test]
+fn cheap_decoys_do_not_hide_the_payload() {
+    // Lines that open like an archive but are refused without an inflate.
+    let mut file = b"#!/bin/sh\n".to_vec();
+    file.extend(b"\x1f\x8b\n".repeat(1000));
+    file.extend(b"BZh\n".repeat(1000));
+    let offset = file.len();
+    file.extend(gzip(&tar("./setup", b"hi")));
+    let values = run(&file);
+    assert_eq!(values.get("shell.payload_offset").unwrap(), offset);
+    assert!(values.get("shell.limits").is_none());
+
+    // Headers that do cost an inflate are bounded, and the bound is reported.
+    let mut file = b"#!/bin/sh\n".to_vec();
+    file.extend(b"\x1f\x8b\x08\0\0\0\0\0\0\x03\xff\n".repeat(MAX_INFLATES + 1));
+    file.extend(gzip(&tar("./setup", b"hi")));
+    let values = run(&file);
+    assert!(values.get("shell.payload_offset").is_none());
+    assert_eq!(values.get("shell.limits").unwrap()[0]["stage"], "payload");
+}

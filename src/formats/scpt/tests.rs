@@ -246,3 +246,37 @@ fn shebang_prefixed_compiled_jxa_extracts_jxa_source() {
         Some("ObjC.import('Foundation'); console.log('jxa-ok');")
     );
 }
+
+/// A plist whose arrays each name the next twice expands exponentially when
+/// it is read as a tree.
+#[test]
+fn compiled_jxa_with_shared_plist_objects_is_refused() {
+    let levels = 60u8;
+    let mut plist = b"bplist00".to_vec();
+    let mut offsets = Vec::new();
+    // Object 0: {"script": <array 2>}; object 1: the key.
+    offsets.push(plist.len());
+    plist.extend_from_slice(&[0xD1, 1, 2]);
+    offsets.push(plist.len());
+    plist.extend_from_slice(b"\x56script");
+    for level in 0..levels {
+        offsets.push(plist.len());
+        plist.extend_from_slice(&[0xA2, level + 3, level + 3]);
+    }
+    offsets.push(plist.len());
+    plist.extend_from_slice(b"\x51x");
+    let table = plist.len();
+    for &offset in &offsets {
+        plist.extend_from_slice(&u16::try_from(offset).unwrap().to_be_bytes());
+    }
+    plist.extend_from_slice(&[0, 0, 0, 0, 0, 0, 2, 1]);
+    for field in [offsets.len(), 0, table] {
+        plist.extend_from_slice(&(field as u64).to_be_bytes());
+    }
+    let mut bytes = JXA_MAGIC.to_vec();
+    bytes.extend_from_slice(&plist);
+    bytes.extend_from_slice(JXA_FOOTER);
+    let parsed = crate::open(&bytes);
+    assert!(!parsed.errors().is_empty());
+    assert_eq!(parsed.embedded_sources().count(), 0);
+}

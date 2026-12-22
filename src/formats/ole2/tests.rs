@@ -1129,3 +1129,19 @@ fn an_encrypted_package_sets_is_encrypted() {
     let (_, m) = run(&cfb);
     assert_eq!(m.get("office.is_encrypted"), Some(1.0));
 }
+
+/// Compound file names ignore case, so a stream spelled another way is the
+/// same package to Office.
+#[test]
+fn a_packager_stream_is_known_in_any_case() {
+    let mut pe = b"MZ".to_vec();
+    pe.resize(256, 0);
+    let native = ole10_native("payload.exe", &pe);
+    let (v, _) = run(&build_cfb(&[
+        ("/WordDocument", b"x"),
+        ("/_1/\u{1}OLE10nATIVE", &native),
+    ]));
+    assert_eq!(v.get("office.embedded").unwrap()[0]["kind"], "pe");
+    let features = v.get("office.features").unwrap().as_array().unwrap();
+    assert!(features.iter().any(|f| f == "ole_objects"), "{features:?}");
+}

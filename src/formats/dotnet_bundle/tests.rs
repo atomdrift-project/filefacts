@@ -69,3 +69,32 @@ fn truncation_is_noted() {
     assert!(bundle["members"].as_array().unwrap().is_empty());
     assert!(!bundle["notes"].as_array().unwrap().is_empty());
 }
+
+/// A whole manifest planted ahead of the host's own does not replace it.
+#[test]
+fn every_manifest_is_reported() {
+    let decoy = fixture(6, None);
+    let shift = decoy.len() as u64;
+    let mut real = fixture(1, None);
+    let header = u64::from_le_bytes(real[..8].try_into().unwrap()) + shift;
+    real[..8].copy_from_slice(&header.to_le_bytes());
+    let mut data = decoy;
+    data.extend(real);
+    let bundle = parse(&data).unwrap();
+    assert_eq!(bundle["version"], 6);
+    assert_eq!(bundle["others"].as_array().unwrap().len(), 1);
+    assert_eq!(bundle["others"][0]["version"], 1);
+    assert_eq!(bundle["others"][0]["header_offset"], header);
+    assert_eq!(bundle["others"][0]["members"][0]["path"], "payload.py");
+
+    // Markers sharing one manifest are one bundle; markers past the bound
+    // are noted beside what was read.
+    let one = fixture(6, None);
+    let mut same = one.clone();
+    for _ in 0..MAX_MARKERS {
+        same.extend_from_slice(&one[..8 + SIGNATURE.len()]);
+    }
+    let bundle = parse(&same).unwrap();
+    assert!(bundle.get("others").is_none());
+    assert_eq!(bundle["notes"][0], "too many .NET bundle markers");
+}

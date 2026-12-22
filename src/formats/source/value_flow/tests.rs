@@ -986,3 +986,39 @@ def fetch(url):
         "except-branch err.read() must also reach exec() via try/except merge: {flow:?}"
     );
 }
+
+#[test]
+fn handlers_that_change_nothing_add_no_merges() {
+    // Each handler used to merge every name the `try` bound, so handlers
+    // times names decided the cost.
+    let merges = |handlers: usize| {
+        let source = format!(
+            "a = 1\nb = 2\ntry:\n    a = f()\n    b = g()\n{}exec(a)\n",
+            "except:\n    pass\n".repeat(handlers)
+        );
+        let parsed = crate::OpenOptions::new()
+            .path(std::path::Path::new("x.py"))
+            .open(source.as_bytes());
+        let flow = parsed.flow().expect("flow");
+        let exec = flow
+            .values
+            .iter()
+            .find(|v| v.target.as_deref() == Some("exec"))
+            .expect("exec call");
+        let origins = flow.origins(exec.inputs[0], &[], 1000);
+        for kind in [crate::FlowKind::Literal, crate::FlowKind::Call] {
+            assert!(
+                origins
+                    .values
+                    .iter()
+                    .any(|o| flow.values[o.value].kind == kind),
+                "exec() is reached by both 1 and f(): {flow:?}"
+            );
+        }
+        flow.values
+            .iter()
+            .filter(|v| v.kind == crate::FlowKind::Merge)
+            .count()
+    };
+    assert_eq!(merges(1), merges(40));
+}

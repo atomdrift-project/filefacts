@@ -349,3 +349,31 @@ fn npm_aliases_import_the_installed_package() {
     assert!(imports.contains(&("axios", Some("axois"))));
     assert!(imports.contains(&("react", None)));
 }
+
+#[test]
+fn quoted_offsets_are_those_of_a_quoted_search() {
+    let text = r#"{"dependencies": {"a-b": "^1", "a": "a-b", "b": "\"x\""}}"#;
+    let offsets = quoted_offsets(text);
+    for name in ["dependencies", "a-b", "a", "b", "^1"] {
+        let expected = text.find(&format!("\"{name}\""));
+        assert_eq!(offsets.get(name).copied(), expected, "{name}");
+    }
+    assert!(!offsets.contains_key("missing"));
+}
+
+#[test]
+fn prepare_and_publish_hooks_are_lifecycle_scripts() {
+    let hooks = ["preprepare", "postprepare", "prepublishOnly"];
+    let scripts: JsonValue = hooks.iter().map(|hook| (*hook, "x")).collect();
+    let mut values = Values::new();
+    emit(
+        &serde_json::json!({ "scripts": scripts }),
+        &mut values,
+        &mut Metrics::new(),
+    );
+    let listed = values.get("npm.lifecycle_scripts").unwrap();
+    for (entry, hook) in listed.as_array().unwrap().iter().zip(hooks) {
+        assert_eq!(entry["hook"], hook);
+    }
+    assert_eq!(listed.as_array().unwrap().len(), hooks.len());
+}

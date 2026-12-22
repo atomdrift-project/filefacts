@@ -919,22 +919,7 @@ fn npm(values: &Values, out: &mut Refs<'_>) {
             return;
         }
     };
-    // Unity Package Manager uses package.json too, but its com.unity.*
-    // dependencies resolve through Unity's registry, not npm. Following the
-    // identically named npm coordinates can attribute unrelated malware to a
-    // legitimate Unity package.
-    let unity_manifest = manifest.get("unity").and_then(JsonValue::as_str).is_some()
-        && manifest
-            .get("name")
-            .and_then(JsonValue::as_str)
-            .is_some_and(|n| n.starts_with("com."))
-        && manifest
-            .get("dependencies")
-            .and_then(JsonValue::as_object)
-            .is_some_and(|deps| deps.keys().any(|n| n.starts_with("com.unity.")));
-    if !unity_manifest {
-        npm_manifest_deps(&manifest, out);
-    }
+    npm_manifest_deps(&manifest, out);
     npm_local_refs(&manifest, out);
     npm_node_script_refs(&manifest, out);
     vscode_extension_deps(&manifest, out);
@@ -1146,6 +1131,16 @@ fn push_local_ref(out: &mut Refs<'_>, path: &str, source: &str) {
 /// proof of the version in any particular installation. Dev dependencies are
 /// not installed when consuming a published package.
 fn npm_manifest_deps(manifest: &JsonValue, out: &mut Refs<'_>) {
+    // Unity Package Manager uses package.json too, but its com.unity.*
+    // dependencies resolve through Unity's registry, not npm. Following the
+    // identically named npm coordinates can attribute unrelated malware to a
+    // legitimate Unity package. npm ignores `unity`, so any other dependency
+    // of such a manifest is still an npm one.
+    let unity_manifest = manifest.get("unity").is_some_and(JsonValue::is_string)
+        && manifest
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|name| name.starts_with("com."));
     for field in ["dependencies", "optionalDependencies", "peerDependencies"] {
         let Some(deps) = manifest.get(field).and_then(JsonValue::as_object) else {
             continue;
@@ -1155,6 +1150,13 @@ fn npm_manifest_deps(manifest: &JsonValue, out: &mut Refs<'_>) {
             let Some(locator) = npm_dep_locator(name, spec) else {
                 continue;
             };
+            // An alias or a URL under a Unity name still names its own target.
+            if unity_manifest
+                && name.starts_with("com.unity.")
+                && matches!(&locator, RefLocator::Purl(purl) if purl.starts_with("pkg:npm/com.unity."))
+            {
+                continue;
+            }
             out.push(
                 locator,
                 RefKind::Dependency,

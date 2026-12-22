@@ -38,7 +38,7 @@ pub(super) fn skip_while(bytes: &[u8], from: usize, pred: impl Fn(&u8) -> bool) 
 
 /// The first position at or after `at` that is neither whitespace nor part
 /// of a comment (`%` to the end of the line).
-fn skip_white_and_comments(bytes: &[u8], mut at: usize) -> usize {
+pub(super) fn skip_white_and_comments(bytes: &[u8], mut at: usize) -> usize {
     loop {
         at = skip_while(bytes, at, |&b| is_white(b));
         if bytes.get(at) != Some(&b'%') {
@@ -72,7 +72,7 @@ fn decode_name(raw: &[u8]) -> Cow<'_, [u8]> {
 
 /// The decoded name whose `/` is at `slash`, and the position just past it.
 /// A name runs to the first whitespace or delimiter (§7.2.2).
-fn name_at(bytes: &[u8], slash: usize) -> Option<(Cow<'_, [u8]>, usize)> {
+pub(super) fn name_at(bytes: &[u8], slash: usize) -> Option<(Cow<'_, [u8]>, usize)> {
     let start = slash + 1;
     let end = skip_while(bytes, start, |&b| {
         !is_white(b)

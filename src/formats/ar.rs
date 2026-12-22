@@ -13,7 +13,7 @@
 use serde_json::Value as JsonValue;
 
 use super::archive_stats::{Agg, ArchiveStats, Reading, Scope, member_value};
-use super::bounded::MAX_ARCHIVE_MEMBERS;
+use super::bounded::{MAX_ARCHIVE_MEMBERS, MAX_PATH_BYTES};
 use crate::output::{
     ArchiveCompression, ArchiveMember, ArchiveOffsets, ArchiveOwnership, EntryType, Metrics, Values,
 };
@@ -21,8 +21,8 @@ use crate::value_key;
 
 pub(super) const AR_MAGIC: &[u8] = b"!<arch>\n";
 const HEADER_LEN: usize = 60;
-/// Most bytes a BSD name stored after its header may take.
-const MAX_BSD_NAME: usize = 4096;
+/// Most bytes a long name may take, in either dialect.
+const MAX_NAME: usize = 4096;
 
 const AGGS: &[Agg] = &[
     Agg::MemberCount,
@@ -43,7 +43,8 @@ const AGGS: &[Agg] = &[
 ];
 
 /// Index the members of the `ar` archive `bytes`. An archive that breaks off
-/// keeps the members before the break and records `ar.complete: false`.
+/// keeps the members before the break and records `ar.complete: false`, as
+/// does one with a name cut short or more member names than fit the budget.
 pub(super) fn extract(
     bytes: &[u8],
     values: &mut Values,
@@ -87,31 +88,36 @@ fn field(header: &[u8], start: usize, len: usize) -> &str {
         .map_or("", str::trim_end)
 }
 
-/// The name a GNU `/<offset>` reference resolves to in the `//` table.
-fn long_name(table: &[u8], offset: usize) -> Option<String> {
+/// The name a GNU `/<offset>` reference resolves to in the `//` table, and
+/// whether it is whole. Any number of members may name one long run of the
+/// table, so at most [`MAX_NAME`] bytes of it are read.
+fn long_name(table: &[u8], offset: usize) -> Option<(String, bool)> {
     let rest = table.get(offset..)?;
-    let end = rest
-        .iter()
-        .position(|&b| b == b'\n' || b == 0)
-        .unwrap_or(rest.len());
-    let name = rest.get(..end)?;
+    let head = rest.get(..MAX_NAME).unwrap_or(rest);
+    let end = head.iter().position(|&b| b == b'\n' || b == 0);
+    let name = head.get(..end.unwrap_or(head.len()))?;
     let name = name.strip_suffix(b"/").unwrap_or(name);
-    Some(String::from_utf8_lossy(name).into_owned())
+    let whole = end.is_some() || head.len() == rest.len();
+    Some((String::from_utf8_lossy(name).into_owned(), whole))
 }
 
-/// Walk the members; `true` when the walk reached the end of the input.
+/// Walk the members; `true` when the walk reached the end of the input with
+/// every name whole.
 fn index(bytes: &[u8], members: &mut Vec<ArchiveMember>, max_members: usize) -> bool {
     let mut at = AR_MAGIC.len();
     let mut long_names: &[u8] = &[];
+    let mut names_left = MAX_PATH_BYTES;
+    let mut complete = true;
     while at < bytes.len() {
         if members.len() >= max_members {
             return false;
         }
         let Some(header) = bytes.get(at..at + HEADER_LEN) else {
             // A lone padding byte (or newline) at the very end is not a member.
-            return bytes
-                .get(at..)
-                .is_some_and(|r| r.iter().all(|&b| b == b'\n'));
+            return complete
+                && bytes
+                    .get(at..)
+                    .is_some_and(|r| r.iter().all(|&b| b == b'\n'));
         };
         if header.get(58..60) != Some(b"`\n") {
             return false;
@@ -137,7 +143,7 @@ fn index(bytes: &[u8], members: &mut Vec<ArchiveMember>, max_members: usize) -> 
                     .trim()
                     .parse::<usize>()
                     .ok()
-                    .filter(|&len| len <= size.min(MAX_BSD_NAME))
+                    .filter(|&len| len <= size.min(MAX_NAME))
                 else {
                     return false;
                 };
@@ -153,18 +159,23 @@ fn index(bytes: &[u8], members: &mut Vec<ArchiveMember>, max_members: usize) -> 
                 && raw_name.starts_with('/')
                 && raw_name[1..].bytes().all(|b| b.is_ascii_digit()) =>
             {
-                let Some(name) = raw_name[1..]
+                let Some((name, whole)) = raw_name[1..]
                     .parse::<usize>()
                     .ok()
                     .and_then(|offset| long_name(long_names, offset))
                 else {
                     return false;
                 };
+                complete &= whole;
                 Some(name)
             }
             _ => Some(raw_name.strip_suffix('/').unwrap_or(raw_name).to_string()),
         };
         if let Some(name) = name {
+            let Some(left) = names_left.checked_sub(name.len()) else {
+                return false;
+            };
+            names_left = left;
             let mode = u32::from_str_radix(field(header, 40, 8), 8).ok();
             members.push(ArchiveMember {
                 mtime_unix: field(header, 16, 12).parse::<i64>().ok(),
@@ -184,7 +195,7 @@ fn index(bytes: &[u8], members: &mut Vec<ArchiveMember>, max_members: usize) -> 
         }
         at = end + (end & 1);
     }
-    true
+    complete
 }
 
 #[cfg(test)]

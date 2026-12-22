@@ -906,3 +906,19 @@ fn merge_drops_dotted_reserved_keys_and_keeps_root() {
     assert_eq!(values.get("root"), Some(&serde_json::json!([1, 2])));
     assert_eq!(values.get("file.stem"), Some(&JsonValue::from("x")));
 }
+
+#[test]
+fn melange_checkout_owners_are_listed_once_in_order() {
+    let step = |owner: &str| {
+        serde_json::json!({
+            "uses": "git-checkout",
+            "with": {"repository": format!("https://github.com/{owner}/x")},
+        })
+    };
+    let mut doc = serde_json::json!({
+        "package": {"name": "x"},
+        "pipeline": [step("zed"), step("abc"), step("zed")],
+    });
+    let owners = melange_owners(&mut doc).unwrap();
+    assert_eq!(owners.checkout, ["zed", "abc"]);
+}

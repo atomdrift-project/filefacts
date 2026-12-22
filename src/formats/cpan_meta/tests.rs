@@ -79,3 +79,17 @@ fn a_malformed_document_keeps_its_text() {
         assert!(!sinks.strings.text.is_empty(), "{text}");
     }
 }
+
+#[test]
+fn word_offsets_find_whole_names_in_json_and_yaml() {
+    let text = "{\"Foo::Bar::Baz\":1,\"Foo::Bar\":\"2\"}\n  LWP::UserAgent: 5.8\n  'Q::R': 0\n";
+    let offsets = super::word_offsets(text);
+    for (name, declared) in [
+        ("Foo::Bar::Baz", "Foo::Bar::Baz\":1"),
+        ("Foo::Bar", "Foo::Bar\":\"2\""),
+        ("LWP::UserAgent", "LWP::UserAgent: 5.8"),
+        ("Q::R", "Q::R': 0"),
+    ] {
+        assert_eq!(offsets.get(name).copied(), text.find(declared), "{name}");
+    }
+}

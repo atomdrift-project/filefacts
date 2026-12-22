@@ -26,11 +26,6 @@ pub(crate) const JXA_MAGIC: &[u8] = b"JsOsaDAS1.001.00";
 const JXA_FOOTER: &[u8] = b"jscr\0\x01\0\x0c\xfa\xde\xde\xad";
 const MAX_JXA_PLIST_BYTES: usize = 1024 * 1024;
 
-#[derive(serde::Deserialize)]
-struct JxaPlist {
-    script: String,
-}
-
 fn extract_jxa(
     body: &[u8],
     values: &mut crate::Values,
@@ -43,10 +38,14 @@ fn extract_jxa(
             "invalid or oversized compiled JXA plist",
         ));
     }
-    let source: JxaPlist =
-        plist::from_bytes(body).map_err(|err| Error::malformed_caused_by("scpt", err))?;
+    let source = crate::formats::plist_guard::parse(body)
+        .map_err(|err| err.into_error("scpt"))?
+        .into_dictionary()
+        .and_then(|mut plist| plist.remove("script"))
+        .and_then(plist::Value::into_string)
+        .ok_or_else(|| Error::malformed("scpt", "compiled JXA plist has no script"))?;
     metrics.insert(metric!("file.binary"), 1.0);
-    values.insert_key(value_key!("scpt.jxa_source"), json!(source.script));
+    values.insert_key(value_key!("scpt.jxa_source"), json!(source));
     Ok(())
 }
 

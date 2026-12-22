@@ -33,6 +33,9 @@ pub const MAX_ENTRIES: usize = 4096;
 
 /// Bytes before the first entry.
 const HEADER_LEN: usize = 46;
+/// Most entries [`find`] walks over all the candidate streams of one file.
+/// Candidates can overlap, so walking each whole table is quadratic.
+const MAX_WALKED: usize = 4 * 1024 * 1024;
 /// Longest entry name, in bytes.
 const MAX_NAME_LEN: usize = 4096;
 /// The key every entry name is XORed with to obfuscate its data.
@@ -108,7 +111,16 @@ pub fn entries(stream: &[u8]) -> Result<Listing, Error> {
     let mut entries = Vec::with_capacity(declared.min(256));
     for index in 0..declared {
         match next_entry(&mut reader) {
-            Some(entry) => entries.push(entry),
+            Some(raw) => entries.push(Entry {
+                name: if raw.unicode {
+                    utf16_lossy(raw.name, Endian::Little)
+                } else {
+                    raw.name.iter().map(|&b| char::from(b)).collect()
+                },
+                flags: raw.flags,
+                offset: raw.offset,
+                stored_size: raw.stored_size,
+            }),
             None => {
                 tracing::debug!(target: "filefacts::installshield", index, declared, "entry table malformed; stopping");
                 break;
@@ -123,9 +135,18 @@ pub fn entries(stream: &[u8]) -> Result<Listing, Error> {
     })
 }
 
+/// One table entry as stored: an [`Entry`] whose name is not decoded.
+struct RawEntry<'a> {
+    name: &'a [u8],
+    unicode: bool,
+    flags: u32,
+    offset: usize,
+    stored_size: usize,
+}
+
 /// The next entry's header, name and data span, or `None` when the table
 /// runs out or an entry is malformed.
-fn next_entry(reader: &mut Reader<'_>) -> Option<Entry> {
+fn next_entry<'a>(reader: &mut Reader<'a>) -> Option<RawEntry<'a>> {
     let name_len = crate::bytes::sat_usize(reader.u32_le()?);
     let flags = reader.u32_le()?;
     reader.skip(2)?;
@@ -135,16 +156,12 @@ fn next_entry(reader: &mut Reader<'_>) -> Option<Entry> {
     if name_len > MAX_NAME_LEN {
         return None;
     }
-    let raw_name = reader.bytes(name_len)?;
-    let name = if unicode {
-        utf16_lossy(raw_name, Endian::Little)
-    } else {
-        raw_name.iter().map(|&b| char::from(b)).collect()
-    };
+    let name = reader.bytes(name_len)?;
     let offset = reader.pos();
     reader.bytes(stored_size)?;
-    Some(Entry {
+    Some(RawEntry {
         name,
+        unicode,
         flags,
         offset,
         stored_size,
@@ -287,20 +304,38 @@ fn read_up_to(reader: &mut dyn Read, buf: &mut [u8]) -> usize {
 
 /// The offset of the first `ISSetupStream` in `data` whose header and
 /// entries parse. The launcher's own code names the magic too, so a bare
-/// match is not enough. A stream whose whole table reads wins over one that breaks off.
+/// match is not enough. A stream whose whole table reads wins over one that
+/// breaks off; so does nothing after [`MAX_WALKED`] entries, where the first
+/// broken-off stream stands.
 pub(crate) fn find(data: &[u8]) -> Option<usize> {
     let mut partial = None;
+    let mut budget = MAX_WALKED;
     for at in memchr::memmem::find_iter(data, MAGIC) {
-        let Some(listing) = data.get(at..).and_then(|stream| entries(stream).ok()) else {
-            continue;
+        let stream = data.get(at..).unwrap_or_default();
+        let Some(declared) = Reader::at(stream, MAGIC.len()).u16_le().map(usize::from) else {
+            break;
         };
-        if listing.entries.is_empty() {
+        if declared > MAX_ENTRIES {
             continue;
         }
-        if listing.complete {
+        let mut reader = Reader::at(stream, HEADER_LEN);
+        let walked = (0..declared.min(budget))
+            .take_while(|_| next_entry(&mut reader).is_some())
+            .count();
+        if walked == 0 {
+            continue;
+        }
+        if walked == declared {
             return Some(at);
         }
         partial.get_or_insert(at);
+        // Only a walk that found entries is charged, so a spent budget always
+        // leaves a stream to report.
+        budget -= walked;
+        if budget == 0 {
+            tracing::debug!(target: "filefacts::installshield", at, "entry walk budget spent; stopping");
+            break;
+        }
     }
     partial
 }

@@ -1,5 +1,7 @@
 use std::io::{Cursor, Write};
 
+use super::{MAX_LITERAL_TEXT, MAX_TEXT};
+
 use zip::CompressionMethod;
 use zip::write::{SimpleFileOptions, ZipWriter};
 
@@ -90,4 +92,53 @@ fn malformed_part_is_skipped() {
     ]);
     let (text, _) = parsed(&bytes);
     assert!(text.is_empty());
+}
+
+fn limit_stages(bytes: &[u8]) -> Vec<String> {
+    let parsed = crate::OpenOptions::new()
+        .path(std::path::Path::new("x.docx"))
+        .open(bytes);
+    parsed
+        .values()
+        .get("office.limits")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l["stage"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Word finds its body by relationship and content type, so a body under
+/// any other name is still the document's text.
+#[test]
+fn a_body_under_another_name_is_read() {
+    let types = TYPES.replace("/word/document.xml", "/word/body.xml");
+    let bytes = build(&[("[Content_Types].xml", &types), ("word/body.xml", DOCUMENT)]);
+    let (text, _) = parsed(&bytes);
+    assert!(text.contains("claims@example.test"), "{text:?}");
+    assert!(limit_stages(&bytes).is_empty());
+}
+
+#[test]
+fn text_cut_by_a_cap_is_reported() {
+    let document = |len: usize| {
+        DOCUMENT.replace(
+            "<w:body>",
+            &format!(
+                "<w:body><w:p><w:r><w:t>{}</w:t></w:r></w:p>",
+                "x".repeat(len)
+            ),
+        )
+    };
+    for (len, stages) in [
+        (MAX_TEXT / 2, vec![]),
+        (MAX_TEXT, vec!["text"]),
+        (MAX_LITERAL_TEXT, vec!["text-parts", "text"]),
+    ] {
+        let bytes = build(&[
+            ("[Content_Types].xml", TYPES),
+            ("word/document.xml", &document(len)),
+        ]);
+        assert_eq!(limit_stages(&bytes), stages, "{len}");
+    }
 }

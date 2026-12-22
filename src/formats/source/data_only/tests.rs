@@ -71,3 +71,23 @@ fn python_that_runs_or_computes_is_not_data() {
 fn other_languages_are_never_data_only() {
     assert!(!data_only("catalog.sh", "EXAMPLE='rm -rf /'\n"));
 }
+
+#[test]
+fn python_comments_that_python_reads_as_code_are_not_data() {
+    let payload = "# comment\rimport os\ros.system('id')\nx = 'text'\n";
+    assert!(!py(payload));
+    let parsed = OpenOptions::new()
+        .path(std::path::Path::new("catalog.py"))
+        .open(payload.as_bytes());
+    let calls = serde_json::to_string(parsed.symbols()).unwrap();
+    assert!(calls.contains("os.system"), "{calls}");
+
+    let utf7 = "# +AAo-import os+AAo-os.system('id')\nx = 'text'\n";
+    assert!(!py(&format!("# -*- coding: utf-7 -*-\n{utf7}")));
+    assert!(!py(&format!("#!/usr/bin/python\n# coding=utf_7\n{utf7}")));
+    assert!(!py(
+        "# vim: fileencoding=unicode_escape\n# \\x0aevil()\nx = 'text'\n"
+    ));
+    assert!(py("# -*- coding: utf-8 -*-\r\nx = 'text'\r\n"));
+    assert!(py("# coding: Latin_1\nx = 'text'\n"));
+}

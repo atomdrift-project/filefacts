@@ -43,8 +43,10 @@ use crate::value_key;
 const MAX_TABLE_BYTES: u64 = 16 << 20;
 /// Rows kept per surfaced table.
 const MAX_ROWS: usize = 4096;
-/// Bytes kept of one cell string.
-const MAX_CELL: usize = 4096;
+/// Bytes of cell text kept across the surfaced tables. Every cell may name
+/// the same long string, so the text can far outgrow the pool; real packages
+/// need a few MiB.
+const MAX_TEXT: usize = 64 << 20;
 /// Strings read from the pool. Real packages hold a few tens of thousands.
 const MAX_STRINGS: usize = 1 << 20;
 /// Columns per table: `_Columns` numbers them in an `i16`.
@@ -86,16 +88,16 @@ pub(super) fn demangle(name: &str) -> String {
     out
 }
 
-/// One cell, decoded.
-#[derive(Debug, Clone, PartialEq)]
-enum Cell {
+/// One cell, decoded; its text stays in the string pool.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Cell<'p> {
     Null,
     Int(i64),
-    Str(String),
+    Str(&'p str),
 }
 
-impl Cell {
-    fn str(&self) -> Option<&str> {
+impl<'p> Cell<'p> {
+    fn str(&self) -> Option<&'p str> {
         match self {
             Self::Str(s) => Some(s),
             _ => None,
@@ -111,7 +113,7 @@ impl Cell {
         match self {
             Self::Null => JsonValue::Null,
             Self::Int(v) => json!(v),
-            Self::Str(s) => JsonValue::String(s.clone()),
+            Self::Str(s) => json!(s),
         }
     }
 }
@@ -144,7 +146,7 @@ struct Database<'p> {
     long_refs: bool,
 }
 
-impl Database<'_> {
+impl<'p> Database<'p> {
     fn width(&self, kind: ColumnKind) -> usize {
         match kind {
             ColumnKind::Str if self.long_refs => 3,
@@ -153,44 +155,75 @@ impl Database<'_> {
         }
     }
 
-    fn string(&self, id: u32) -> Cell {
-        match id.checked_sub(1).and_then(|i| self.strings.get(i as usize)) {
-            Some(s) => Cell::Str(s.clone()),
-            None => Cell::Null,
-        }
+    /// How many whole rows of `kinds` the table `body` holds.
+    fn row_count(&self, body: &[u8], kinds: &[ColumnKind]) -> usize {
+        let row_size: usize = kinds.iter().map(|&k| self.width(k)).sum();
+        body.len().checked_div(row_size).unwrap_or(0)
     }
 
-    /// Decode a column-major table body into rows of cells.
-    fn rows(&self, body: &[u8], kinds: &[ColumnKind]) -> (Vec<Vec<Cell>>, usize) {
-        let row_size: usize = kinds.iter().map(|&k| self.width(k)).sum();
-        if row_size == 0 {
-            return (Vec::new(), 0);
-        }
-        let total = body.len() / row_size;
-        let n = total.min(MAX_ROWS);
-        let mut rows = vec![Vec::with_capacity(kinds.len()); n];
-        let mut col_start = 0usize;
-        for &kind in kinds {
-            let w = self.width(kind);
-            for (r, row) in rows.iter_mut().enumerate() {
-                let at = col_start + r * w;
-                let raw = body.get(at..at + w).unwrap_or_default();
-                let mut v = 0u32;
-                for (i, &b) in raw.iter().enumerate() {
-                    v |= u32::from(b) << (8 * i);
-                }
-                row.push(match kind {
-                    ColumnKind::Str => self.string(v),
-                    ColumnKind::Stream => Cell::Null,
-                    ColumnKind::Int2 if v == 0 => Cell::Null,
-                    ColumnKind::Int2 => Cell::Int(i64::from(v) - 0x8000),
-                    ColumnKind::Int4 if v == 0 => Cell::Null,
-                    ColumnKind::Int4 => Cell::Int(i64::from((v ^ 0x8000_0000).cast_signed())),
-                });
+    /// The cells of row `row`, in a column-major `body` of `total` rows.
+    fn row(
+        &self,
+        body: &[u8],
+        kinds: &[ColumnKind],
+        total: usize,
+        row: usize,
+    ) -> impl Iterator<Item = Cell<'p>> {
+        let mut column = 0usize;
+        kinds.iter().map(move |&kind| {
+            let width = self.width(kind);
+            let at = column + row * width;
+            column += width * total;
+            let raw = body.get(at..at + width).unwrap_or_default();
+            let v = raw
+                .iter()
+                .rev()
+                .fold(0u32, |acc, &b| acc << 8 | u32::from(b));
+            match kind {
+                ColumnKind::Str => v
+                    .checked_sub(1)
+                    .and_then(|i| self.strings.get(i as usize))
+                    .map_or(Cell::Null, |s| Cell::Str(s)),
+                ColumnKind::Stream => Cell::Null,
+                ColumnKind::Int2 | ColumnKind::Int4 if v == 0 => Cell::Null,
+                ColumnKind::Int2 => Cell::Int(i64::from(v) - 0x8000),
+                ColumnKind::Int4 => Cell::Int(i64::from((v ^ 0x8000_0000).cast_signed())),
             }
-            col_start += w * total;
+        })
+    }
+
+    /// The rows of table `name`: at most [`MAX_ROWS`], and no more than the
+    /// `text` bytes left for cell text hold.
+    fn rows(
+        &self,
+        name: &str,
+        body: &[u8],
+        kinds: &[ColumnKind],
+        text: &mut usize,
+        limits: &mut Limits,
+    ) -> Vec<Vec<Cell<'p>>> {
+        let total = self.row_count(body, kinds);
+        let mut rows = Vec::new();
+        for r in 0..total.min(MAX_ROWS) {
+            let row: Vec<Cell<'p>> = self.row(body, kinds, total, r).collect();
+            let len = row.iter().filter_map(Cell::str).map(str::len).sum();
+            let Some(left) = text.checked_sub(len) else {
+                limits.push(
+                    "text-cap",
+                    format!("table {name}: rows past the first {r} of {total} not read: over {MAX_TEXT} bytes of cell text"),
+                );
+                return rows;
+            };
+            *text = left;
+            rows.push(row);
         }
-        (rows, total)
+        if total > MAX_ROWS {
+            limits.push(
+                "row-cap",
+                format!("table {name}: rows past the first {MAX_ROWS} of {total} not read"),
+            );
+        }
+        rows
     }
 }
 
@@ -225,7 +258,7 @@ fn string_pool(pool: &[u8], data: &[u8]) -> Option<(Vec<String>, bool)> {
             .get(offset..offset.saturating_add(len))
             .unwrap_or_default();
         offset = offset.saturating_add(len);
-        strings.push(decode_ansi(raw.get(..MAX_CELL).unwrap_or(raw), utf8));
+        strings.push(decode_ansi(raw, utf8));
     }
     Some((strings, long_refs))
 }
@@ -317,21 +350,21 @@ fn split_file_name(name: &str) -> (&str, &str) {
 }
 
 /// A table read whole: column names and decoded rows.
-struct TableData {
-    columns: Vec<String>,
-    rows: Vec<Vec<Cell>>,
+struct TableData<'p> {
+    columns: Vec<&'p str>,
+    rows: Vec<Vec<Cell<'p>>>,
 }
 
-impl TableData {
+impl<'p> TableData<'p> {
     fn col(&self, name: &str) -> Option<usize> {
-        self.columns.iter().position(|c| c == name)
+        self.columns.iter().position(|&c| c == name)
     }
     /// Each row's cells for the named columns, in order; a missing column
     /// reads as null.
     fn select<'a, const N: usize>(
         &'a self,
         names: [&str; N],
-    ) -> impl Iterator<Item = [&'a Cell; N]> + 'a {
+    ) -> impl Iterator<Item = [&'a Cell<'p>; N]> + 'a {
         let idx = names.map(|n| self.col(n));
         self.rows
             .iter()
@@ -345,16 +378,12 @@ pub(super) fn extract<R: Read + Seek>(
     errors: &mut Errors,
 ) {
     // Root-level stream names, raw → demangled. MSI keeps everything at
-    // the root.
-    let raw_names: Vec<String> = comp
+    // the root. Not capped: `cfb` already holds every entry, and tables left
+    // out behind a run of other streams would hide the whole database.
+    let by_name: HashMap<String, String> = comp
         .read_root_storage()
         .filter(cfb::Entry::is_stream)
-        .map(|e| e.name().to_string())
-        .take(super::MAX_STREAMS)
-        .collect();
-    let by_name: HashMap<String, String> = raw_names
-        .iter()
-        .map(|raw| (demangle(raw), format!("/{raw}")))
+        .map(|e| (demangle(e.name()), format!("/{}", e.name())))
         .collect();
     let (Some(pool_path), Some(data_path)) =
         (by_name.get("!_StringPool"), by_name.get("!_StringData"))
@@ -381,18 +410,21 @@ pub(super) fn extract<R: Read + Seek>(
         long_refs,
     };
 
+    let mut text = MAX_TEXT;
+
     // `_Tables`: one string column naming each table.
-    let tables: Vec<String> = by_name
+    let tables: Vec<&str> = by_name
         .get("!_Tables")
         .and_then(|p| read(comp, p, &mut limits))
-        .map(|body| db.rows(&body, &[ColumnKind::Str]).0)
+        .map(|body| db.rows("_Tables", &body, &[ColumnKind::Str], &mut text, &mut limits))
         .unwrap_or_default()
-        .into_iter()
-        .filter_map(|row| row.into_iter().next()?.str().map(str::to_owned))
+        .iter()
+        .filter_map(|row| row.first()?.str())
         .collect();
 
-    // `_Columns`: Table, Number, Name, Type.
-    let mut schema: HashMap<String, Vec<(i64, String, i32)>> = HashMap::new();
+    // `_Columns`: Table, Number, Name, Type. Not row-capped: every table's
+    // schema is in it.
+    let mut schema: HashMap<&str, Vec<(i64, &str, i32)>> = HashMap::new();
     if let Some(body) = by_name
         .get("!_Columns")
         .and_then(|p| read(comp, p, &mut limits))
@@ -403,43 +435,19 @@ pub(super) fn extract<R: Read + Seek>(
             ColumnKind::Str,
             ColumnKind::Int2,
         ];
-        let row_size: usize = kinds.iter().map(|&k| db.width(k)).sum();
-        // `_Columns` itself is not row-capped: every table's schema is in it.
-        let total = body.len() / row_size;
-        let mut col_start = 0usize;
-        let mut cols: Vec<Vec<Cell>> = Vec::new();
-        for kind in kinds {
-            let w = db.width(kind);
-            let column = (0..total)
-                .map(|r| {
-                    let at = col_start + r * w;
-                    let raw = body.get(at..at + w).unwrap_or_default();
-                    let v = raw
-                        .iter()
-                        .enumerate()
-                        .fold(0u32, |acc, (i, &b)| acc | u32::from(b) << (8 * i));
-                    match kind {
-                        ColumnKind::Str => db.string(v),
-                        _ if v == 0 => Cell::Null,
-                        _ => Cell::Int(i64::from(v) - 0x8000),
-                    }
-                })
-                .collect();
-            cols.push(column);
-            col_start += w * total;
-        }
+        let total = db.row_count(&body, &kinds);
         for r in 0..total {
-            let cell = |c: usize| cols.get(c).and_then(|col| col.get(r));
+            let mut row = db.row(&body, &kinds, total, r);
             if let (
                 Some(Cell::Str(table)),
                 Some(Cell::Int(n)),
                 Some(Cell::Str(name)),
                 Some(Cell::Int(ty)),
-            ) = (cell(0), cell(1), cell(2), cell(3))
+            ) = (row.next(), row.next(), row.next(), row.next())
             {
-                let entry = schema.entry(table.clone()).or_default();
+                let entry = schema.entry(table).or_default();
                 if entry.len() < MAX_COLUMNS {
-                    entry.push((*n, name.clone(), i32::try_from(*ty).unwrap_or(0)));
+                    entry.push((n, name, i32::try_from(ty).unwrap_or(0)));
                 }
             }
         }
@@ -448,26 +456,21 @@ pub(super) fn extract<R: Read + Seek>(
         }
     }
 
-    let mut load = |comp: &mut cfb::CompoundFile<R>, name: &str| -> Option<TableData> {
+    let mut load = |comp: &mut cfb::CompoundFile<R>, name: &str| -> Option<TableData<'_>> {
         let cols = schema.get(name)?;
         let body = read(comp, by_name.get(&format!("!{name}"))?, &mut limits)?;
         let kinds: Vec<ColumnKind> = cols.iter().map(|c| ColumnKind::from_type(c.2)).collect();
-        let (rows, total) = db.rows(&body, &kinds);
-        if total > rows.len() {
-            limits.push(
-                "row-cap",
-                format!("table {name}: rows past the first {MAX_ROWS} of {total} not read"),
-            );
-        }
         Some(TableData {
-            columns: cols.iter().map(|c| c.1.clone()).collect(),
-            rows,
+            columns: cols.iter().map(|c| c.1).collect(),
+            rows: db.rows(name, &body, &kinds, &mut text, &mut limits),
         })
     };
 
+    // In order of what they say about the package: a table padded to spend
+    // the text budget must not cost the actions it runs.
+    let custom = load(comp, "CustomAction");
     let files = load(comp, "File");
     let binaries = load(comp, "Binary");
-    let custom = load(comp, "CustomAction");
     let properties = load(comp, "Property");
     let sequence = load(comp, "InstallExecuteSequence");
     let registry = load(comp, "Registry");
@@ -512,6 +515,7 @@ pub(super) fn extract<R: Read + Seek>(
 
     if let Some(custom) = &custom {
         let mut out = Vec::new();
+        let mut unnamed = 0usize;
         for row in custom.select(["Action", "Type", "Source", "Target"]) {
             let Some(action) = row[0].str() else { continue };
             let ty = row[1].int().unwrap_or(0);
@@ -529,14 +533,26 @@ pub(super) fn extract<R: Read + Seek>(
                     1 | 2 | 5 | 6 => binary_names.contains(&source).then_some(source),
                     _ => None,
                 };
+                // Many actions may run one long-named file.
                 if let Some(name) = name {
-                    obj.insert("source_name".into(), json!(name));
+                    if let Some(left) = text.checked_sub(name.len()) {
+                        text = left;
+                        obj.insert("source_name".into(), json!(name));
+                    } else {
+                        unnamed += 1;
+                    }
                 }
             }
             if let Some(target) = row[3].str() {
                 obj.insert("target".into(), json!(target));
             }
             out.push(JsonValue::Object(obj));
+        }
+        if unnamed > 0 {
+            limits.push(
+                "text-cap",
+                format!("source_name left out of {unnamed} custom action(s)"),
+            );
         }
         if !out.is_empty() {
             values.insert_key(value_key!("msi.custom_actions"), JsonValue::Array(out));
@@ -611,7 +627,16 @@ pub(super) fn extract<R: Read + Seek>(
         .cloned()
         .collect();
     streams.sort();
-    streams.truncate(MAX_STREAMS);
+    if streams.len() > MAX_STREAMS {
+        limits.push(
+            "stream-list-cap",
+            format!(
+                "streams past the first {MAX_STREAMS} of {} not listed",
+                streams.len()
+            ),
+        );
+        streams.truncate(MAX_STREAMS);
+    }
     if !streams.is_empty() {
         values.insert_key(value_key!("msi.streams"), json!(streams));
     }

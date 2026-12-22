@@ -20,7 +20,7 @@ use super::{
     file_type::Strength,
     go_module, shebang,
     sniff::Sniff,
-    text::{UTF8_BOM, head_is_text, strip_utf8_bom},
+    text::{UTF8_BOM, contains, head_is_text, strip_utf8_bom},
     torch,
 };
 use crate::bytes;
@@ -104,6 +104,20 @@ impl Probe<'_, '_> {
             .claim()
             .is_some_and(|c| c.file_type.strength() == Strength::Language)
     }
+
+    /// Whether the name claims a format whose reader tolerates foreign bytes
+    /// in front. PHP prints them, `cmd.exe` reports them and carries on, an
+    /// HTML engine skips them, and a ZIP reader starts from the end of the
+    /// file. A signature that means "opaque data" must not settle such a file:
+    /// a few bytes in front of a payload would hide it from its analyzer.
+    fn named_payload(&self) -> bool {
+        self.sniff.claim().is_some_and(|c| {
+            !matches!(
+                c.file_type.strength(),
+                Strength::Weak | Strength::MagicDefined
+            )
+        })
+    }
 }
 
 /// The content rules in the order they are tried; the first that claims the
@@ -128,6 +142,9 @@ const RULES: &[fn(&Probe<'_, '_>) -> Option<Found>] = &[
     udif_dmg,
     vhd_image,
     vhdx_image,
+    leveldb_log,
+    go_object,
+    yara_x_rules,
     iso_image,
     certificate_signature,
     cms_property_list,
@@ -284,7 +301,56 @@ fn vhd_image(p: &Probe<'_, '_>) -> Option<Found> {
 /// whose raw bytes (resident NTFS records, shortcut bodies) remain scannable.
 /// <https://learn.microsoft.com/openspecs/windows_protocols/ms-vhdx>
 fn vhdx_image(p: &Probe<'_, '_>) -> Option<Found> {
-    (p.data.starts_with(b"vhdxfile") && p.data.get(0x10000..0x10004) == Some(b"head"))
+    (!p.named_payload()
+        && p.data.starts_with(b"vhdxfile")
+        && p.data.get(0x10000..0x10004) == Some(b"head"))
+    .then_some((FileType::Data, DetectionSource::Magic))
+}
+
+/// A LevelDB write-ahead log or manifest: opaque records that applications
+/// store under a `.log` name. The format has no signature, so the first
+/// record's masked CRC-32C has to match its type byte and payload.
+/// <https://github.com/google/leveldb/blob/main/doc/log_format.md>
+fn leveldb_log(p: &Probe<'_, '_>) -> Option<Found> {
+    const BLOCK: usize = 32 * 1024;
+    const HEADER: usize = 7;
+    const MASK_DELTA: u32 = 0xa282_ead8;
+    // A log opens with a whole record or the first fragment of one.
+    if !matches!(p.data.get(6), Some(1 | 2)) || p.named_payload() {
+        return None;
+    }
+    let stored = bytes::u32_le(p.data, 0)?;
+    let end = HEADER + usize::from(bytes::u16_le(p.data, 4)?);
+    if end == HEADER || end > BLOCK {
+        return None;
+    }
+    let crc = !p.data.get(6..end)?.iter().fold(!0u32, |crc, &byte| {
+        (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+            (crc >> 1) ^ (0x82f6_3b78 & (crc & 1).wrapping_neg())
+        })
+    });
+    (stored == crc.rotate_right(15).wrapping_add(MASK_DELTA))
+        .then_some((FileType::Data, DetectionSource::Magic))
+}
+
+/// A compiled Go object or its export data, the members of a Go package
+/// archive. Both open with a readable toolchain line (`go object darwin arm64
+/// go1.27 ...`), so without this the machine code behind it reads as text.
+fn go_object(p: &Probe<'_, '_>) -> Option<Found> {
+    const HEADER_WINDOW: usize = 4096;
+    if !p.data.starts_with(b"go object ") || p.named_payload() {
+        return None;
+    }
+    let head = p.data.get(..HEADER_WINDOW).unwrap_or(p.data);
+    (contains(head, b"\n!\n\0go1") || contains(head, b"\n$$B\n"))
+        .then_some((FileType::Data, DetectionSource::Magic))
+}
+
+/// Rules compiled by YARA-X. The file holds the byte patterns of whatever
+/// the rules hunt for, which otherwise reads as shellcode.
+/// <https://github.com/VirusTotal/yara-x/blob/main/lib/src/compiler/rules.rs>
+fn yara_x_rules(p: &Probe<'_, '_>) -> Option<Found> {
+    (p.data.starts_with(b"YARA-X\0\0") && !p.named_payload())
         .then_some((FileType::Data, DetectionSource::Magic))
 }
 

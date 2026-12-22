@@ -144,13 +144,11 @@ impl Builder<'_> {
         for &branch in branches {
             let mut local = Bindings::under(bindings);
             values.push(self.eval(branch, &mut local, returns, depth + 1));
-            // A name neither this branch nor an earlier one changed
-            // resolves to the bindings before the branches in `local` and
-            // `merged` alike, so only changed names can need a merge.
-            // Sorted, so value ids are stable.
-            let names: BTreeSet<&String> = local.names().chain(merged.keys()).collect();
+            // Only a name this branch changed can need a merge: what an
+            // earlier branch left in `merged` already holds the value from
+            // before the branches. In name order, so value ids are stable.
             let mut changes = Vec::new();
-            for name in names {
+            for name in local.names() {
                 let Some(id) = local.get(name) else {
                     continue;
                 };

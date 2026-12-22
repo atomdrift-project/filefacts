@@ -5,7 +5,7 @@
 //! already tells consumers which structured format they're looking at — but
 //! beside, never over, what filefacts itself writes: see [`merge_document`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde_json::{Map, Value as JsonValue};
 
@@ -302,6 +302,7 @@ fn melange_owners(json: &mut JsonValue) -> Option<MelangeOwners> {
     root.get("package")?.get("name")?.as_str()?;
     let pipeline = root.get("pipeline")?.as_array()?;
     let mut checkout = Vec::new();
+    let mut seen = HashSet::new();
     for step in pipeline {
         let source = match step.get("uses").and_then(JsonValue::as_str) {
             Some("git-checkout") => "repository",
@@ -313,7 +314,7 @@ fn melange_owners(json: &mut JsonValue) -> Option<MelangeOwners> {
             .and_then(|with| with.get(source))
             .and_then(JsonValue::as_str)
             .and_then(super::pkgmeta::github_owner)
-            && !checkout.contains(&owner)
+            && seen.insert(owner.clone())
         {
             checkout.push(owner);
         }
