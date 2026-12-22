@@ -53,6 +53,13 @@ fn diagram(start: &str) -> Vec<u8> {
     data
 }
 
+/// Base64 in pieces, each padded by itself, as Illustrator writes it.
+fn padded_pieces(data: &[u8]) -> String {
+    data.chunks(1000)
+        .map(|piece| STANDARD.encode(piece))
+        .collect()
+}
+
 /// PlantUML's alphabet runs digits, capitals, lower case.
 fn plantuml(source: &[u8]) -> String {
     const STANDARD_ORDER: &[u8] =
@@ -190,6 +197,11 @@ fn names_an_encoded_executable() {
     pe.extend_from_slice(b"PE\0\0");
     let found = blocks(&svg(&format!("<title>{}</title>", with_magic(&pe, 2000))));
     assert_eq!(found[0]["content_kind"], "pe");
+    // Padding pieces one by one does not hide it.
+    pe.extend(noise(2000));
+    let pieces: String = pe.chunks(100).map(|piece| STANDARD.encode(piece)).collect();
+    let found = blocks(&svg(&format!("<title>{pieces}</title>")));
+    assert_eq!(found[0]["content_kind"], "pe");
     // An image MIME type does not account for an executable.
     let uri = format!(
         "<image href=\"data:image/png;base64,{}\"/>",
@@ -213,6 +225,13 @@ fn recognizes_what_editors_store() {
             format!(
                 "<i:aipgf i:pgfEncoding=\"zstd/base64\"><![CDATA[{}]]></i:aipgf>",
                 wrap(&postscript(zstd), 700, "]]><![CDATA[")
+            ),
+        ),
+        (
+            "illustrator",
+            format!(
+                "<i:aipgf><![CDATA[{}]]></i:aipgf>",
+                padded_pieces(&STANDARD.decode(postscript(zstd)).unwrap())
             ),
         ),
         (

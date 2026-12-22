@@ -311,8 +311,7 @@ impl<'a> Scanner<'a> {
                 HEAD
             };
             let room = head.saturating_sub(run.head.len());
-            run.head
-                .extend(token.iter().filter(|&&b| b != b'=').take(room));
+            run.head.extend(token.iter().take(room));
             at += len;
         }
         if place != STRING
@@ -447,19 +446,32 @@ fn decode_head(head: &[u8], encoding: &str) -> Vec<u8> {
             .as_chunks::<2>()
             .0
             .iter()
-            .filter_map(|&[high, low]| Some(digit(high)? << 4 | digit(low)?))
+            .map_while(|&[high, low]| Some(digit(high)? << 4 | digit(low)?))
             .collect();
     }
-    let standard: Vec<u8> = head
-        .iter()
-        .map(|b| match b {
-            b'-' => b'+',
-            b'_' => b'/',
-            other => *other,
-        })
-        .collect();
-    let whole = standard.get(..standard.len() & !3).unwrap_or_default();
-    STANDARD_NO_PAD.decode(whole).unwrap_or_default()
+    let mut standard = head.to_vec();
+    for b in &mut standard {
+        match b {
+            b'-' => *b = b'+',
+            b'_' => *b = b'/',
+            _ => {}
+        }
+    }
+    // Illustrator writes pieces that are padded one by one, so padding ends a
+    // piece, not the data. The last piece may be cut short: keep whole groups.
+    let mut out = Vec::with_capacity(standard.len() / 4 * 3);
+    let mut pieces = standard.split(|&b| b == b'=').peekable();
+    while let Some(piece) = pieces.next() {
+        let whole = if pieces.peek().is_some() {
+            piece
+        } else {
+            piece.get(..piece.len() & !3).unwrap_or_default()
+        };
+        if STANDARD_NO_PAD.decode_vec(whole, &mut out).is_err() {
+            break;
+        }
+    }
+    out
 }
 
 /// Name decoded data by its first bytes, then by any payload within them.
