@@ -517,7 +517,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "filefacts"
-version = "3.4.1"
+version = "3.5.0"
 dependencies = [
  "aes",
  "aho-corasick",

@@ -3,10 +3,17 @@
 All notable changes to filefacts. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 The output schema is versioned separately by `filefacts::SCHEMA_VERSION`; a bump is noted with its new value.
 
-## 3.4.1 (2026-12-20)
+## 3.5.0 (2026-12-21)
+
+### Features
+
+- Crontabs now yield each job's command via `embedded_sources`, stripping schedules and usernames so scripts cannot hide there.
+- Systemd `Exec*` directives and desktop entry commands now surface as embedded scripts, honouring continuations and empty resets.
+- Inline invocations like `python3 -c` in systemd and desktop entries now unwrap to their real language, not shell.
 
 ### Fixes
 
+- Single-line shell pipelines with spaced separators or `/dev/null` redirections no longer slip past content detection.
 - HTML `<iframe>` and frame sources are now reported as references, not just script sources.
 - Scripts injected through a helper, by element or by XHR, are now traced to the URL each caller passes.
 - Script and frame URLs containing HTML character references are now decoded, not skipped.
