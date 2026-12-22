@@ -453,6 +453,11 @@ impl<'a> ParsedFile<'a> {
         let page =
             matches!(file_type, FileType::Html | FileType::Svg).then_some((self.bytes, file_type));
         let pickle_bytes = (file_type == FileType::Pickle).then_some(self.bytes);
+        let command_host = matches!(
+            file_type,
+            FileType::Shell | FileType::SystemdService | FileType::DesktopEntry
+        )
+        .then_some((self.bytes, file_type));
         embedded_sources::github_actions(actions)
             .chain(embedded_sources::ci_yaml(yaml))
             .chain(embedded_sources::msbuild_xml(xml))
@@ -476,6 +481,22 @@ impl<'a> ParsedFile<'a> {
                         pickle_bytes
                             .map(formats::pickle::embedded_sources)
                             .unwrap_or_default()
+                    })
+                    .unwrap_or_default()
+                })
+                .flatten(),
+            )
+            .chain(
+                std::iter::once_with(move || {
+                    guarded("embedded_sources", || match command_host {
+                        Some((b, FileType::Shell)) => embedded_sources::command_hosts::crontab(b),
+                        Some((b, FileType::SystemdService)) => {
+                            embedded_sources::command_hosts::systemd(b)
+                        }
+                        Some((b, FileType::DesktopEntry)) => {
+                            embedded_sources::command_hosts::desktop_entry(b)
+                        }
+                        _ => Vec::new(),
                     })
                     .unwrap_or_default()
                 })

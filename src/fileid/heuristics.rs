@@ -161,15 +161,20 @@ const PATTERNS: &[(&[u8], Lang, u8)] = &[
     (b" && chmod ", Lang::Shell, 5),
     (b"&&chmod ", Lang::Shell, 5),
     (b";chmod ", Lang::Shell, 5),
+    (b"; chmod ", Lang::Shell, 5),
     (b"&&curl ", Lang::Shell, 5),
     (b"||curl ", Lang::Shell, 5),
     (b"|| curl ", Lang::Shell, 5),
     (b";curl ", Lang::Shell, 5),
+    (b"; curl ", Lang::Shell, 5),
+    (b"|curl ", Lang::Shell, 5),
+    (b"| curl ", Lang::Shell, 5),
     (b" && wget ", Lang::Shell, 5),
     (b"&&wget ", Lang::Shell, 5),
     (b"||wget ", Lang::Shell, 5),
     (b"|| wget ", Lang::Shell, 5),
     (b";wget ", Lang::Shell, 5),
+    (b"; wget ", Lang::Shell, 5),
     (b"||busybox ", Lang::Shell, 5),
     (b"|| busybox ", Lang::Shell, 5),
     (b"busybox wget ", Lang::Shell, 5),
@@ -180,9 +185,12 @@ const PATTERNS: &[(&[u8], Lang, u8)] = &[
     (b"curl -sk http", Lang::Shell, 10),
     (b"wget -qO- http", Lang::Shell, 10),
     (b"curl -fsSL ", Lang::Shell, 5),
+    (b"curl -fsS ", Lang::Shell, 5),
     (b"curl -sSL ", Lang::Shell, 5),
     (b"curl -sk ", Lang::Shell, 5),
     (b"curl -s ", Lang::Shell, 5),
+    (b">/dev/null 2>&1", Lang::Shell, 5),
+    (b"2>/dev/null || ", Lang::Shell, 5),
     (b"fetch -qo ", Lang::Shell, 5),
     (b"fetch -o ", Lang::Shell, 5),
     (b"|base64 -d", Lang::Shell, 5),
@@ -1157,7 +1165,7 @@ pub(super) fn scored_type(sniff: &Sniff<'_>) -> Option<FileType> {
 /// `KEY=VALUE` cron environment assignments, and at least one 5-field or
 /// `@macro` cron schedule line). Every cron entry executes through `/bin/sh`,
 /// so standalone crontabs classify as [`FileType::Shell`].
-fn looks_like_crontab(head: &[u8]) -> bool {
+pub(crate) fn looks_like_crontab(head: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(head) else {
         return false;
     };
@@ -1179,7 +1187,7 @@ fn looks_like_crontab(head: &[u8]) -> bool {
     jobs > 0
 }
 
-fn is_crontab_env_line(line: &str) -> bool {
+pub(crate) fn is_crontab_env_line(line: &str) -> bool {
     let Some((lhs, _)) = line.split_once('=') else {
         return false;
     };
@@ -1232,7 +1240,7 @@ fn is_crontab_schedule_line(line: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b','))
 }
 
-fn is_cron_field(field: &str) -> bool {
+pub(crate) fn is_cron_field(field: &str) -> bool {
     let bytes = field.as_bytes();
     let Some(&first) = bytes.first() else {
         return false;

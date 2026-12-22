@@ -49,7 +49,7 @@ mod ext;
 mod file_type;
 mod go_module;
 pub(crate) mod headerless_pe;
-mod heuristics;
+pub(crate) mod heuristics;
 pub(crate) mod image4_trustcache;
 mod magic;
 use magic::is_program;

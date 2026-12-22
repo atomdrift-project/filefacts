@@ -3,6 +3,7 @@ use crate::{FileType, Values};
 use serde_json::Value;
 use std::borrow::Cow;
 
+pub(crate) mod command_hosts;
 pub(crate) mod html;
 
 /// A script explicitly declared by a container format.

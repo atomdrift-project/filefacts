@@ -339,7 +339,7 @@ fn collect_systemd_logical_lines(text: &str) -> Vec<String> {
     lines
 }
 
-pub(super) fn normalize_systemd_key(raw: &str) -> String {
+pub(crate) fn normalize_systemd_key(raw: &str) -> String {
     let chars: Vec<char> = raw.chars().collect();
     let mut out = String::new();
 
@@ -479,7 +479,7 @@ fn clear_systemd_key(section_obj: &mut serde_json::Map<String, Value>, key: &str
     }
 }
 
-fn split_systemd_items(input: &str) -> Vec<String> {
+pub(crate) fn split_systemd_items(input: &str) -> Vec<String> {
     let mut items = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;

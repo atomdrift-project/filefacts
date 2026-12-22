@@ -116,7 +116,7 @@ pub(crate) mod source;
 mod source_meta;
 mod structured;
 mod symbol_hashes;
-mod systemd;
+pub(crate) mod systemd;
 mod tar;
 #[cfg(test)]
 mod testutil;
