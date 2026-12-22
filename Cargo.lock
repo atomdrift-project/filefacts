@@ -167,9 +167,9 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "cipher"
-version = "0.5.2"
+version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
+checksum = "45b4c992923b8e9b6bbf40cbc26a6e531c07c128d8baf2ec9ff67fddbfaf88b5"
 dependencies = [
  "crypto-common",
  "inout",
@@ -1584,7 +1584,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "stng"
 version = "3.2.1"
-source = "git+https://github.com/atomdrift-project/stng.git#0602065a10d4afc50e2fc824d2b5b8187147da15"
+source = "git+https://github.com/atomdrift-project/stng.git#c1b2fb0a3530071803159898c78e4027643bf08d"
 dependencies = [
  "aho-corasick",
  "base64",
