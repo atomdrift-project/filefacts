@@ -383,3 +383,20 @@ tree-sitter-bash = { git = "https://github.com/tstromberg/tree-sitter-bash" }
 # `false` still permits local Thin LTO in optimized crates.
 lto = "off"
 debug = "line-tables-only"
+
+# Dependency settings match cleave, filefacts, stng and scan, so sccache can
+# reuse one repo's compiled dependencies in the others. Change them together.
+[profile.dev.package."*"]
+opt-level = 1
+[profile.dev.package.regex]
+opt-level = 3
+[profile.dev.package.regex-automata]
+opt-level = 3
+[profile.dev.package.regex-syntax]
+opt-level = 3
+[profile.dev.package.aho-corasick]
+opt-level = 3
+[profile.dev.package.serde-saphyr]
+opt-level = 3
+[profile.dev.package.tree-sitter]
+opt-level = 3
