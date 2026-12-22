@@ -377,6 +377,23 @@ mod trust_tests {
         sig
     }
 
+    /// Apple's code-signing CA was reissued under one name. Binaries signed
+    /// under the 2011 certificate are as much Apple's as those under the 2017
+    /// one, and a same-named CA with another thumbprint is neither.
+    #[test]
+    fn both_apple_code_signing_cas_are_platform() {
+        let mut sig = apple_platform(true, Some("apple"));
+        // The chain over MRT 92 and LLDB's debugserver.
+        sig["chain_sha256"] = json!([
+            "d84db96af8c2e60ac4c851a21ec460f6f84e0235beb17d24a78712b9b021ed57",
+            "5bdab1288fc16892fef50c658db54f1e2e19cf8f71cc55f77de2b95e051e2562",
+            APPLE_SYSTEM_CHAIN[2],
+        ]);
+        assert_eq!(macho_trust(0, Some(sig.clone())), Trust::Platform);
+        sig["chain_sha256"][1] = json!("22");
+        assert_eq!(macho_trust(0, Some(sig)), Trust::CaSigned);
+    }
+
     /// A certificate names its issuer, and anyone minting one chooses that
     /// name. Only a verified link to an issuer's key (`chain_sha256` past the
     /// leaf) makes a signature CA-signed; a leaf naming a CA that never

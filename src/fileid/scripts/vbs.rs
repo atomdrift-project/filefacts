@@ -440,6 +440,15 @@ fn vbs_set(rest: &[u8]) -> Grade {
         return Grade::None;
     };
     let rhs = rhs.trim_ascii();
+    // `set name=pkg.fmri value=pkg://...`: a Solaris package manifest's
+    // attributes. An object expression assigns nothing outside its arguments.
+    let head = rhs
+        .split(|b| matches!(b, b'(' | b'"'))
+        .next()
+        .unwrap_or_default();
+    if vbs_object_expr(rhs) && contains(head, b"=") {
+        return Grade::None;
+    }
     if vbs_object_expr(rhs) {
         Grade::Strong
     } else if spaced && !rhs.starts_with(b"=") && !contains(rhs, b"%") {

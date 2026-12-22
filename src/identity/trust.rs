@@ -100,8 +100,15 @@ pub(super) fn signer_struct(ci: CertInfo, source: &str) -> Signer {
 /// developer CAs, whose leaves carry the organization an account holder
 /// registered, and the Mac App Store CA, whose `Apple Inc.` leaf re-signs
 /// every third-party store app; neither makes a signature Apple's own.
-pub(super) const APPLE_CODE_SIGNING_CAS: &[&str] =
-    &["76843e4c6e3acb216134a57ba8aff512e394672b3966b996da80f009ee7b4645"];
+///
+/// The CA has been reissued under the same name. Expiry does not retire the
+/// older one: macOS still ships, and accepts, binaries signed under it.
+pub(super) const APPLE_CODE_SIGNING_CAS: &[&str] = &[
+    // Issued 2017, valid to 2030.
+    "76843e4c6e3acb216134a57ba8aff512e394672b3966b996da80f009ee7b4645",
+    // Issued 2011, expired 2026-10-24: MRT 92, LLDB's debugserver.
+    "5bdab1288fc16892fef50c658db54f1e2e19cf8f71cc55f77de2b95e051e2562",
+];
 
 /// Apple's EKU for signing installer packages (`productsign`), the purpose
 /// of a `Developer ID Installer` leaf. Only Apple's root issues it, so it

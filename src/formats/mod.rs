@@ -55,6 +55,7 @@ mod dotnet_bundle;
 mod elf;
 pub(crate) mod embedded;
 mod embedded_php;
+mod encoded;
 mod font;
 mod gem;
 mod generic;
@@ -523,6 +524,7 @@ pub(crate) fn extract(
             Ok(())
         }
         FileType::Json => {
+            encoded::extract_strings(bytes, ctx.values, ctx.metrics);
             structured::extract_generic_json(bytes, ctx.values, ctx.metrics, ctx.errors)
                 .map(|()| cpan_meta::dependency_imports(bytes, ctx.values, ctx.symbols))
         }
@@ -653,6 +655,7 @@ pub(crate) fn extract(
         // added here.
         FileType::Svg => {
             carrier::emit(bytes, &containers::svg(bytes), ctx.values, ctx.metrics);
+            encoded::extract_markup(bytes, ctx.values, ctx.metrics);
             Ok(())
         }
         FileType::Png => {

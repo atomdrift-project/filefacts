@@ -57,12 +57,23 @@ pub(super) fn extract(
     // forwarding to `libdyld`) have no address of their own; they carry
     // their target in `forward_to` as `<library stem>.<symbol>`, the shape
     // PE forwards take.
-    let base = macho.map(|macho| {
+    //
+    // A relocatable object has no `__TEXT` segment: its one unnamed segment
+    // holds every section, some way past the headers, so its exports are
+    // offset by where that segment starts in the file.
+    let origin = macho.map(|macho| {
+        if macho.header.filetype == mach::header::MH_OBJECT {
+            return macho
+                .segments
+                .iter()
+                .next()
+                .map_or((0, 0), |segment| (segment.vmaddr, segment.fileoff));
+        }
         macho
             .segments
             .iter()
             .find(|segment| segment.name().is_ok_and(|name| name == "__TEXT"))
-            .map_or(0, |segment| segment.vmaddr)
+            .map_or((0, 0), |segment| (segment.vmaddr, 0))
     });
     for exp in layout.exports() {
         symbols_out.push(crate::Symbol::Export {
@@ -74,8 +85,10 @@ pub(super) fn extract(
             // A re-export has no address of its own.
             offset: exp
                 .addr
-                .zip(base)
-                .and_then(|(addr, base)| addr.checked_sub(base)),
+                .zip(origin)
+                .and_then(|(addr, (vmaddr, fileoff))| {
+                    addr.checked_sub(vmaddr)?.checked_add(fileoff)
+                }),
             ordinal: None,
             forward_to: exp.forward.as_deref().map(|forward| {
                 reexport_target(macho.map_or(&[][..], |macho| &macho.libs), forward)

@@ -334,6 +334,7 @@ pub(crate) const VALUE_CATALOG: &[&str] = &[
     "elf.version",
     "elf.x86_isa_level",
     "embedded.sources",
+    "encoded.blocks",
     "file.basename",
     "file.stem",
     "font.content_kind",
