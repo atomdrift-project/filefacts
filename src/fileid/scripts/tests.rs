@@ -263,7 +263,8 @@ f.CreateTextFile(\"x.htm\").WriteLine \"<html><body>hi</body></html>\"\r\nWScrip
 /// A Solaris package manifest sets attributes, not objects.
 #[test]
 fn package_manifest_is_not_a_script() {
-    let manifest = b"set name=pkg.fmri value=pkg://solaris/diagnostic/tshark@1.10.7,5.11:20140623T013032Z\n\
+    let manifest =
+        b"set name=pkg.fmri value=pkg://solaris/diagnostic/tshark@1.10.7,5.11:20140623T013032Z\n\
 set name=com.oracle.info.name value=wireshark\nset name=variant.arch value=i386 value=sparc\n\
 set name=pkg.summary value=\"Command-line network protocol analyzer\"\n\
 depend fmri=pkg:/library/zlib@1.2.3 type=require\n";

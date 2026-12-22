@@ -84,7 +84,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 [[package]]
 name = "binform"
 version = "1.0.0"
-source = "git+https://github.com/atomdrift-project/binform.git#41a2b7632f046e0f7744c7b75a671dde344a707c"
+source = "git+https://github.com/atomdrift-project/binform.git#ad8781151101283ad22cc3ebcf7001ae386dcfe9"
 dependencies = [
  "gimli 0.32.3",
  "iced-x86",
@@ -1584,7 +1584,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "stng"
 version = "3.2.1"
-source = "git+https://github.com/atomdrift-project/stng.git#d98df3b1f87e776f6d8c377ab200ae1be9553a1e"
+source = "git+https://github.com/atomdrift-project/stng.git#e993e6e44b642d97e30ebbae08997c4efee999b7"
 dependencies = [
  "aho-corasick",
  "base64",

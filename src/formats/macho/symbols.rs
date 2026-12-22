@@ -83,12 +83,9 @@ pub(super) fn extract(
             // `_OBJC_CLASS_$_…` exports intact.
             name: strip_darwin_symbol_variant(&exp.name).to_string(),
             // A re-export has no address of its own.
-            offset: exp
-                .addr
-                .zip(origin)
-                .and_then(|(addr, (vmaddr, fileoff))| {
-                    addr.checked_sub(vmaddr)?.checked_add(fileoff)
-                }),
+            offset: exp.addr.zip(origin).and_then(|(addr, (vmaddr, fileoff))| {
+                addr.checked_sub(vmaddr)?.checked_add(fileoff)
+            }),
             ordinal: None,
             forward_to: exp.forward.as_deref().map(|forward| {
                 reexport_target(macho.map_or(&[][..], |macho| &macho.libs), forward)
