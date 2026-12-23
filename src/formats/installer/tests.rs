@@ -280,3 +280,41 @@ fn pyinstaller_cookie_is_found_without_its_magic() {
     let (data, _) = cookie(100 + 60 + 87);
     assert_eq!(detect_python_bundle(&data, &[]), None);
 }
+
+#[test]
+fn the_last_unmarked_pyinstaller_cookie_is_the_one_reported() {
+    let cookie = |data: &mut Vec<u8>| {
+        let at = data.len();
+        data.extend_from_slice(b"XYZ\x01\x02\x03\x04\x05");
+        for field in [100 + 60 + 88, 100, 60, 312_u32] {
+            data.extend_from_slice(&field.to_be_bytes());
+        }
+        data.extend_from_slice(b"libpython3.12.so.1.0");
+        data.resize(at + 88, 0);
+        at
+    };
+    let mut data = b"\x7fELF".to_vec();
+    data.resize(256, 0);
+    let first = cookie(&mut data);
+    data.resize(data.len() + 300, 0);
+    let last = cookie(&mut data);
+    assert!(first < last);
+    assert_eq!(
+        detect_python_bundle(&data, &[]),
+        Some(("pyinstaller", Some(last)))
+    );
+    // A name with no `lib` before it is read where `python` starts.
+    let mut data = b"\x7fELF".to_vec();
+    data.resize(256, 0);
+    let at = data.len();
+    data.extend_from_slice(b"XYZ\x01\x02\x03\x04\x05");
+    for field in [100 + 60 + 88, 100, 60, 312_u32] {
+        data.extend_from_slice(&field.to_be_bytes());
+    }
+    data.extend_from_slice(b"python312.dll");
+    data.resize(at + 88, 0);
+    assert_eq!(
+        detect_python_bundle(&data, &[]),
+        Some(("pyinstaller", Some(at)))
+    );
+}

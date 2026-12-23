@@ -1668,3 +1668,52 @@ fn section_dynsym_names_spend_a_shared_budget() {
     assert!(budget.refused());
     assert!(offsets.len() < 4, "{}", offsets.len());
 }
+
+/// A large binary's strings, structure and functions are read side by side,
+/// a small one's in turn, and both ways give the same views: a file padded
+/// past the size where the three are read at once reads as it did before,
+/// for a binary whose functions come from recovery and one that reaches its
+/// syscalls through a wrapper. The metrics that measure the file as a whole
+/// (its size, its entropy) are the generic pass's, not this extractor's.
+#[test]
+fn a_large_binary_read_side_by_side_gives_the_same_views() {
+    for fixture in ["test.elf", "elf-syscall-wrapper-static.elf"] {
+        let small = read_fixture(fixture);
+        assert!(small.len() < SIDE_BY_SIDE_MIN_BYTES);
+        let mut large = small.clone();
+        large.resize(SIDE_BY_SIDE_MIN_BYTES, 0);
+        let (mut in_turn, mut at_once) = (
+            crate::formats::Sinks::default(),
+            crate::formats::Sinks::default(),
+        );
+        extract(&small, in_turn.ctx());
+        extract(&large, at_once.ctx());
+        assert!(!in_turn.symbols.is_empty() && !in_turn.sections.is_empty());
+        assert_eq!(at_once.symbols, in_turn.symbols, "{fixture}");
+        assert_eq!(at_once.sections, in_turn.sections, "{fixture}");
+        assert_eq!(
+            at_once.values.as_json(),
+            in_turn.values.as_json(),
+            "{fixture}"
+        );
+        // A file past stng's XOR scan size gets no XOR-decoded strings,
+        // read in turn or at once: every other string is the same.
+        let text = |sinks: &crate::formats::Sinks| -> Vec<serde_json::Value> {
+            serde_json::to_value(&sinks.strings).unwrap()["text"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|string| string["method"] != "xor_decode")
+                .cloned()
+                .collect()
+        };
+        assert!(!text(&in_turn).is_empty());
+        assert_eq!(text(&at_once), text(&in_turn), "{fixture}");
+        assert_eq!(
+            serde_json::to_value(&at_once.metrics).unwrap(),
+            serde_json::to_value(&in_turn.metrics).unwrap(),
+            "{fixture}"
+        );
+        assert_eq!(at_once.errors.iter().count(), in_turn.errors.iter().count());
+    }
+}

@@ -148,3 +148,38 @@ fn pe_certificate_range_reads_security_directory() {
         Some(0x300..0x420),
     );
 }
+
+/// A large file's entropy pass runs beside its extractor, a small file's
+/// before it, and both record what the pass alone finds: the size, the
+/// whole-file entropy, and the concealed block with its spans.
+#[test]
+fn a_large_files_generic_metrics_are_those_of_the_pass_alone() {
+    let mut bytes = vec![b'a'; super::ENTROPY_BESIDE_MIN_BYTES + 4096];
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    for byte in &mut bytes[8192..8192 + 16 * 1024] {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        *byte = (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
+    }
+    let mut alone = crate::output::Metrics::new();
+    super::generic::extract(&bytes, &mut alone);
+    assert!(alone.get("binary.peak_region_bytes").is_some());
+    for len in [super::ENTROPY_BESIDE_MIN_BYTES - 1, bytes.len()] {
+        let mut sinks = super::Sinks::default();
+        super::extract(
+            crate::FileType::Unknown,
+            &bytes[..len],
+            None,
+            false,
+            sinks.ctx(),
+        )
+        .unwrap();
+        let mut expected = crate::output::Metrics::new();
+        super::generic::extract(&bytes[..len], &mut expected);
+        for (key, fact) in expected.iter_facts() {
+            let found = sinks.metrics.iter_facts().find(|(k, _)| *k == key);
+            assert_eq!(found, Some((key, fact)), "{key} at {len} bytes");
+        }
+    }
+}

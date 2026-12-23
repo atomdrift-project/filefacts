@@ -274,15 +274,50 @@ pub(crate) fn extract(
     archive_text: bool,
     mut ctx: ExtractCtx<'_>,
 ) -> Result<(), Error> {
-    // Every file gets the generic byte-level metrics. Format-specific
-    // extractors layer on top of (and may shadow with more accurate
-    // values) what generic emits. A model file's weights are gigabytes whose
-    // entropy says nothing about the file, so it gets its size alone.
+    // Every file gets the generic byte-level metrics, which no extractor
+    // reads or writes. A model file's weights are gigabytes whose entropy
+    // says nothing about the file, so it gets its size alone.
     if file_type == FileType::Gguf {
         generic::extract_size(bytes, ctx.metrics);
-    } else {
-        generic::extract(bytes, ctx.metrics);
+        return extract_format(file_type, bytes, tree_cache, archive_text, ctx);
     }
+    if bytes.len() < ENTROPY_BESIDE_MIN_BYTES {
+        generic::extract(bytes, ctx.metrics);
+        return extract_format(file_type, bytes, tree_cache, archive_text, ctx);
+    }
+    // A large file's entropy pass runs beside its extractor: a 41 MB
+    // library's was 60 ms its strings, structure and functions waited on.
+    // The pass is one job, never a fan-out this thread would wait on: a
+    // thread waiting on its own jobs takes another file's, and a long one
+    // (a YARA scan) then holds this file's extraction up for its length.
+    let ahead = std::sync::OnceLock::new();
+    let result = rayon::in_place_scope(|scope| {
+        scope.spawn(|_| {
+            // Nothing else sets it.
+            let _ = ahead.set(crate::scan::entropy::windowed(bytes));
+        });
+        extract_format(file_type, bytes, tree_cache, archive_text, ctx.reborrow())
+    });
+    let scan = ahead
+        .into_inner()
+        .unwrap_or_else(|| crate::scan::entropy::windowed(bytes));
+    generic::record(bytes.len(), &scan, ctx.metrics);
+    result
+}
+
+/// The size from which a file's entropy pass runs beside its extractor.
+/// Below it the pass is done before a second thread could take it.
+const ENTROPY_BESIDE_MIN_BYTES: usize = 4 * 1024 * 1024;
+
+/// Run the extractor for `file_type`, then the string scan for a type whose
+/// extractor produced no strings.
+fn extract_format(
+    file_type: FileType,
+    bytes: &[u8],
+    tree_cache: Option<&source::TreeCache<'_>>,
+    archive_text: bool,
+    mut ctx: ExtractCtx<'_>,
+) -> Result<(), Error> {
     if let Some(key) = ctx.xor_pe_key {
         generic::extract_xor_pe(key, ctx.values, ctx.metrics);
     }

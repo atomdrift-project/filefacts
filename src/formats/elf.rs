@@ -9,6 +9,7 @@
 
 mod dwarf;
 mod dynamic;
+mod go;
 mod hashes;
 mod metrics;
 mod notes;
@@ -214,83 +215,73 @@ pub(super) fn extract(bytes: &[u8], ctx: super::ExtractCtx<'_>) {
     if let Err(error) = &read {
         errors_out.record_malformed(crate::Stage::ElfParse, error.clone());
     }
-    // Reuse this parse for string extraction (move into an Object for stng,
-    // then move back out) so the binary isn't parsed a second time.
+    // Reuse this parse for string extraction (an `Object` for stng, borrowed
+    // back for the structure) so the binary isn't parsed a second time.
     let object = goblin::Object::Elf(elf);
-    let shared = Vec::from_iter(layout.map(|binary| stng::Layout::new(0, binary)));
-    extract_binary_strings_from_object(&object, &shared, bytes, strings, XorScan::Yes);
     // Constructed as `Object::Elf` above.
-    let goblin::Object::Elf(elf) = object else {
+    let goblin::Object::Elf(elf) = &object else {
         return;
     };
-    // Every PT_NOTE reader below shares one guarded walk.
-    let segment_notes = notes::drain(elf.iter_note_headers(bytes), &mut bytes.len(), errors_out);
+    let shared = Vec::from_iter(layout.map(|binary| stng::Layout::new(0, binary)));
+    let mut read_strings = || {
+        extract_binary_strings_from_object(&object, &shared, bytes, strings, XorScan::Yes);
+    };
+    let mut read_structure = || {
+        // Every PT_NOTE reader below shares one guarded walk.
+        let segment_notes =
+            notes::drain(elf.iter_note_headers(bytes), &mut bytes.len(), errors_out);
 
-    elf_header(&elf, values);
-    // The recovery parse zeroes these fields in its copy. Report the header's
-    // own values rather than the synthetic ones.
-    if let Some((shoff, shstrndx)) = original_section_table {
-        put_u64(values, value_key!("elf.shoff"), shoff);
-        put_u64(values, value_key!("elf.shstrndx"), shstrndx);
-    }
-    dynamic::names(&elf, bytes.len(), values);
-    sections(layout, bytes, sections_out);
-    *image_end = Some(image_end_of(&elf));
-    symbols::emit(&elf, layout, bytes, values, metrics, symbols_out);
-    notes::build_id(&elf, bytes, &segment_notes, values, metrics, errors_out);
-    if let Some(interp) = elf.interpreter {
-        put_str(values, value_key!("elf.interpreter"), interp);
-    }
-    dynamic::relro(&elf, values);
-    dynamic::needed_versions(&elf, bytes.len(), values, errors_out);
-    dynamic::verdef(&elf, bytes.len(), values, errors_out);
-    dynamic::init_arrays(&elf, bytes, values, metrics);
-    dynamic::dynsym_funcs(&elf, bytes.len(), values);
-    if !section_headers_truncated {
-        metrics::absent_metadata(&elf, values, metrics);
-    }
-    comment(&elf, bytes, values, metrics);
-    gcc_command_line(&elf, bytes, values);
-    dwarf::emit(&elf, bytes, values, metrics, errors_out);
-    dynamic::dt_flags(&elf, values);
-    notes::abi_tag(&segment_notes, values);
-    notes::package(&segment_notes, values);
-    notes::gnu_property(&elf, &segment_notes, values, metrics);
-    metrics::binary_flags(&elf, section_headers_truncated, metrics);
-    metrics::header_and_layout(&elf, &segment_notes, metrics, values);
-    dynamic::tag_metrics(&elf, bytes.len(), metrics);
-    metrics::table_counts(&elf, metrics);
-    dynamic::relocation_kinds(&elf, values);
-    segments(&elf, values);
-    unbacked_load_segments(&elf, bytes.len(), metrics);
-    debuglink(&elf, bytes, values);
-    section_headers(&elf, values);
-    notes::segment_coverage(&elf, bytes, metrics, errors_out);
-    metrics::section_file_anomalies(&elf, bytes, metrics);
-    metrics::member_layout(&elf, bytes.len(), metrics);
-    // Go's pclntab is the exact inventory for a Go binary — the names and
-    // boundaries binform's generic recovery cannot match on Go's code (it
-    // over-extends `.text` into mega-functions) — so it goes in first and
-    // pre-empts binform's function list. binform still runs below for the
-    // syscall sites. A decoy `.gopclntab` cannot pass: the magic is checked.
-    let code = super::go_pclntab::Code::of(
-        elf.section_headers
-            .iter()
-            .filter(|sh| sh.sh_flags & u64::from(goblin::elf::section_header::SHF_EXECINSTR) != 0)
-            .map(|sh| (sh.sh_addr, sh.sh_size)),
-    );
-    let pclntab =
-        read_section(&elf, bytes, ".gopclntab").filter(|table| super::go_pclntab::has_magic(table));
-    let text = section_header(&elf, ".text").map(|sh| sh.sh_addr);
-    if let Some(go) = pclntab
-        .zip(code)
-        .zip(text)
-        .and_then(|((table, code), text)| super::go_pclntab::functions(table, code, text))
-    {
-        for function in go {
+        elf_header(elf, values);
+        // The recovery parse zeroes these fields in its copy. Report the header's
+        // own values rather than the synthetic ones.
+        if let Some((shoff, shstrndx)) = original_section_table {
+            put_u64(values, value_key!("elf.shoff"), shoff);
+            put_u64(values, value_key!("elf.shstrndx"), shstrndx);
+        }
+        dynamic::names(elf, bytes.len(), values);
+        sections(layout, bytes, sections_out);
+        *image_end = Some(image_end_of(elf));
+        symbols::emit(elf, layout, bytes, values, metrics, symbols_out);
+        notes::build_id(elf, bytes, &segment_notes, values, metrics, errors_out);
+        if let Some(interp) = elf.interpreter {
+            put_str(values, value_key!("elf.interpreter"), interp);
+        }
+        dynamic::relro(elf, values);
+        dynamic::needed_versions(elf, bytes.len(), values, errors_out);
+        dynamic::verdef(elf, bytes.len(), values, errors_out);
+        dynamic::init_arrays(elf, bytes, values, metrics);
+        dynamic::dynsym_funcs(elf, bytes.len(), values);
+        if !section_headers_truncated {
+            metrics::absent_metadata(elf, values, metrics);
+        }
+        comment(elf, bytes, values, metrics);
+        gcc_command_line(elf, bytes, values);
+        dwarf::emit(elf, bytes, values, metrics, errors_out);
+        dynamic::dt_flags(elf, values);
+        notes::abi_tag(&segment_notes, values);
+        notes::package(&segment_notes, values);
+        notes::gnu_property(elf, &segment_notes, values, metrics);
+        metrics::binary_flags(elf, section_headers_truncated, metrics);
+        metrics::header_and_layout(elf, &segment_notes, metrics, values);
+        dynamic::tag_metrics(elf, bytes.len(), metrics);
+        metrics::table_counts(elf, metrics);
+        dynamic::relocation_kinds(elf, values);
+        segments(elf, values);
+        unbacked_load_segments(elf, bytes.len(), metrics);
+        debuglink(elf, bytes, values);
+        section_headers(elf, values);
+        notes::segment_coverage(elf, bytes, metrics, errors_out);
+        metrics::section_file_anomalies(elf, bytes, metrics);
+        metrics::member_layout(elf, bytes.len(), metrics);
+        // Go's pclntab is the exact inventory for a Go binary — the names and
+        // boundaries binform's generic recovery cannot match on Go's code (it
+        // over-extends `.text` into mega-functions) — so it goes in first and
+        // pre-empts binform's function list. binform still runs below for the
+        // syscall sites. A decoy `.gopclntab` cannot pass: the magic is checked.
+        for function in go_functions(elf, bytes).unwrap_or_default() {
             symbols_out.push(function);
         }
-    }
+    };
     // binform is the authority for every non-Go inventory: one recovery feeds
     // both the function list (named from the symbol-table seeds it reads, with
     // complexity and a call graph a bare `.symtab` cannot give) and the syscall
@@ -299,9 +290,26 @@ pub(super) fn extract(bytes: &[u8], ctx: super::ExtractCtx<'_>) {
     // firmware member whose code lives in a sibling file (disassembling an
     // unmapped range would invent entries, so recovery runs on present bytes
     // only).
-    if has_present_load_or_code_bytes(&elf, bytes.len())
-        && let Some(native) = crate::functions::recover(layout)
-    {
+    let recoverable = has_present_load_or_code_bytes(elf, bytes.len());
+    let recover = || {
+        recoverable
+            .then(|| crate::functions::recover(layout))
+            .flatten()
+    };
+    // The strings, the structure and the functions are read from the same
+    // bytes and write to views of their own, so a large binary reads all
+    // three at once, as a Mach-O and a PE read two: on a 41 MB Go library the
+    // strings took 0.17 s, the structure 0.09 s and the functions 0.62 s, one
+    // after the other on the one thread the file's analysis waits on. A small
+    // one is done before a second thread could take a part of it.
+    let native = if bytes.len() >= SIDE_BY_SIDE_MIN_BYTES {
+        rayon::join(recover, || rayon::join(read_strings, read_structure)).0
+    } else {
+        read_strings();
+        read_structure();
+        recover()
+    };
+    if let Some(native) = native {
         let indirect = elf
             .dynsyms
             .iter()
@@ -314,20 +322,19 @@ pub(super) fn extract(bytes: &[u8], ctx: super::ExtractCtx<'_>) {
     // Symbol-table names when nothing above produced a function inventory
     // (binform recovered none and there was no pclntab); otherwise only the
     // public `.symtab` aliases the inventory lacks.
-    symbols::static_function_fallback(&elf, bytes.len(), symbols_out);
-    linker_family(&elf, values);
+    symbols::static_function_fallback(elf, bytes.len(), symbols_out);
+    linker_family(elf, values);
     comment_fingerprint(values);
-    hashes::emit(&elf, bytes.len(), values, symbols_out);
+    hashes::emit(elf, bytes.len(), values, symbols_out);
     super::upx::detect(bytes, values);
     let go_sections = super::go_buildinfo::GoSections {
-        buildinfo: go_buildinfo_region(&elf, bytes),
-        buildid_note: read_section(&elf, bytes, ".note.go.buildid"),
-        pclntab: read_section(&elf, bytes, ".gopclntab"),
-        rodata: read_section(&elf, bytes, ".rodata"),
+        buildinfo: go_buildinfo_region(elf, bytes),
+        buildid_note: read_section(elf, bytes, ".note.go.buildid"),
+        pclntab: read_section(elf, bytes, ".gopclntab"),
+        rodata: read_section(elf, bytes, ".rodata"),
     };
     // The pre-1.18 build-info layout stores pointers, not inline strings.
-    let resolve =
-        |va| load_segment_va_to_offset(&elf, va).and_then(|off| usize::try_from(off).ok());
+    let resolve = |va| load_segment_va_to_offset(elf, va).and_then(|off| usize::try_from(off).ok());
     super::go_buildinfo::detect(
         bytes,
         values,
@@ -337,6 +344,10 @@ pub(super) fn extract(bytes: &[u8], ctx: super::ExtractCtx<'_>) {
     );
     super::build_toolchain::from_elf(values, sections_out, bytes);
 }
+
+/// The size from which an ELF file's strings, structure and functions are
+/// read side by side. cleave's boundary for a large native file.
+const SIDE_BY_SIDE_MIN_BYTES: usize = 16 * 1024 * 1024;
 
 /// Where Go's `debug/buildinfo` reads the build-info blob from: the
 /// `.go.buildinfo` section, else the first writable, non-executable `PT_LOAD`
@@ -1204,3 +1215,22 @@ fn section_flags(flags: u64) -> Vec<SectionFlag> {
 
 #[cfg(test)]
 mod tests;
+
+/// Go's own inventory of `elf`'s functions, when its pclntab holds together.
+/// Its text starts where the moduledata says, which is past the `.text`
+/// section's start when C code is linked in first.
+fn go_functions(elf: &Elf<'_>, bytes: &[u8]) -> Option<Vec<crate::output::Symbol>> {
+    let executable = u64::from(goblin::elf::section_header::SHF_EXECINSTR);
+    let code = super::go_pclntab::Code::of(
+        elf.section_headers
+            .iter()
+            .filter(|sh| sh.sh_flags & executable != 0)
+            .map(|sh| (sh.sh_addr, sh.sh_size)),
+    )?;
+    let section = section_header(elf, ".gopclntab")?;
+    let table =
+        section_bytes(section, bytes).filter(|table| super::go_pclntab::has_magic(table))?;
+    let text = go::text(elf, bytes, section.sh_addr, code.start..code.end)
+        .or_else(|| section_header(elf, ".text").map(|sh| sh.sh_addr))?;
+    super::go_pclntab::functions(table, code, text)
+}

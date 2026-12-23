@@ -11,10 +11,14 @@ use crate::value_key;
 
 /// Run the generic byte-level pass. Always succeeds.
 pub(super) fn extract(bytes: &[u8], metrics: &mut Metrics) {
-    // One windowed pass yields both the whole-file entropy and the
-    // concealed-region signals below, so the file is read only once.
-    let scan = entropy::windowed(bytes);
-    metrics.insert(metric!("file.size"), bytes.len() as f64);
+    record(bytes.len(), &entropy::windowed(bytes), metrics);
+}
+
+/// Record a file's size and what one windowed pass over its bytes found:
+/// the whole-file entropy and the concealed-region signals, so the file is
+/// read only once.
+pub(super) fn record(size: usize, scan: &entropy::WindowedEntropy, metrics: &mut Metrics) {
+    metrics.insert(metric!("file.size"), size as f64);
     // Whole-file Shannon entropy: the unqualified default, which the
     // specializations qualify (`binary.code_entropy`, `binary.data_entropy`,
     // `sections.entropy_*`).

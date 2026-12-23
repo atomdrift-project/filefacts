@@ -220,8 +220,9 @@ fn windows_installers(data: &[u8], embedded: &[EmbeddedBinary]) -> Vec<(&'static
 /// outside embedded child images.
 ///
 /// PyInstaller appends its CArchive cookie near the end of the binary, so
-/// scanning backwards (`rfind_iter`) matches PyInstaller's own bootloader and
-/// `unpack::pyinstaller`, ignoring any earlier copy of the magic bytes.
+/// the last one is taken, as PyInstaller's own bootloader and
+/// `unpack::pyinstaller` take it, ignoring any earlier copy of the magic
+/// bytes.
 pub(crate) fn detect_python_bundle(
     data: &[u8],
     embedded: &[EmbeddedBinary],
@@ -259,11 +260,16 @@ fn unmarked_pyinstaller_cookie(data: &[u8], embedded: &[EmbeddedBinary]) -> Opti
             && usize::try_from(package).is_ok_and(|size| size <= at + COOKIE as usize)
             && matches!(version, 20..=39 | 300..=399)
     };
-    memmem::rfind_iter(data, b"ython")
+    // The last cookie, found searching forwards: memmem runs several times
+    // faster that way, and both passes over a 40 MB library were 16 ms of
+    // its extraction searching backwards. Of one name's two readings the
+    // nearer (`python`) is preferred, as it was when it was met first.
+    memmem::find_iter(data, b"ython")
         // The library name starts with `python`, `Python` or `libpython`.
-        .flat_map(|at| [1, 4].map(|before| at.checked_sub(FIELDS + before)))
+        .flat_map(|at| [4, 1].map(|before| at.checked_sub(FIELDS + before)))
         .flatten()
-        .find(|&at| valid(at) && !inside_image(at, embedded))
+        .filter(|&at| valid(at) && !inside_image(at, embedded))
+        .last()
 }
 
 /// The first Nuitka 4 payload that does not lie inside a raw embedded image.
@@ -292,7 +298,9 @@ fn marker_outside(data: &[u8], marker: &[u8], embedded: &[EmbeddedBinary]) -> Op
 
 /// The last `marker` that does not lie inside a raw embedded image.
 fn last_marker_outside(data: &[u8], marker: &[u8], embedded: &[EmbeddedBinary]) -> Option<usize> {
-    memmem::rfind_iter(data, marker).find(|&offset| !inside_image(offset, embedded))
+    memmem::find_iter(data, marker)
+        .filter(|&offset| !inside_image(offset, embedded))
+        .last()
 }
 
 fn inside_image(offset: usize, embedded: &[EmbeddedBinary]) -> bool {
