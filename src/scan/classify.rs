@@ -36,9 +36,7 @@ impl Tally {
             ..Self::default()
         };
         for &b in bytes {
-            // The standard base64 alphabet, padding included.
-            tally.base64 +=
-                usize::from(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+            tally.base64 += usize::from(is_base64_byte(b));
             tally.line_breaks += usize::from(matches!(b, b'\n' | b'\r'));
             tally.upper |= b.is_ascii_uppercase();
             tally.lower |= b.is_ascii_lowercase();
@@ -46,6 +44,11 @@ impl Tally {
         }
         tally
     }
+}
+
+/// A byte of the standard base64 alphabet, padding included.
+const fn is_base64_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
 }
 
 /// Shortest comment word read as base64.
@@ -159,8 +162,12 @@ pub(crate) fn is_random_token(s: &[u8]) -> bool {
     if s.len() < TOKEN_MIN_LEN {
         return false;
     }
-    let tally = Tally::of(s);
-    if tally.base64 != tally.len || !tally.digit || !(tally.upper || tally.lower) {
+    // Asked of every string of a binary, and most hold a byte outside the
+    // alphabet within their first few: stop there, where a tally reads on.
+    if !s.iter().all(|&b| is_base64_byte(b))
+        || !s.iter().any(u8::is_ascii_digit)
+        || !s.iter().any(u8::is_ascii_alphabetic)
+    {
         return false;
     }
     let alphabet = if s.iter().all(u8::is_ascii_hexdigit) {

@@ -32,15 +32,18 @@ use crate::value_key;
 pub(super) fn static_function_fallback(elf: &Elf<'_>, file_len: usize, out: &mut crate::Symbols) {
     use crate::output::{Symbol, SymbolKind};
     let have_inventory = crate::formats::common::has_functions(out);
-    let present: std::collections::HashSet<String> = if have_inventory {
+    // The names are borrowed, so what is found is added once the walk is
+    // done: copying each of a Go library's 30,000 names to look them up was
+    // 6 ms its evaluation waited for.
+    let present: std::collections::HashSet<&str> = if have_inventory {
         out.iter()
             .filter(|symbol| matches!(symbol.kind(), SymbolKind::Function | SymbolKind::Export))
             .filter_map(Symbol::name)
-            .map(str::to_string)
             .collect()
     } else {
         std::collections::HashSet::new()
     };
+    let mut found = Vec::new();
     // Hashing a name costs its length, as copying it does.
     let mut hashed = NameBudget::new(file_len);
     let exported: std::collections::HashSet<&str> = elf
@@ -76,12 +79,16 @@ pub(super) fn static_function_fallback(elf: &Elf<'_>, file_len: usize, out: &mut
         if !names.take(name.len()) {
             break;
         }
-        out.push(Symbol::Function {
+        found.push(Symbol::Function {
             name: name.to_string(),
             offset: Some(sym.st_value),
             complexity: None,
             callees: Vec::new(),
         });
+    }
+    drop(present);
+    for symbol in found {
+        out.push(symbol);
     }
 }
 

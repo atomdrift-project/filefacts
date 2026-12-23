@@ -1,4 +1,6 @@
-use super::{WINDOW_BYTES, histogram, shannon, shannon_from_histogram, windowed};
+use super::{
+    WINDOW_BYTES, full_window_entropy, histogram, shannon, shannon_from_histogram, windowed,
+};
 
 #[test]
 fn empty_input_is_zero() {
@@ -217,4 +219,36 @@ fn windowed_short_trailing_window_is_measured() {
     assert!(w.peak_entropy > 7.9, "peak = {}", w.peak_entropy);
     assert_eq!(w.peak_offset, WINDOW_BYTES as u64);
     assert_eq!(w.peak_bytes, 512);
+}
+
+/// A full window's entropy from the table of terms is the entropy computed
+/// term by term, to the bit: one byte value, two, every value equally, and
+/// skewed mixes of few and many values.
+#[test]
+fn a_full_window_reads_the_same_from_the_table_of_terms() {
+    let mut windows = vec![
+        vec![0x42u8; WINDOW_BYTES],
+        (0..WINDOW_BYTES).map(|i| (i % 2) as u8).collect(),
+        (0..WINDOW_BYTES).map(|i| (i % 256) as u8).collect(),
+    ];
+    for modulus in [3u32, 7, 61, 97, 251] {
+        let mut state = modulus;
+        windows.push(
+            (0..WINDOW_BYTES)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((state >> 16) % modulus * (state >> 28) % 256) as u8
+                })
+                .collect(),
+        );
+    }
+    for window in &windows {
+        let hist = histogram(window);
+        assert_eq!(
+            full_window_entropy(&hist).to_bits(),
+            shannon_from_histogram(&hist, WINDOW_BYTES).to_bits(),
+            "{} distinct byte values",
+            hist.iter().filter(|&&count| count != 0).count()
+        );
+    }
 }

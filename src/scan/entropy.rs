@@ -4,6 +4,8 @@
 //! and as a generic file-wide signal. Computed lazily and once — the
 //! histogram pass is `O(n)` over the input, then entropy is `O(256)`.
 
+use std::sync::LazyLock;
+
 /// Build a 256-entry byte-frequency histogram of `bytes`.
 #[must_use]
 fn histogram(bytes: &[u8]) -> [u64; 256] {
@@ -34,6 +36,33 @@ pub(crate) fn shannon_from_histogram(histogram: &[u64; 256], total: usize) -> f6
         }
         let p = count as f64 / n;
         entropy -= p * p.log2();
+    }
+    entropy
+}
+
+/// `p * log2 p` for each count a full window's histogram can hold, `p` being
+/// the count's share of [`WINDOW_BYTES`]: what [`shannon_from_histogram`]
+/// subtracts for it. A window of compressed data holds some 250 distinct
+/// byte values, and a `log2` for each was two thirds of [`windowed`], which
+/// an archive's members wait on: 51 ms of a 25 MB package.
+static WINDOW_TERMS: LazyLock<[f64; WINDOW_BYTES + 1]> = LazyLock::new(|| {
+    std::array::from_fn(|count| {
+        let p = count as f64 / WINDOW_BYTES as f64;
+        p * p.log2()
+    })
+});
+
+/// [`shannon_from_histogram`] of a full window, to the bit.
+fn full_window_entropy(histogram: &[u64; 256]) -> f64 {
+    let terms = &*WINDOW_TERMS;
+    let mut entropy = 0.0;
+    for &count in histogram {
+        // An absent byte adds nothing, and no count is past the window's size.
+        if count != 0
+            && let Some(term) = usize::try_from(count).ok().and_then(|c| terms.get(c))
+        {
+            entropy -= term;
+        }
     }
     entropy
 }
@@ -114,7 +143,11 @@ pub(crate) fn windowed(bytes: &[u8]) -> WindowedEntropy {
         for (total, local) in global.iter_mut().zip(hist) {
             *total += local;
         }
-        windows.push(shannon_from_histogram(&hist, window.len()));
+        windows.push(if window.len() == WINDOW_BYTES {
+            full_window_entropy(&hist)
+        } else {
+            shannon_from_histogram(&hist, window.len())
+        });
     }
     out.overall = shannon_from_histogram(&global, bytes.len());
 
