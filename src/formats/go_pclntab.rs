@@ -36,6 +36,8 @@
 //! grafted onto a payload to dodge disassembly fails the last test.
 
 use crate::bytes;
+use std::ops::Range;
+
 use crate::output::Symbol;
 
 /// The executable code of the image a pclntab claims to describe.
@@ -222,8 +224,23 @@ impl Header {
 /// addresses, when it holds together as a Go pclntab for `code`, whose Go
 /// text section starts at `text`. `None` otherwise; the reason is logged.
 pub(super) fn functions(table: &[u8], code: Code, text: u64) -> Option<Vec<Symbol>> {
+    inventory(table, code, text).map(|inventory| inventory.functions)
+}
+
+/// What a pclntab says of the functions it names.
+#[derive(Debug, Default)]
+pub(super) struct Inventory {
+    /// A typed `Function` symbol for each named function, at its entry.
+    pub(super) functions: Vec<Symbol>,
+    /// The code each function spans, named or not: from its entry to the
+    /// next one's, in address order.
+    pub(super) extents: Vec<Range<u64>>,
+}
+
+/// [`functions`], with the code each one spans.
+pub(super) fn inventory(table: &[u8], code: Code, text: u64) -> Option<Inventory> {
     match read(table, code, text) {
-        Ok(functions) => Some(functions),
+        Ok(inventory) => Some(inventory),
         Err(reason) => {
             tracing::debug!(bytes = table.len(), reason, "go pclntab: not used");
             None
@@ -231,7 +248,7 @@ pub(super) fn functions(table: &[u8], code: Code, text: u64) -> Option<Vec<Symbo
     }
 }
 
-fn read(table: &[u8], code: Code, text: u64) -> Result<Vec<Symbol>, &'static str> {
+fn read(table: &[u8], code: Code, text: u64) -> Result<Inventory, &'static str> {
     let header = Header::read(table)?;
     let field = header.field();
     let pairs = header
@@ -272,6 +289,7 @@ fn read(table: &[u8], code: Code, text: u64) -> Result<Vec<Symbol>, &'static str
     // bounded by the table's size.
     let mut name_budget = table.len().saturating_mul(2);
     let mut out = Vec::with_capacity(header.functions);
+    let mut entries = Vec::with_capacity(header.functions.saturating_add(1));
     let mut previous = None;
     for index in 0..header.functions {
         let at = header.functab + index * 2 * field;
@@ -281,6 +299,7 @@ fn read(table: &[u8], code: Code, text: u64) -> Result<Vec<Symbol>, &'static str
             return Err("functab entries out of order");
         }
         previous = Some(entry);
+        entries.push(entry);
         let record = usize::try_from(raw(at + field)?)
             .ok()
             .and_then(|offset| header.records.checked_add(offset))
@@ -324,7 +343,16 @@ fn read(table: &[u8], code: Code, text: u64) -> Result<Vec<Symbol>, &'static str
         code = code.bytes,
         "go pclntab: function inventory read"
     );
-    Ok(out)
+    entries.push(end);
+    let extents = entries
+        .windows(2)
+        .filter_map(|pair| Some(*pair.first()?..*pair.get(1)?))
+        .filter(|extent| extent.start < extent.end)
+        .collect();
+    Ok(Inventory {
+        functions: out,
+        extents,
+    })
 }
 
 /// The function table in `region`, for a binary that keeps its pclntab in a
@@ -345,6 +373,7 @@ pub(super) fn find(region: &[u8], code: Code, text: u64) -> Option<Vec<Symbol>> 
     starts
         .into_iter()
         .find_map(|at| read(region.get(at..)?, code, text).ok())
+        .map(|inventory| inventory.functions)
 }
 
 #[cfg(test)]

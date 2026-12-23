@@ -226,7 +226,13 @@ pub(super) fn extract(bytes: &[u8], ctx: super::ExtractCtx<'_>) {
     let mut read_strings = || {
         extract_binary_strings_from_object(&object, &shared, bytes, strings, XorScan::Yes);
     };
-    let mut read_structure = || {
+    // Go's pclntab is read first: recovery takes the functions it states as
+    // given.
+    let super::go_pclntab::Inventory {
+        functions: go,
+        extents: stated,
+    } = go_inventory(elf, bytes).unwrap_or_default();
+    let read_structure = || {
         // Every PT_NOTE reader below shares one guarded walk.
         let segment_notes =
             notes::drain(elf.iter_note_headers(bytes), &mut bytes.len(), errors_out);
@@ -277,8 +283,9 @@ pub(super) fn extract(bytes: &[u8], ctx: super::ExtractCtx<'_>) {
         // boundaries binform's generic recovery cannot match on Go's code (it
         // over-extends `.text` into mega-functions) — so it goes in first and
         // pre-empts binform's function list. binform still runs below for the
-        // syscall sites. A decoy `.gopclntab` cannot pass: the magic is checked.
-        for function in go_functions(elf, bytes).unwrap_or_default() {
+        // syscall sites, over the functions the pclntab states. A decoy
+        // `.gopclntab` cannot pass: the magic is checked.
+        for function in go {
             symbols_out.push(function);
         }
     };
@@ -293,7 +300,7 @@ pub(super) fn extract(bytes: &[u8], ctx: super::ExtractCtx<'_>) {
     let recoverable = has_present_load_or_code_bytes(elf, bytes.len());
     let recover = || {
         recoverable
-            .then(|| crate::functions::recover(layout))
+            .then(|| crate::functions::recover(layout, &stated))
             .flatten()
     };
     // The strings, the structure and the functions are read from the same
@@ -1219,7 +1226,7 @@ mod tests;
 /// Go's own inventory of `elf`'s functions, when its pclntab holds together.
 /// Its text starts where the moduledata says, which is past the `.text`
 /// section's start when C code is linked in first.
-fn go_functions(elf: &Elf<'_>, bytes: &[u8]) -> Option<Vec<crate::output::Symbol>> {
+fn go_inventory(elf: &Elf<'_>, bytes: &[u8]) -> Option<super::go_pclntab::Inventory> {
     let executable = u64::from(goblin::elf::section_header::SHF_EXECINSTR);
     let code = super::go_pclntab::Code::of(
         elf.section_headers
@@ -1232,5 +1239,5 @@ fn go_functions(elf: &Elf<'_>, bytes: &[u8]) -> Option<Vec<crate::output::Symbol
         section_bytes(section, bytes).filter(|table| super::go_pclntab::has_magic(table))?;
     let text = go::text(elf, bytes, section.sh_addr, code.start..code.end)
         .or_else(|| section_header(elf, ".text").map(|sh| sh.sh_addr))?;
-    super::go_pclntab::functions(table, code, text)
+    super::go_pclntab::inventory(table, code, text)
 }

@@ -236,6 +236,22 @@ fn every_layout_and_byte_order_reads_names_and_entry_addresses() {
     }
 }
 
+/// Each function spans the code from its entry to the next one's, and the
+/// last to the address that closes the functab.
+#[test]
+fn every_layout_states_the_code_each_function_spans() {
+    let want = [
+        TEXT..TEXT + 0x40,
+        TEXT + 0x40..TEXT + 0x100,
+        TEXT + 0x100..END,
+    ];
+    for layout in LAYOUTS {
+        let table = build(layout, &FUNCTIONS, END);
+        let inventory = inventory(&table, code(), TEXT).expect("the table reads");
+        assert_eq!(inventory.extents, want, "{layout:?}");
+    }
+}
+
 #[test]
 fn go118_entries_count_from_the_image_text_not_the_header_word() {
     // The header's text word reads 0xdeadbeef; Go 1.27 writes zero there.
@@ -380,7 +396,11 @@ fn every_truncation_is_refused_without_panicking() {
             // A cut through the trailing name can still parse whole when the
             // name is the last thing; it may not read any other way.
             if let Ok(read) = read(&table[..len], code(), TEXT) {
-                assert_eq!(read.len(), FUNCTIONS.len(), "{layout:?} cut at {len}");
+                assert_eq!(
+                    read.functions.len(),
+                    FUNCTIONS.len(),
+                    "{layout:?} cut at {len}"
+                );
             }
         }
     }

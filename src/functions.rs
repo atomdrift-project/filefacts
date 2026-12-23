@@ -10,6 +10,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rayon::iter::{IntoParallelIterator as _, ParallelIterator as _};
+
 use crate::metric;
 use crate::output::Metrics;
 
@@ -65,15 +67,37 @@ pub(crate) struct SyscallFact {
 /// of an instruction set it decodes (none otherwise). `None` when binform
 /// could not read the file at all, and so there is no layout. A recovery its
 /// work budget cut short still holds every function found within it, which
-/// is kept.
-pub(crate) fn recover(image: Option<&binform::Binary<'_>>) -> Option<Native> {
+/// is kept. The functions `stated` (a table of the binary's own, such as
+/// Go's pclntab) are taken as given.
+pub(crate) fn recover(
+    image: Option<&binform::Binary<'_>>,
+    stated: &[std::ops::Range<u64>],
+) -> Option<Native> {
     let Some(image) = image else {
         count(&STATS.unreadable);
         return None;
     };
     // A panic here would otherwise discard every other fact about the file.
     let mut recovery = match crate::panic_guard::catch_infallible(|| {
-        binform::recover(image, &binform::Limits::DEFAULT)
+        // Functions the binary states are read in a line, which leaves
+        // little to sweep.
+        if !stated.is_empty() {
+            return binform::recover_stated(image, &binform::Limits::DEFAULT, stated);
+        }
+        // The recovery of a large binary offers its linear sweep in pieces,
+        // a few ahead of where it is, and idle workers take them: it waits
+        // for none but one being swept as it gets there. The scope ends
+        // after the exploration, long after the last piece, so its wait
+        // steals no other file's work. A small binary has no pieces and no
+        // scope.
+        let ahead = binform::Presweep::new(image, &binform::Limits::DEFAULT);
+        if ahead.pieces() == 0 {
+            return ahead.recover(|_| ());
+        }
+        rayon::in_place_scope(|scope| {
+            let ahead = &ahead;
+            ahead.recover(|piece| scope.spawn(move |_| ahead.sweep(piece)))
+        })
     }) {
         Ok(recovery) => recovery,
         Err(panic) => {
@@ -112,6 +136,11 @@ pub(crate) fn recover(image: Option<&binform::Binary<'_>>) -> Option<Native> {
     })
 }
 
+/// Functions from which the call walk is handed to the pool in pieces: a
+/// Go library's 70,000 are walked in 0.14 s by one thread, last of all that
+/// is read from the file, while the threads that read the rest sit idle.
+const SPREAD_CALLS_FROM: usize = 8192;
+
 /// Project binform's call sites into syscall facts, while the `Binary` is in
 /// scope to resolve numbers to names: a raw `syscall`/`svc` instruction, and a
 /// call to the libc `syscall()` wrapper whose number argument is constant.
@@ -120,7 +149,14 @@ fn syscall_facts(
     recovery: &mut binform::Recovery,
 ) -> (Vec<SyscallFact>, HashMap<u64, Vec<binform::Value>>) {
     use binform::{Target, Value};
-    let calls = walkable(recovery, |view| binform::calls(image, view));
+    let calls = walkable(recovery, |view| {
+        if view.functions.len() < SPREAD_CALLS_FROM {
+            return binform::calls(image, view);
+        }
+        binform::calls_in_pieces(image, view, |pieces, walk| {
+            (0..pieces).into_par_iter().for_each(walk);
+        })
+    });
     // Statically linked binaries reach syscalls either through thin fixed-number
     // wrappers (`mov eax, 42; syscall`) or through a variadic trampoline
     // (`syscall(nr, a0, ...)`, Go `Syscall6`), where the arguments (sockaddr,

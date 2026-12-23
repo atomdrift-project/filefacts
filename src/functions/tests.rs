@@ -134,7 +134,7 @@ fn static_variadic_and_fixed_syscall_wrappers_propagate_caller_args() {
 
     let elf = mini_x64_elf(&code);
     let bin = binform::parse(&elf).expect("parse synthetic elf");
-    let native = recover(Some(&bin)).expect("recover native");
+    let native = recover(Some(&bin), &[]).expect("recover native");
 
     let bpf = native
         .syscalls

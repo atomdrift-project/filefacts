@@ -285,7 +285,7 @@ pub(super) fn native(
     if has_functions(symbols) {
         return None;
     }
-    crate::functions::recover(layout)
+    crate::functions::recover(layout, &[])
 }
 
 /// Whether `symbols` already holds a function inventory: a symbol table's,
