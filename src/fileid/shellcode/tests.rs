@@ -171,3 +171,60 @@ fn cld_before_the_getpc_call_is_still_getpc() {
     // A `cld` with no GetPC behind it is not code.
     assert_eq!(detect(&blob(&[0xFC, 0x90, 0x90], 64)), None);
 }
+
+/// A program's code with no header: `functions` small functions, then a body
+/// that calls each of them `calls` times.
+fn headerless_program(functions: usize, calls: usize) -> Vec<u8> {
+    // push rsi; push rdi; sub rsp,28h; mov rsi,rcx; mov rcx,[rcx]; xor eax,eax;
+    // add rsp,28h; pop rdi; pop rsi; ret
+    const FUNCTION: [u8; 21] = [
+        0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0xF1, 0x48, 0x8B, 0x09, 0x33, 0xC0, 0x48,
+        0x83, 0xC4, 0x28, 0x5F, 0x5E, 0xC3,
+    ];
+    let mut code = FUNCTION.repeat(functions);
+    for call in 0..functions * calls {
+        let target = i32::try_from(call % functions * FUNCTION.len()).expect("small");
+        let next = i32::try_from(code.len() + 5).expect("small");
+        code.push(0xE8);
+        code.extend((target - next).to_le_bytes());
+        code.extend([0x85, 0xC0]); // test eax,eax
+    }
+    code
+}
+
+#[test]
+fn a_program_without_its_headers_is_code() {
+    let code = headerless_program(8, 4);
+    let sc = detect(&code).expect("shared calls");
+    assert_eq!(sc.getpc, GetPc::SharedCalls);
+    assert_eq!((sc.offset, sc.arch), (0, Arch::X86_64));
+
+    // The header page of a mapped image, wiped.
+    let mut wiped = vec![0; 0x1000];
+    wiped.extend(&code);
+    assert_eq!(detect(&wiped).expect("shared calls").offset, 0x1000);
+}
+
+#[test]
+fn calls_that_share_no_target_prove_nothing() {
+    // Every function called once.
+    assert_eq!(detect(&headerless_program(64, 1)), None);
+    // Too few to tell.
+    assert_eq!(detect(&headerless_program(4, 3)), None);
+    // A table of the integer 1000 after something that decodes.
+    let mut table = headerless_program(1, 0);
+    table.extend([0xE8, 0x03, 0, 0].repeat(4096));
+    assert_eq!(detect(&table), None);
+}
+
+#[test]
+fn code_inside_other_data_is_not_a_headerless_program() {
+    // The same code behind a header of some other format.
+    let mut container = b"RSRC\x01\x00\x00\x00\xFF\xFF\xFF\xFF".to_vec();
+    container.extend(headerless_program(8, 4));
+    assert_eq!(detect(&container), None);
+    // Or a small part of something that merely holds `E8` bytes.
+    let mut mostly_data = headerless_program(8, 4);
+    mostly_data.extend([0xE8, 0xFF, 0xFF, 0x7F].repeat(512));
+    assert_eq!(detect(&mostly_data), None);
+}
