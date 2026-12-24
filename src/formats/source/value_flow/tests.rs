@@ -178,6 +178,80 @@ fn anonymous_function_limitations_survive_named_function_boundaries() {
     );
 }
 #[test]
+fn functions_invoked_where_written_are_followed() {
+    for source in [
+        "(async () => { const v = await acquire(); send(v); })();",
+        "(function () { var v = acquire(); send(v); })();",
+        "!function () { send(acquire()); }();",
+        "(async () => { try { send(await acquire()); } catch {} })().catch(() => {});",
+        "((v) => send(v))(acquire());",
+        "(v => { send(v); })(acquire());",
+        "send((() => acquire())());",
+        "send((() => { return acquire(); })());",
+        "let v = 0; (() => { v = acquire(); })(); send(v);",
+        "function run() { (async () => { send(await acquire()); })(); }",
+        "(() => { function run() { send(acquire()); } run(); })();",
+    ] {
+        for path in ["a.js", "a.ts"] {
+            let flow = graph(path, source);
+            assert!(
+                reaches(&flow, "send", "acquire"),
+                "{path} {source}: {flow:?}"
+            );
+        }
+    }
+    // It is load-time code only where the call itself is.
+    let level = |source| {
+        let flow = graph("a.js", source);
+        let send = flow
+            .values
+            .iter()
+            .find(|v| v.target.as_deref() == Some("send"));
+        send.map(|v| v.module_level)
+    };
+    assert_eq!(level("(() => { send(); })();"), Some(true));
+    assert_eq!(
+        level("function run() { (() => { send(); })(); }"),
+        Some(false)
+    );
+    // A callback inside one is still a callback.
+    let flow = graph("a.js", "(() => { register(() => send(acquire())); })();");
+    assert!(
+        flow.limitations
+            .contains(&crate::Limitation::AnonymousFunction)
+    );
+    assert!(!reaches(&flow, "send", "acquire"));
+    // Its own names end with it.
+    let flow = graph("a.js", "(() => { var v = acquire(); })(); send(v);");
+    assert!(!reaches(&flow, "send", "acquire"));
+}
+#[test]
+fn functions_bound_to_a_const_are_named_functions() {
+    for source in [
+        "const main = async () => { const v = await acquire(); send(v); }; main();",
+        "const main = function () { send(acquire()); }; main();",
+        "const pass = v => v; function main() { send(pass(acquire())); }",
+        "const pass = (v) => { return v; }; const main = () => send(pass(acquire()));",
+    ] {
+        for path in ["a.js", "a.ts"] {
+            let flow = graph(path, source);
+            assert!(
+                reaches(&flow, "send", "acquire"),
+                "{path} {source}: {flow:?}"
+            );
+            assert!(
+                !flow
+                    .limitations
+                    .contains(&crate::Limitation::AnonymousFunction),
+                "{path} {source}"
+            );
+        }
+    }
+    // A name that can be rebound may mean another function by the time it runs.
+    let flow = graph("a.js", "let main = () => send(acquire()); main = other;");
+    assert!(!flow.functions.contains_key("main"));
+}
+#[test]
 fn shared_assignment_and_helper_contract() {
     for (path, source) in [
         (

@@ -1639,6 +1639,17 @@ pub fn detect_content(data: &[u8]) -> Option<Detection> {
         })
 }
 
+/// Whether [`FileId::from_bytes`] could report `data` as
+/// [`FileType::Deflate`]: a raw deflate stream whose output opens with a
+/// program or a script. Necessary, not sufficient, since a stronger rule may
+/// claim the bytes first. It costs one bounded inflation, where
+/// identification also attempts key recovery, so a caller that asks only
+/// whether each of many decoded strings is raw deflate asks this first.
+#[must_use]
+pub fn may_be_raw_deflate(data: &[u8]) -> bool {
+    raw_deflate::holds_program(data)
+}
+
 /// Detect file type from path/extension alone.
 ///
 /// Does not examine file content.

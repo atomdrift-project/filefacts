@@ -244,7 +244,7 @@ pub fn has_embedded_executable(bytes: &[u8]) -> bool {
 pub use error::Error;
 pub use fileid::{
     ArchiveFormat, Compression, Container, FileId, FileType, Group, PayloadTransform, XorPayload,
-    container_of, detect_encoded_payload,
+    container_of, detect_encoded_payload, may_be_raw_deflate,
 };
 pub use output::EntryType;
 pub use output::{

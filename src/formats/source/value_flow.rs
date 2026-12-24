@@ -49,6 +49,84 @@ fn function_name(mut node: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
+/// The name of the JavaScript `const` a function is the value of. A `const` is
+/// never rebound, so the name means this function as surely as a declaration's
+/// does; `let` and `var` do not promise that.
+fn const_name(node: Node<'_>) -> Option<Node<'_>> {
+    if !matches!(node.kind(), "arrow_function" | "function_expression") {
+        return None;
+    }
+    let declarator = node
+        .parent()
+        .filter(|parent| parent.kind() == "variable_declarator")?;
+    let declaration = declarator
+        .parent()
+        .filter(|parent| parent.kind() == "lexical_declaration")?;
+    let kind = declaration.child_by_field_name("kind")?;
+    let name = declarator.child_by_field_name("name")?;
+    (kind.kind() == "const" && name.kind() == "identifier").then_some(name)
+}
+
+/// The anonymous JavaScript function `callee` spells out, if it does: the
+/// `(async () => { … })` of `(async () => { … })()`. Such a function runs
+/// exactly once, where it is written. A callback does not.
+fn invoked_function(mut callee: Node<'_>) -> Option<Node<'_>> {
+    for _ in 0..32 {
+        if callee.kind() != "parenthesized_expression" {
+            break;
+        }
+        callee = callee.named_child(0)?;
+    }
+    (matches!(callee.kind(), "arrow_function" | "function_expression")
+        && callee.child_by_field_name("name").is_none())
+    .then_some(callee)
+}
+
+/// Whether `function` is what an enclosing call invokes on the spot.
+fn is_invoked(function: Node<'_>) -> bool {
+    let mut node = function;
+    for _ in 0..32 {
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        if parent.kind() != "parenthesized_expression" {
+            return parent.kind() == "call_expression"
+                && parent.child_by_field_name("function") == Some(node)
+                && invoked_function(node) == Some(function);
+        }
+        node = parent;
+    }
+    false
+}
+
+/// The patterns a function binds its arguments to, each with its parameter.
+fn parameters(function: Node<'_>) -> Vec<(Node<'_>, Node<'_>)> {
+    // `x => …` has one bare parameter and no list.
+    if let Some(only) = function.child_by_field_name("parameter") {
+        return vec![(only, only)];
+    }
+    let Some(list) = field_nested(function, "parameters") else {
+        return Vec::new();
+    };
+    named_children(list)
+        .map(|param| {
+            // Python's `typed_parameter` (`url: str`) has no name field: its
+            // identifier is the first named child.
+            let pattern = param
+                .child_by_field_name("pattern")
+                .or_else(|| param.child_by_field_name("name"))
+                .or_else(|| param.child_by_field_name("declarator"))
+                .or_else(|| {
+                    (param.kind() == "typed_parameter")
+                        .then(|| param.named_child(0))
+                        .flatten()
+                })
+                .unwrap_or(param);
+            (param, pattern)
+        })
+        .collect()
+}
+
 impl Builder<'_> {
     fn text(&self, n: Node<'_>) -> &str {
         text(n, self.source)
@@ -169,6 +247,43 @@ impl Builder<'_> {
         }
         values
     }
+    /// Evaluate the body of `function`, which `call` invokes where it stands,
+    /// and return what it returns.
+    fn invoke(
+        &mut self,
+        call: Node<'_>,
+        function: Node<'_>,
+        arguments: &[usize],
+        bindings: &mut Bindings<'_>,
+        depth: usize,
+    ) -> usize {
+        let mut local = Bindings::under(bindings);
+        for (index, (_, pattern)) in parameters(function).into_iter().enumerate() {
+            let argument = arguments.get(index).copied().unwrap_or(0);
+            self.bind(pattern, argument, &mut local);
+        }
+        let mut returns = Vec::new();
+        if let Some(body) = function.child_by_field_name("body") {
+            let value = self.eval(body, &mut local, &mut returns, depth + 1);
+            if body.kind() != "statement_block" {
+                returns.push(value);
+            }
+        }
+        // Names of its own end with it. An outer name it assigned may hold
+        // either value afterward, since an async body can finish later.
+        let changed: Vec<(String, usize, usize)> = local
+            .names()
+            .filter_map(|name| {
+                let (before, after) = (bindings.get(name)?, local.get(name)?);
+                (before != after).then(|| (name.clone(), before, after))
+            })
+            .collect();
+        for (name, before, after) in changed {
+            let merged = self.add(FlowKind::Merge, function, vec![before, after]);
+            bindings.insert(name, merged);
+        }
+        self.add(FlowKind::Merge, call, returns)
+    }
     fn eval(
         &mut self,
         node: Node<'_>,
@@ -189,7 +304,7 @@ impl Builder<'_> {
             // Anonymous definitions encountered while evaluating their bodies
             // must report the same limitation as top-level callbacks, rather
             // than silently omitting all calls inside the callback.
-            if function_name(node).is_none() {
+            if function_name(node).or_else(|| const_name(node)).is_none() {
                 self.flow.limitations.insert(Limitation::AnonymousFunction);
             } else if self.in_function {
                 self.flow.limitations.insert(Limitation::NestedFunction);
@@ -386,6 +501,9 @@ impl Builder<'_> {
                 .into_iter()
                 .map(|arg| self.eval(arg, bindings, returns, depth + 1))
                 .collect();
+            if let Some(function) = callee.and_then(invoked_function) {
+                return self.invoke(node, function, &inputs, bindings, depth);
+            }
             let receiver = callee
                 .and_then(|n| n.child_by_field_name(self.config.member_object_field))
                 .map(|n| self.eval(n, bindings, returns, depth + 1));
@@ -721,41 +839,35 @@ pub(super) fn build(root: Node<'_>, source: &str, config: &LangConfig, symbols: 
                 break;
             }
             if config.is_function(node) {
-                let Some(name) = function_name(node) else {
-                    builder
-                        .flow
-                        .limitations
-                        .insert(Limitation::AnonymousFunction);
+                let Some(name) = function_name(node).or_else(|| const_name(node)) else {
+                    if is_invoked(node) {
+                        // `eval` ran its body where it is called; the named
+                        // functions it defines are still to be analyzed.
+                        stack.extend(named_children(node));
+                    } else {
+                        builder
+                            .flow
+                            .limitations
+                            .insert(Limitation::AnonymousFunction);
+                    }
                     continue;
                 };
                 let name = builder.text(name).to_string();
                 let mut function = FlowFunction::default();
                 let mut bindings = Bindings::over(&globals);
                 builder.in_function = true;
-                if let Some(params) = field_nested(node, "parameters") {
-                    for param in named_children(params) {
-                        // Python's `typed_parameter` (`url: str`) has no name
-                        // field: its identifier is the first named child.
-                        let pattern = param
-                            .child_by_field_name("pattern")
-                            .or_else(|| param.child_by_field_name("name"))
-                            .or_else(|| param.child_by_field_name("declarator"))
-                            .or_else(|| {
-                                (param.kind() == "typed_parameter")
-                                    .then(|| param.named_child(0))
-                                    .flatten()
-                            })
-                            .unwrap_or(param);
-                        let id = builder.add(FlowKind::Parameter, param, Vec::new());
-                        builder.bind(pattern, id, &mut bindings);
-                        function.parameters.push(id);
-                    }
+                for (param, pattern) in parameters(node) {
+                    let id = builder.add(FlowKind::Parameter, param, Vec::new());
+                    builder.bind(pattern, id, &mut bindings);
+                    function.parameters.push(id);
                 }
                 builder.parameters.clear();
                 builder.shifted = 0;
                 if let Some(body) = node.child_by_field_name("body") {
                     let tail = builder.eval(body, &mut bindings, &mut function.returns, 0);
-                    if config.tail_returns {
+                    if config.tail_returns
+                        || (node.kind() == "arrow_function" && body.kind() != "statement_block")
+                    {
                         function.returns.push(tail);
                     }
                 }

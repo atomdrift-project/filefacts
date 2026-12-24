@@ -45,7 +45,16 @@ const MAX_MODELED_AST_FILE_BYTES: usize = 4 * 1024 * 1024;
 /// facts.
 ///
 /// The budget is [`PARSE_WORK_BASE`] polls plus one per
-/// [`PARSE_BYTES_PER_POLL`] bytes of input. Since the tree-sitter fork counts
+/// [`PARSE_BYTES_PER_POLL`] bytes of input, and it accrues as the parser
+/// advances: at every poll the parse may have spent what a file ending at the
+/// furthest byte reached would be allowed. A whole file gets the same total
+/// as before, but input the grammar cannot read stops near its start instead
+/// of at the end of a budget sized for all of it. Assembler listings named
+/// like C source (a toolchain's `gas` test expectations, 1 MiB each) spent
+/// 290k polls, 18 s, to give up 16 % of the way in; accrued, the same parse
+/// stops after 24k. Every parse of that toolchain's 35k source files that
+/// finished under the whole-file budget finishes under the accrued one, and
+/// the report is the same. Since the tree-sitter fork counts
 /// the work of walking and freeing ambiguous parse stacks as operations, a poll
 /// stands for roughly the same CPU time whatever the input; before, a grammar
 /// ambiguity could make each poll a hundred times dearer than usual, and a
@@ -590,7 +599,6 @@ impl<'a> TreeCache<'a> {
             let _ = std::io::stderr().flush();
             let _ = std::io::stdout().flush();
         }
-        let budget = parse_work_budget(source.len());
         let fetch_budget = lexer_fetch_budget(source.len());
         // Whatever the parse has to report comes back as a [`ParseFailure`],
         // turned into a diagnostic (and logged) below.
@@ -611,6 +619,7 @@ impl<'a> TreeCache<'a> {
                 error_recovery_cap(file_type)
             });
             let fetched = Cell::new(0u64);
+            let reach = Cell::new(0usize);
             let mut progress = |state: &tree_sitter::ParseState| -> ControlFlow<()> {
                 // The read callback below already gave up on the input.
                 if matches!(stop.get(), Some(ParseStop::LexerBudget { .. })) {
@@ -625,14 +634,18 @@ impl<'a> TreeCache<'a> {
                     return ControlFlow::Break(());
                 }
                 polls.set(polls.get() + 1);
+                // The budget accrues with the input consumed: the furthest
+                // byte any stack version has reached, since versions advance
+                // in turn and a poll may report one that trails.
+                let at = state.current_byte_offset();
+                reach.set(reach.get().max(at));
+                let budget = parse_work_budget(reach.get());
                 if polls.get() > budget {
-                    let at = state.current_byte_offset();
                     stop.set(Some(ParseStop::Budget { budget, at }));
                     return ControlFlow::Break(());
                 }
                 // `has_error` is set only while every stack version is
                 // recovering; any healthy version resets the run.
-                let at = state.current_byte_offset();
                 if let Some(why) =
                     recovery.poll(polls.get(), state.has_error(), at >= source.len(), at)
                 {
