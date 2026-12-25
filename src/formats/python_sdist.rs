@@ -46,6 +46,7 @@ pub(super) fn extract(bytes: &[u8], ctx: ExtractCtx<'_>) -> Result<(), Error> {
     super::tar::extract(
         bytes,
         FileType::PythonSdist,
+        None,
         values,
         metrics,
         archive_members,

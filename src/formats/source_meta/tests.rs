@@ -135,7 +135,7 @@ fn source_targz(path: &str, body: &[u8]) -> Vec<u8> {
 fn gzip_tar_yields_interior_autoconf_identity() {
     let gz = source_targz("wget-1.21.4/configure.ac", b"AC_INIT([wget], [1.21.4])\n");
     let mut v = Values::default();
-    extract(&gz, FileType::TarGz, &mut v);
+    extract(&gz, FileType::TarGz, None, &mut v);
     assert_eq!(
         v.get("source.autoconf.name").and_then(|x| x.as_str()),
         Some("wget")
@@ -162,7 +162,7 @@ fn zstd_tar_yields_interior_autoconf_identity() {
     let tar = source_tar("wget-1.21.4/configure.ac", b"AC_INIT([wget], [1.21.4])\n");
     let zst = zstd::encode_all(&tar[..], 3).unwrap();
     let mut v = Values::default();
-    extract(&zst, FileType::TarZst, &mut v);
+    extract(&zst, FileType::TarZst, None, &mut v);
     assert_eq!(
         v.get("source.autoconf.name").and_then(|x| x.as_str()),
         Some("wget")
@@ -178,7 +178,7 @@ fn xz_tar_yields_interior_autoconf_identity() {
     xz.write_all(&tar).unwrap();
     let xz = xz.finish().unwrap();
     let mut v = Values::default();
-    extract(&xz, FileType::TarXz, &mut v);
+    extract(&xz, FileType::TarXz, None, &mut v);
     assert_eq!(
         v.get("source.autoconf.name").and_then(|x| x.as_str()),
         Some("wget")
@@ -197,7 +197,7 @@ fn zstd_tar_refuses_oversized_windows() {
     std::io::Write::write_all(&mut encoder, &tar).unwrap();
     let zst = encoder.finish().unwrap();
     let mut v = Values::default();
-    extract(&zst, FileType::TarZst, &mut v);
+    extract(&zst, FileType::TarZst, None, &mut v);
     assert!(v.get("source.autoconf.name").is_none());
 }
 
@@ -209,7 +209,7 @@ fn gzip_tar_stops_at_the_inflation_cap() {
     body.extend_from_slice(b"AC_INIT([wget], [1.21.4])\n");
     let gz = source_targz("wget-1.21.4/configure.ac", &body);
     let mut v = Values::default();
-    extract(&gz, FileType::TarGz, &mut v);
+    extract(&gz, FileType::TarGz, None, &mut v);
     assert!(
         v.get("source.autoconf.name").is_none(),
         "must not inflate past the cap"

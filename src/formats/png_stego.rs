@@ -522,23 +522,30 @@ fn samples(view: PixelView<'_>, packing: Packing<'_>) -> Vec<u8> {
 /// until `cap` bytes are full. The probe is charged a step for each pixel
 /// read, and stops reading at [`MAX_STEPS`], as if it had walked the image
 /// itself. `total` is how many pixels the image has.
+#[cfg(test)]
 fn bitstream(samples: &[u8], total: usize, packing: Packing<'_>, probe: &mut Probe) -> Vec<u8> {
+    let read = charge(samples, total, packing, probe);
+    let mut out = pack(samples, read, packing);
+    if packing.reverse {
+        reverse_bits(&mut out);
+    }
+    out
+}
+
+/// Charge the probe for the pixels one packing of `samples` reads, and
+/// return how many that is: the pixels that fill `cap` bytes, the pixels
+/// there are, or the pixels the step budget still allows, whichever is
+/// fewest.
+fn charge(samples: &[u8], total: usize, packing: Packing<'_>, probe: &mut Probe) -> usize {
     let Packing {
         offsets,
         prime,
         mask,
-        reverse,
         cap,
         ..
     } = packing;
-    // Every supported mask is a contiguous run (including a single bit), so
-    // a sample's bits are appended in one operation. At most seven pending
-    // bits plus eight new ones fit in the accumulator.
     let bit_count = mask.count_ones();
-    let shift = mask.trailing_zeros();
     let per_pixel = offsets.len().max(1);
-    // The pixels that fill `cap` bytes, the pixels there are, and the pixels
-    // the step budget still allows.
     let wanted = cap
         .saturating_mul(8)
         .div_ceil(bit_count.max(1) as usize)
@@ -560,21 +567,105 @@ fn bitstream(samples: &[u8], total: usize, packing: Packing<'_>, probe: &mut Pro
         probe.steps += read;
         probe.limited |= total > MAX_PIXELS;
     }
+    read
+}
+
+/// The masked bits of the first `read` pixels of `samples`, most significant
+/// first, until `cap` bytes are full. The packing's bit order is not applied:
+/// see [`reverse_bits`].
+///
+/// This loop was 5% of the CPU of an APK scan (thousands of icons, each
+/// packed 24 ways per traversal) when it shifted one sample at a time into an
+/// accumulator. Every supported mask is a contiguous run of 1, 2, 3, 4 or 8
+/// bits, so a fixed number of samples fills a whole number of bytes, and each
+/// such group is packed in a few operations with no loop-carried state.
+fn pack(samples: &[u8], read: usize, packing: Packing<'_>) -> Vec<u8> {
+    let Packing {
+        offsets, mask, cap, ..
+    } = packing;
+    let bit_count = mask.count_ones();
+    let shift = mask.trailing_zeros();
+    let samples = samples
+        .get(..read.saturating_mul(offsets.len().max(1)))
+        .unwrap_or(samples);
     let mut out = Vec::with_capacity(cap);
+    // Samples the grouped paths below have packed.
+    let mut packed = 0;
+    match bit_count {
+        8 => {
+            let whole = samples.get(..cap).unwrap_or(samples);
+            out.extend_from_slice(whole);
+            packed = whole.len();
+        }
+        1 => {
+            // Eight samples, one bit each, the first the most significant.
+            // Read big endian, sample `i` holds its bit at `8 * (7 - i)`; the
+            // multiplication moves each to `56 + (7 - i)`, and no two of its
+            // partial products share a bit, so nothing carries.
+            const EVERY_BYTE: u64 = 0x0101_0101_0101_0101;
+            const GATHER: u64 = 0x0102_0408_1020_4080;
+            let groups = samples.as_chunks::<8>().0;
+            out.extend(groups.iter().take(cap).map(|group| {
+                let bits = (u64::from_be_bytes(*group) >> shift) & EVERY_BYTE;
+                let [byte, ..] = (bits.wrapping_mul(GATHER) >> 56).to_le_bytes();
+                byte
+            }));
+            packed = out.len() * 8;
+        }
+        2 => {
+            let groups = samples.as_chunks::<4>().0;
+            out.extend(groups.iter().take(cap).map(|&[a, b, c, d]| {
+                let field = |v: u8| (v & mask) >> shift;
+                field(a) << 6 | field(b) << 4 | field(c) << 2 | field(d)
+            }));
+            packed = out.len() * 4;
+        }
+        4 => {
+            let groups = samples.as_chunks::<2>().0;
+            out.extend(groups.iter().take(cap).map(|&[a, b]| {
+                let field = |v: u8| (v & mask) >> shift;
+                field(a) << 4 | field(b)
+            }));
+            packed = out.len() * 2;
+        }
+        3 => {
+            // Eight samples fill three bytes.
+            let groups = samples.as_chunks::<8>().0;
+            out.extend(groups.iter().take(cap / 3).flat_map(|group| {
+                let bits = group
+                    .iter()
+                    .fold(0u32, |bits, &v| bits << 3 | u32::from((v & mask) >> shift));
+                let [_, a, b, c] = bits.to_be_bytes();
+                [a, b, c]
+            }));
+            packed = out.len() / 3 * 8;
+        }
+        _ => {}
+    }
+    // What is left: the samples after the last whole group, which may still
+    // complete a byte, and any mask without a grouped path.
     let (mut byte, mut used) = (0u16, 0u32);
-    for &value in samples.get(..read * per_pixel).unwrap_or(samples) {
+    for &value in samples.get(packed..).unwrap_or_default() {
+        if out.len() >= cap {
+            break;
+        }
         byte = (byte << bit_count) | u16::from((value & mask) >> shift);
         used += bit_count;
         if used >= 8 {
             used -= 8;
             let [value, _] = (byte >> used).to_le_bytes();
-            out.push(if reverse { value.reverse_bits() } else { value });
-            if out.len() == cap {
-                break;
-            }
+            out.push(value);
         }
     }
     out
+}
+
+/// Turn a most-significant-first packing (see [`pack`]) into the
+/// least-significant-first one: the same bits, each byte reversed.
+fn reverse_bits(packed: &mut [u8]) {
+    for byte in packed {
+        *byte = byte.reverse_bits();
+    }
 }
 
 /// Probe prefixes from decoded 8-bit samples, preserving the pixel layout.
@@ -687,6 +778,9 @@ pub(super) fn extract(
                         walk,
                     );
                     for mask in MASKS {
+                        // The pixels the last packing under this mask read,
+                        // and their bits most significant first.
+                        let mut packed: Option<(usize, Vec<u8>)> = None;
                         for reverse in [false, true] {
                             if probe.steps >= MAX_STEPS || probe.found.len() >= MAX_PAYLOADS {
                                 probe.limited = true;
@@ -697,7 +791,19 @@ pub(super) fn extract(
                                 reverse,
                                 ..walk
                             };
-                            let data = bitstream(&read, width * height, packing, &mut probe);
+                            let pixels_read = charge(&read, width * height, packing, &mut probe);
+                            // The two bit orders pack the same bits unless
+                            // the step budget ran out between them, so the
+                            // second is the first with each byte reversed.
+                            if !matches!(&packed, Some((same, _)) if *same == pixels_read) {
+                                packed = Some((pixels_read, pack(&read, pixels_read, packing)));
+                            }
+                            let Some((_, data)) = packed.as_mut() else {
+                                continue;
+                            };
+                            if packing.reverse {
+                                reverse_bits(data);
+                            }
                             let x = if flip_x { 'X' } else { 'x' };
                             let y = if flip_y { 'Y' } else { 'y' };
                             let order = if column {
@@ -710,7 +816,7 @@ pub(super) fn extract(
                                 if reverse { "msb" } else { "lsb" },
                                 if prime { "prime" } else { "all" }
                             );
-                            probe.inspect(&data, &layout);
+                            probe.inspect(data, &layout);
                         }
                     }
                 }

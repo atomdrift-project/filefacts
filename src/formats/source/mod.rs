@@ -239,6 +239,10 @@ impl QueryBudget {
     }
 }
 
+/// Smallest source whose walk and surface queries run side by side: below
+/// it they take less time than handing one of them to another thread.
+const SIDE_BY_SIDE_BYTES: usize = 64 << 10;
+
 /// Extract a source file's facts from its one parse: text, comment, string,
 /// identifier, import and function metrics, the literal and comment string
 /// tiers, symbols, and the per-language relation facts. Without a parse only
@@ -260,8 +264,6 @@ pub(super) fn extract(
     let root = cache.tree().root_node();
     let lang = config.lang;
 
-    // Byte-level / line-level / whitespace text metrics — language-agnostic.
-    text_metrics::emit(source, metrics);
     if lang == Lang::Batch {
         let lines = batch_lines::Lines::new(source).inspect_err(|why| {
             tracing::debug!(
@@ -292,7 +294,43 @@ pub(super) fn extract(
             .then(|| python_module_calls::Collector::new(source, cache.cancel())),
         shell: (lang == Lang::Bash).then(|| shell_fifo::Collector::new(cache.cancel())),
     };
-    visit::walk(root, source, config, &mut walked);
+    // The walk, the text metrics and the surface queries each read the
+    // parse and nothing of one another, so a large source has them side by
+    // side where its thread has a pool to share them with: one after another
+    // they were 0.5 s of the 1.8 s a 600 KB script took, on one thread of
+    // the four its analysis had. A thread outside a pool keeps them to
+    // itself, since a `join` there would hand both to the global pool.
+    let surface = |kind: QueryKind| {
+        config
+            .query(kind)
+            .map(|query| collect_query(query, kind, source, root))
+            .unwrap_or_default()
+    };
+    // Rust and Go imports are read from their syntax below, not queried.
+    let queries_imports = !matches!(lang, Lang::Rust | Lang::Go);
+    let measure = |metrics: &mut Metrics| {
+        // Byte-level / line-level / whitespace text metrics —
+        // language-agnostic.
+        text_metrics::emit(source, metrics);
+        let imports = queries_imports.then(|| surface(QueryKind::Imports));
+        let [functions, classes] = [QueryKind::Functions, QueryKind::Classes].map(surface);
+        (imports, functions, classes)
+    };
+    let side_by_side =
+        source.len() >= SIDE_BY_SIDE_BYTES && rayon::current_thread_index().is_some();
+    let (import_rows, functions, classes) = if side_by_side {
+        let walked = &mut walked;
+        let metrics = &mut *metrics;
+        rayon::join(
+            move || visit::walk(root, source, config, walked),
+            move || measure(metrics),
+        )
+        .1
+    } else {
+        let measured = measure(metrics);
+        visit::walk(root, source, config, &mut walked);
+        measured
+    };
     // Comment metrics over the comment nodes the walk found; also fills the
     // comment-scoped string tier with their bodies.
     comment_metrics::emit(
@@ -337,22 +375,13 @@ pub(super) fn extract(
             ..QueryCollection::default()
         }
     } else {
-        config
-            .query(QueryKind::Imports)
-            .map(|query| collect_query(query, QueryKind::Imports, source, root))
-            .unwrap_or_default()
+        import_rows.unwrap_or_default()
     };
     if lang == Lang::Lua {
         for (name, _) in &mut imports.items {
             *name = escapes::decode_lua(name);
         }
     }
-    let [functions, classes] = [QueryKind::Functions, QueryKind::Classes].map(|kind| {
-        config
-            .query(kind)
-            .map(|query| collect_query(query, kind, source, root))
-            .unwrap_or_default()
-    });
     emit_query_limit_metrics(metrics, "imports", &imports);
     emit_query_limit_metrics(metrics, "functions", &functions);
     emit_query_limit_metrics(metrics, "classes", &classes);

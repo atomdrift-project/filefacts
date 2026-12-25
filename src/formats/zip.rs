@@ -19,11 +19,11 @@
 use crate::metric;
 use crate::value_key;
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value as JsonValue;
 use zip::result::ZipError;
@@ -87,25 +87,50 @@ const OPEN_READ_SLACK: u64 = 1 << 20;
 
 /// A ZIP the `zip` crate opened: over the input itself, or over a copy whose
 /// local-header signatures [`open`] restored.
-pub(super) type Archive<'a> = ZipArchive<Budgeted<Cursor<Cow<'a, [u8]>>>>;
+///
+/// A clone reads the same bytes and copies none, so members can be read
+/// from several threads at once, each through a clone of its own.
+pub(super) type Archive<'a> = ZipArchive<Budgeted<Cursor<Bytes<'a>>>>;
+
+/// The bytes an [`Archive`] is open over, shared by its clones.
+#[derive(Clone)]
+pub(super) enum Bytes<'a> {
+    Input(&'a [u8]),
+    Repaired(Arc<[u8]>),
+}
+
+impl AsRef<[u8]> for Bytes<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Input(bytes) => bytes,
+            Self::Repaired(bytes) => bytes,
+        }
+    }
+}
 
 /// A reader that fails once its shared byte budget is spent. [`open_crate`]
 /// bounds the `zip` crate's open with it and then lifts the budget: member
 /// reads after the open are bounded by their own caps.
+#[derive(Clone)]
 pub(super) struct Budgeted<R> {
     inner: R,
-    left: Rc<Cell<u64>>,
+    left: Arc<AtomicU64>,
 }
 
 impl<R: Read> Read for Budgeted<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let left = self.left.get();
+        // One reader while the budget counts, at the open. Lifted, it is
+        // more than every clone together can read.
+        let left = self.left.load(Ordering::Relaxed);
         if left == 0 && !buf.is_empty() {
             return Err(io::Error::other("zip open read budget exhausted"));
         }
         let max = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
         let n = self.inner.read(buf.get_mut(..max).unwrap_or_default())?;
-        self.left.set(left.saturating_sub(n as u64));
+        if left != u64::MAX {
+            self.left
+                .store(left.saturating_sub(n as u64), Ordering::Relaxed);
+        }
         Ok(n)
     }
 }
@@ -118,16 +143,16 @@ impl<R: Seek> Seek for Budgeted<R> {
 
 /// Open `bytes` with the `zip` crate, its reads bounded by
 /// [`OPEN_READS_PER_BYTE`] until the archive is open.
-fn open_crate(bytes: Cow<'_, [u8]>) -> Result<Archive<'_>, ZipError> {
-    let budget = (bytes.len() as u64)
+fn open_crate(bytes: Bytes<'_>) -> Result<Archive<'_>, ZipError> {
+    let budget = (bytes.as_ref().len() as u64)
         .saturating_mul(OPEN_READS_PER_BYTE)
         .saturating_add(OPEN_READ_SLACK);
-    let left = Rc::new(Cell::new(budget));
+    let left = Arc::new(AtomicU64::new(budget));
     let archive = ZipArchive::new(Budgeted {
         inner: Cursor::new(bytes),
-        left: Rc::clone(&left),
+        left: Arc::clone(&left),
     })?;
-    left.set(u64::MAX);
+    left.store(u64::MAX, Ordering::Relaxed);
     Ok(archive)
 }
 
@@ -159,7 +184,7 @@ enum Opened<'a> {
 /// read at all — the input is not a ZIP.
 fn open(bytes: &[u8]) -> Result<Opened<'_>, Error> {
     let directory = read_raw_directory(bytes);
-    let error = match open_crate(Cow::Borrowed(bytes)) {
+    let error = match open_crate(Bytes::Input(bytes)) {
         Ok(archive) => {
             // The `zip` crate defers local-header validation until a member
             // is read, so a damaged local signature would only surface when
@@ -171,7 +196,7 @@ fn open(bytes: &[u8]) -> Result<Opened<'_>, Error> {
                     .iter()
                     .any(|entry| !local_header_intact(bytes, dir, entry))
                 && let Some((repaired_bytes, repaired)) = repair_local_headers(bytes, dir)
-                && let Ok(archive) = open_crate(Cow::Owned(repaired_bytes))
+                && let Ok(archive) = open_crate(Bytes::Repaired(repaired_bytes.into()))
             {
                 return Ok(Opened::Archive {
                     archive,
@@ -195,7 +220,7 @@ fn open(bytes: &[u8]) -> Result<Opened<'_>, Error> {
         return Ok(Opened::LocalHeaders { error, headers });
     };
     if let Some((repaired_bytes, repaired)) = repair_local_headers(bytes, &directory)
-        && let Ok(archive) = open_crate(Cow::Owned(repaired_bytes))
+        && let Ok(archive) = open_crate(Bytes::Repaired(repaired_bytes.into()))
     {
         tracing::debug!(
             target: "filefacts::zip",

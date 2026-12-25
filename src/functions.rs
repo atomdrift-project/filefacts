@@ -10,7 +10,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rayon::iter::{IntoParallelIterator as _, ParallelIterator as _};
+use rayon::iter::{
+    IndexedParallelIterator as _, IntoParallelIterator as _, IntoParallelRefIterator as _,
+    ParallelIterator as _,
+};
 
 use crate::metric;
 use crate::output::Metrics;
@@ -113,16 +116,26 @@ pub(crate) fn recover(
     } else {
         count(&STATS.recovered);
     }
+    // Reading every reference of every function for the few that call
+    // through a slot took one thread 0.4 s on a 148 MB Go binary; the
+    // functions are read at once and the slots kept in their order, so a
+    // slot is still named by its first call.
+    let slots: Vec<(u64, &str)> = recovery
+        .functions
+        .par_iter()
+        .with_min_len(FUNCTIONS_PER_JOB)
+        .flat_map_iter(|function| {
+            function.refs.iter().filter_map(|r| match r.to {
+                binform::Dest::Slot { addr, .. } if r.kind == binform::RefKind::Call => {
+                    Some((addr, recovery.name(image, r.to)?))
+                }
+                _ => None,
+            })
+        })
+        .collect();
     let mut targets = HashMap::new();
-    for function in &recovery.functions {
-        for r in &function.refs {
-            if r.kind == binform::RefKind::Call
-                && let binform::Dest::Slot { addr, .. } = r.to
-                && let Some(name) = recovery.name(image, r.to)
-            {
-                targets.entry(addr).or_insert_with(|| name.to_owned());
-            }
-        }
+    for (addr, name) in slots {
+        targets.entry(addr).or_insert_with(|| name.to_owned());
     }
     let (syscalls, call_args) = syscall_facts(image, &mut recovery);
     Some(Native {
@@ -400,6 +413,13 @@ fn anonymous(entry: u64) -> String {
     format!("fcn.{entry:08x}")
 }
 
+/// The length of [`anonymous`]'s name for `entry`: the prefix and at least
+/// eight hexadecimal digits.
+fn anonymous_len(entry: u64) -> usize {
+    let digits = entry.bit_width().div_ceil(4).max(8);
+    "fcn.".len() + digits as usize
+}
+
 impl Functions {
     /// Function ranges as `(entry_va, size)`, for correlating native
     /// byte-pattern facts with their containing functions.
@@ -435,65 +455,166 @@ impl Functions {
         Some(function.name.clone().unwrap_or_else(|| anonymous(to)))
     }
 
+    /// The length of [`target`](Self::target)'s name, without building it.
+    fn target_len(&self, to: u64) -> Option<usize> {
+        if let Some(name) = self.targets.get(&to) {
+            return Some(name.len());
+        }
+        let function = self.recovery.function(to)?;
+        Some(match &function.name {
+            Some(name) => name.len(),
+            None => anonymous_len(to),
+        })
+    }
+
     /// Push the functions and their calls into the typed views, and emit the
     /// `binary.*` function metrics. Fills only views the format parser left
     /// empty. Returns how many functions it added.
     pub(crate) fn apply(&self, symbols: &mut crate::Symbols, metrics: &mut Metrics) -> u32 {
-        use crate::output::{Symbol, SymbolKind};
-        let had_functions = crate::formats::common::has_functions(symbols);
-        let had_calls = symbols.iter_kind(SymbolKind::Call).next().is_some();
+        self.apply_within(symbols, metrics, MAX_RESOLVED_NAME_BYTES)
+    }
+
+    /// [`apply`](Self::apply), copying at most `budget` bytes of names.
+    fn apply_within(
+        &self,
+        symbols: &mut crate::Symbols,
+        metrics: &mut Metrics,
+        budget: usize,
+    ) -> u32 {
+        use crate::output::SymbolKind;
         let functions = &self.recovery.functions;
-        let mut budget = MAX_RESOLVED_NAME_BYTES;
+        let name_functions =
+            !crate::formats::common::has_functions(symbols) && !functions.is_empty();
+        let name_calls = symbols.iter_kind(SymbolKind::Call).next().is_none();
+        // Each view names every call once. When the budget covers all of
+        // them no name is refused, so no function's symbols depend on the
+        // ones before it and all can be built at once. One thread took
+        // 0.9 s over the 148 MB Go binary that motivated this, with the
+        // rest of the scan waiting on it.
+        let call_names = |function: &binform::Function| {
+            function
+                .refs
+                .iter()
+                .filter(|r| r.kind == binform::RefKind::Call)
+                .filter_map(|r| self.target_len(r.addr()))
+                .fold(0_usize, usize::saturating_add)
+        };
+        let per_view = functions
+            .par_iter()
+            .with_min_len(FUNCTIONS_PER_JOB)
+            .map(call_names)
+            .reduce(|| 0, usize::saturating_add);
+        let views = usize::from(name_functions) + usize::from(name_calls);
+        if per_view.saturating_mul(views) > budget {
+            return self.apply_in_turn(symbols, metrics, budget, name_functions, name_calls);
+        }
+        let mut added = 0_u32;
+        if name_functions {
+            symbols.par_extend(
+                functions
+                    .par_iter()
+                    .with_min_len(FUNCTIONS_PER_JOB)
+                    .map(|function| function_symbol(function, |to| self.target(to))),
+            );
+            added = u32::try_from(functions.len()).unwrap_or(u32::MAX);
+            emit_metrics(functions, metrics);
+        }
+        if name_calls {
+            symbols.par_extend(
+                functions
+                    .par_iter()
+                    .with_min_len(FUNCTIONS_PER_JOB)
+                    .flat_map_iter(|function| {
+                        function
+                            .refs
+                            .iter()
+                            .filter(|r| r.kind == binform::RefKind::Call)
+                            .map(|r| self.call_symbol(r, self.target(r.addr())))
+                    }),
+            );
+        }
+        added
+    }
+
+    /// [`apply_within`](Self::apply_within) one function after another, for
+    /// when the budget runs out part of the way: which names it still
+    /// covers depends on every name copied before.
+    fn apply_in_turn(
+        &self,
+        symbols: &mut crate::Symbols,
+        metrics: &mut Metrics,
+        mut budget: usize,
+        name_functions: bool,
+        name_calls: bool,
+    ) -> u32 {
+        let functions = &self.recovery.functions;
         let mut resolve = |to: u64| -> Option<String> {
             let name = self.target(to)?;
             budget = budget.checked_sub(name.len())?;
             Some(name)
         };
         let mut added = 0_u32;
-        if !had_functions && !functions.is_empty() {
+        if name_functions {
             for function in functions {
-                let callees: Vec<String> = function
-                    .refs
-                    .iter()
-                    .filter(|r| r.kind == binform::RefKind::Call)
-                    .filter_map(|r| resolve(r.addr()))
-                    .filter(|name| !name.is_empty())
-                    .collect();
-                symbols.push(Symbol::Function {
-                    name: function
-                        .name
-                        .clone()
-                        .filter(|name| !name.is_empty())
-                        .unwrap_or_else(|| anonymous(function.entry)),
-                    offset: Some(function.entry),
-                    complexity: Some(function.complexity),
-                    callees,
-                });
+                symbols.push(function_symbol(function, &mut resolve));
                 added = added.saturating_add(1);
             }
             emit_metrics(functions, metrics);
         }
-        // Direct calls, in the same typed Call view source formats use.
-        // Jumps and branches describe control flow inside a function, not an
-        // invocation, and are left out.
-        if !had_calls {
+        if name_calls {
             for function in functions {
                 for r in &function.refs {
                     if r.kind == binform::RefKind::Call {
-                        symbols.push(Symbol::Call {
-                            target: resolve(r.addr()),
-                            args: self
-                                .call_args
-                                .get(&r.from)
-                                .map(|values| call_arguments(values))
-                                .unwrap_or_default(),
-                            offset: Some(r.from),
-                        });
+                        symbols.push(self.call_symbol(r, resolve(r.addr())));
                     }
                 }
             }
         }
         added
+    }
+
+    /// The direct call `r`, in the same typed Call view source formats use.
+    /// Jumps and branches describe control flow inside a function, not an
+    /// invocation, and are left out by the callers.
+    fn call_symbol(&self, r: &binform::Ref, target: Option<String>) -> crate::output::Symbol {
+        crate::output::Symbol::Call {
+            target,
+            args: self
+                .call_args
+                .get(&r.from)
+                .map(|values| call_arguments(values))
+                .unwrap_or_default(),
+            offset: Some(r.from),
+        }
+    }
+}
+
+/// Fewest functions worth a job of their own: naming one is a few hash
+/// lookups and short copies.
+const FUNCTIONS_PER_JOB: usize = 64;
+
+/// `function` and the callees `resolve` names.
+fn function_symbol(
+    function: &binform::Function,
+    resolve: impl FnMut(u64) -> Option<String>,
+) -> crate::output::Symbol {
+    let callees: Vec<String> = function
+        .refs
+        .iter()
+        .filter(|r| r.kind == binform::RefKind::Call)
+        .map(binform::Ref::addr)
+        .filter_map(resolve)
+        .filter(|name| !name.is_empty())
+        .collect();
+    crate::output::Symbol::Function {
+        name: function
+            .name
+            .clone()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| anonymous(function.entry)),
+        offset: Some(function.entry),
+        complexity: Some(function.complexity),
+        callees,
     }
 }
 

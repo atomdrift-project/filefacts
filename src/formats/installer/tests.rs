@@ -177,7 +177,7 @@ fn emits_the_kind_and_marker() {
     let mut data = pe_stub();
     data.extend_from_slice(INNO_MARKER);
     let mut values = Values::new();
-    emit(&data, &[], &mut values);
+    emit(&data, &[], None, &mut values);
     assert_eq!(
         values.get("binary.installer.kind"),
         Some(&JsonValue::from("inno"))
@@ -185,6 +185,38 @@ fn emits_the_kind_and_marker() {
     assert_eq!(
         values.get("binary.installer.marker_offset"),
         Some(&JsonValue::from(256))
+    );
+}
+
+/// A search a reader ran ahead is the one `emit` reports, and `emit` leaves
+/// its own where none was run: the bytes are searched once either way.
+#[test]
+fn emit_shares_one_search_with_a_reader_ahead() {
+    let mut data = pe_stub();
+    data.extend_from_slice(INNO_MARKER);
+    let plain = {
+        let mut values = Values::new();
+        emit(&data, &[], None, &mut values);
+        values
+    };
+
+    // Left by `emit` for a reader who comes after.
+    let slot = std::sync::OnceLock::new();
+    let mut values = Values::new();
+    emit(&data, &[], Some(&slot), &mut values);
+    assert_eq!(slot.get(), Some(&find(&data, &[])));
+    assert_eq!(
+        values.get("binary.installer"),
+        plain.get("binary.installer")
+    );
+
+    // Read by `emit` where a reader came first: other bytes prove it was
+    // not searched for again.
+    let mut values = Values::new();
+    emit(&pe_stub(), &[], Some(&slot), &mut values);
+    assert_eq!(
+        values.get("binary.installer.kind"),
+        Some(&JsonValue::from("inno"))
     );
 }
 
@@ -196,7 +228,7 @@ fn pyinstaller_reports_the_cookie_python_version() {
         data.extend_from_slice(&[0; 12]);
         data.extend_from_slice(&encoded.to_be_bytes());
         let mut values = Values::new();
-        emit(&data, &[], &mut values);
+        emit(&data, &[], None, &mut values);
         assert_eq!(
             values.get("binary.installer.python_version"),
             Some(&JsonValue::from(version))
@@ -206,7 +238,7 @@ fn pyinstaller_reports_the_cookie_python_version() {
     data.extend_from_slice(PYINSTALLER_COOKIE);
     data.extend_from_slice(&[0xff; 16]);
     let mut values = Values::new();
-    emit(&data, &[], &mut values);
+    emit(&data, &[], None, &mut values);
     assert_eq!(values.get("binary.installer.python_version"), None);
 }
 

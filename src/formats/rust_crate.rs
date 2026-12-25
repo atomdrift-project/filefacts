@@ -30,7 +30,14 @@ pub(super) fn extract(bytes: &[u8], ctx: ExtractCtx<'_>) -> Result<(), Error> {
     if let Some(manifest) = cargo_toml(bytes, values, errors) {
         emit(&manifest, values);
     }
-    super::tar::extract(bytes, FileType::Crate, values, metrics, archive_members)
+    super::tar::extract(
+        bytes,
+        FileType::Crate,
+        None,
+        values,
+        metrics,
+        archive_members,
+    )
 }
 
 /// Read and parse `{name}-{version}/Cargo.toml` from the gzipped crate.

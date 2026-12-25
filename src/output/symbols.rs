@@ -417,6 +417,14 @@ impl Symbols {
         self.0.push(symbol);
     }
 
+    /// Add what `symbols` yields after the ones held, in its order.
+    pub(crate) fn par_extend(
+        &mut self,
+        symbols: impl rayon::iter::ParallelIterator<Item = Symbol>,
+    ) {
+        rayon::iter::ParallelExtend::par_extend(&mut self.0, symbols);
+    }
+
     /// Keep only the symbols `keep` accepts.
     pub(crate) fn retain(&mut self, keep: impl FnMut(&Symbol) -> bool) {
         self.0.retain(keep);

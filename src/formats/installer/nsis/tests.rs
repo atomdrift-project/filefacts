@@ -382,7 +382,7 @@ fn installer_values_include_the_script() {
     let mut data = non_solid(&header, &lzma(&header));
     data.extend_from_slice(b"Nullsoft Install System");
     let mut values = crate::output::Values::default();
-    super::super::emit(&data, &[], &mut values);
+    super::super::emit(&data, &[], None, &mut values);
     let installer = values
         .lookup(crate::value_key!("binary.installer"))
         .unwrap();
@@ -466,7 +466,7 @@ fn an_undecoded_script_reports_the_reason() {
     let mut data = installer(100, &bzip2);
     data.extend_from_slice(b"Nullsoft Install System");
     let mut values = crate::output::Values::default();
-    super::super::emit(&data, &[], &mut values);
+    super::super::emit(&data, &[], None, &mut values);
     let installer = values.get("binary.installer").unwrap();
     assert!(installer.get("script").is_none());
     let reason = installer["script_error"].as_str().unwrap();
@@ -488,7 +488,7 @@ fn a_planted_installshield_stream_does_not_hide_the_script() {
     data.resize(at + 46 + 24, 0);
     data.push(b'a');
     let mut values = crate::output::Values::default();
-    super::super::emit(&data, &[], &mut values);
+    super::super::emit(&data, &[], None, &mut values);
     let installer = values.get("binary.installer").unwrap();
     assert_eq!(installer["kind"], json!("nsis"));
     assert_eq!(installer["script"]["exec"], json!([RUNDLL]));

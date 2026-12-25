@@ -161,6 +161,24 @@ pub(crate) struct ExtractCtx<'a> {
     /// Any repeating-XOR payload identification recovered (see
     /// [`crate::FileId::xor_payload`]), recorded as generic `xor.*` facts.
     pub(crate) xor_payload: Option<crate::fileid::XorPayload>,
+    /// The searches of these bytes shared with a reader who may ask for
+    /// them before extraction gets there (see [`Ahead`]).
+    pub(crate) ahead: Option<&'a Ahead>,
+}
+
+/// Searches of a file's bytes that a reader may ask for before its
+/// extraction gets to them ([`crate::ParsedFile::embedded_ahead`],
+/// [`crate::ParsedFile::installer_ahead`]): whoever comes first searches,
+/// and the other reads that result, so neither is run twice.
+#[derive(Default)]
+pub(crate) struct Ahead {
+    /// The embedded-executable scan of the bytes.
+    pub(crate) embedded: std::sync::OnceLock<Vec<embedded::EmbeddedBinary>>,
+    /// The installers of a PE, told from every image of `embedded`.
+    pub(crate) installer: std::sync::OnceLock<installer::Found>,
+    /// What a compressed tar inflates to, where the caller that unpacks it
+    /// shares its inflation ([`crate::ParsedFile::inflating`]).
+    pub(crate) inflated: crate::inflated::Offered,
 }
 
 impl ExtractCtx<'_> {
@@ -181,6 +199,7 @@ impl ExtractCtx<'_> {
             basename: self.basename,
             xor_pe_key: self.xor_pe_key,
             xor_payload: self.xor_payload,
+            ahead: self.ahead,
         }
     }
 }
@@ -219,6 +238,7 @@ impl Sinks {
             basename: None,
             xor_pe_key: None,
             xor_payload: None,
+            ahead: None,
         }
     }
 }
@@ -318,6 +338,9 @@ fn extract_format(
     archive_text: bool,
     mut ctx: ExtractCtx<'_>,
 ) -> Result<(), Error> {
+    // What the caller inflates of this file, if it shares that: read from
+    // here on, and no longer offered.
+    let inflated = ctx.ahead.and_then(|ahead| ahead.inflated.begin());
     if let Some(key) = ctx.xor_pe_key {
         generic::extract_xor_pe(key, ctx.values, ctx.metrics);
     }
@@ -472,6 +495,7 @@ fn extract_format(
         | FileType::Xbps => tar::extract(
             bytes,
             file_type,
+            inflated.as_deref(),
             ctx.values,
             ctx.metrics,
             ctx.archive_members,
@@ -495,6 +519,7 @@ fn extract_format(
             tar::extract(
                 bytes,
                 file_type,
+                None,
                 ctx.values,
                 ctx.metrics,
                 ctx.archive_members,
@@ -509,6 +534,7 @@ fn extract_format(
             tar::extract(
                 bytes,
                 file_type,
+                None,
                 ctx.values,
                 ctx.metrics,
                 ctx.archive_members,
@@ -529,6 +555,7 @@ fn extract_format(
             tar::extract(
                 bytes,
                 file_type,
+                None,
                 ctx.values,
                 ctx.metrics,
                 ctx.archive_members,
@@ -981,9 +1008,19 @@ fn extract_format(
         let signature = (file_type == FileType::Pe)
             .then(|| pe_certificate_range(ctx.values, bytes.len()))
             .flatten();
-        let embedded = embedded::emit(bytes, signature, ctx.values, ctx.metrics);
+        let scan = ctx.ahead.map(|ahead| &ahead.embedded);
+        let embedded = embedded::emit(bytes, signature, scan, ctx.values, ctx.metrics);
         if file_type == FileType::Pe {
-            installer::emit(bytes, &embedded, ctx.values);
+            // The shared search is told from every image of the scan: it is
+            // this one's only when the certificate table held none of them.
+            let whole = |scan: &std::sync::OnceLock<Vec<_>>| {
+                scan.get().map(Vec::len) == Some(embedded.len())
+            };
+            let shared = ctx
+                .ahead
+                .filter(|ahead| whole(&ahead.embedded))
+                .map(|ahead| &ahead.installer);
+            installer::emit(bytes, &embedded, shared, ctx.values);
         } else if file_type == FileType::Elf {
             installer::emit_python_bundle(bytes, &embedded, ctx.values);
         }
@@ -1010,7 +1047,7 @@ fn extract_format(
     // WordPress plugin header or an autoconf AC_INIT. Self-gates by type,
     // reads only a bounded set of members; the normalizer folds `source.*`
     // in below.
-    source_meta::extract(bytes, file_type, ctx.values);
+    source_meta::extract(bytes, file_type, inflated.as_deref(), ctx.values);
 
     result
 }

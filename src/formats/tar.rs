@@ -56,6 +56,7 @@ const AGGS: &[Agg] = &[
 pub(super) fn extract(
     bytes: &[u8],
     file_type: FileType,
+    inflated: Option<&crate::inflated::Shared>,
     values: &mut Values,
     metrics: &mut Metrics,
     archive_members: &mut Vec<ArchiveMember>,
@@ -89,6 +90,11 @@ pub(super) fn extract(
     let decoder: Box<dyn Read + '_> = match (file_type, compression) {
         (FileType::ApkAlpine, _) => return Ok(()),
         (_, Compression::Gzip) => Box::new(flate2::read::GzDecoder::new(bytes)),
+        // A caller inflating the same `.tar.xz` shares what it makes.
+        (FileType::TarXz, Compression::Xz) if inflated.is_some() => match inflated {
+            Some(shared) => Box::new(shared.reader(|| Box::new(xz_decoder(bytes)))),
+            None => Box::new(xz_decoder(bytes)),
+        },
         (_, Compression::Xz) => Box::new(xz_decoder(bytes)),
         (_, Compression::Zstd) => match zstd_decoder(bytes) {
             Ok(decoder) => Box::new(decoder),

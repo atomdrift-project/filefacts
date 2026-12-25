@@ -155,12 +155,18 @@ fn members_are_parsed_once_and_flow_shares_one_budget() {
         file("p/c_darwin.go", "package p\nfunc D(){}\n"),
         file("p/a_test.go", "package p\nfunc T(){}\n"),
     ];
-    let parses = crate::formats::source::parse::PARSES.get();
-    let result = context(&members);
-    assert_eq!(
-        crate::formats::source::parse::PARSES.get() - parses,
-        members.len()
-    );
+    // The count is a thread's own, and a package's members are parsed side
+    // by side: on a pool of one thread every parse is that thread's.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let (result, parsed) = pool.install(|| {
+        let parses = crate::formats::source::parse::PARSES.get();
+        let result = context(&members);
+        (result, crate::formats::source::parse::PARSES.get() - parses)
+    });
+    assert_eq!(parsed, members.len());
     assert!(result.packages.len() > 4, "{:?}", result.packages);
     assert!(!result.truncated);
     for package in &result.packages {
@@ -205,4 +211,65 @@ fn many_plus_build_lines_do_not_overflow_the_stack() {
     };
     assert_eq!(package.members, ["p/a.go"]);
     assert_eq!(package.platforms, ports(&["linux", "android"]));
+}
+
+/// Packages analysed ahead of their turn report what packages analysed in
+/// turn do, whatever the step budget cuts short and however few variants the
+/// variant budget leaves room for.
+#[test]
+fn packages_analysed_ahead_match_packages_analysed_in_turn() {
+    let sender = "package p\nimport \"net/http\"\nfunc send(d string){http.Post(u,\"t\",d)}\n";
+    let caller = "package p\nimport \"os\"\nfunc init(){send(os.Getenv(\"GITHUB_TOKEN\"))}\n";
+    let paths: Vec<(String, String, String)> = (0..12)
+        .map(|i| {
+            (
+                format!("m/d{i:02}/a.go"),
+                format!("m/d{i:02}/b_linux.go"),
+                format!("m/d{i:02}/a_test.go"),
+            )
+        })
+        .collect();
+    let mut members = Vec::new();
+    for (a, b, test) in &paths {
+        members.push(file(a, sender));
+        members.push(file(b, caller));
+        members.push(file(test, "package p\nfunc T(){send(\"x\")}\n"));
+    }
+    members.push(file("m/broken/a.go", "package q\nfunc (((\n"));
+    let complete = Coverage::Complete;
+    let unbounded = source_context(&members, complete, &ContextLimits::default(), None, false);
+    assert!(
+        unbounded.packages.len() > 24,
+        "{:?}",
+        unbounded.packages.len()
+    );
+    let mut cut = 0;
+    for steps in (0..400).chain((400..6000).step_by(97)) {
+        let mut limits = ContextLimits::default();
+        limits.max_flow_steps = steps;
+        let in_turn = source_context(&members, complete, &limits, None, false);
+        let ahead = source_context(&members, complete, &limits, None, true);
+        assert_eq!(ahead, in_turn, "{steps} steps");
+        cut += usize::from(in_turn != unbounded);
+    }
+    // Both sides of the budget were covered: runs it cut short and runs it
+    // did not.
+    assert!(cut > 100 && cut < 460, "{cut}");
+    for room in 0..unbounded.packages.len() + 2 {
+        let mut limits = ContextLimits::default();
+        limits.max_go_packages = room;
+        let in_turn = source_context(&members, complete, &limits, None, false);
+        let ahead = source_context(&members, complete, &limits, None, true);
+        assert_eq!(ahead, in_turn, "room for {room}");
+        assert_eq!(
+            in_turn.truncated,
+            room < unbounded.packages.len() || unbounded.truncated
+        );
+    }
+    let cancelled = AtomicBool::new(true);
+    let limits = ContextLimits::default();
+    assert_eq!(
+        source_context(&members, complete, &limits, Some(&cancelled), true),
+        source_context(&members, complete, &limits, Some(&cancelled), false),
+    );
 }

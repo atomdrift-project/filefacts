@@ -45,7 +45,7 @@ pub(super) fn extract(bytes: &[u8], ctx: ExtractCtx<'_>) -> Result<(), Error> {
     if let Some(manifest) = package_json(bytes, values, errors) {
         emit(&manifest, values, metrics);
     }
-    super::tar::extract(bytes, FileType::Npm, values, metrics, archive_members)
+    super::tar::extract(bytes, FileType::Npm, None, values, metrics, archive_members)
 }
 
 /// Read and parse `package/package.json` from a gzipped npm tarball.

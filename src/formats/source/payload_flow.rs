@@ -343,6 +343,16 @@ impl<'c> Budget<'c> {
         Self { steps, cancel }
     }
 
+    /// Steps still to take.
+    pub(crate) fn left(&self) -> usize {
+        self.steps
+    }
+
+    /// Give up `steps`, which an analysis took on a budget of its own.
+    pub(crate) fn take(&mut self, steps: usize) {
+        self.steps = self.steps.saturating_sub(steps);
+    }
+
     /// No step is left, or the caller cancelled.
     fn spent(&self) -> bool {
         self.steps == 0 || self.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))

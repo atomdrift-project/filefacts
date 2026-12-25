@@ -72,7 +72,7 @@ pub(super) struct Signed {
 /// Read and verify `zip`'s signature blocks under `scheme`. Caps hit go to
 /// `limits`; blocks that will not read are reported once, in aggregate, to
 /// `errors`.
-pub(super) fn read<R: Read + Seek>(
+pub(super) fn read<R: Read + Seek + Clone + Sync>(
     zip: &mut ::zip::ZipArchive<R>,
     scheme: Scheme,
     limits: &mut Limits,

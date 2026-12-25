@@ -425,7 +425,7 @@ fn emits_entries_and_count() {
     let mut buf = vec![0u8; 4096];
     make_synthetic_pe(&mut buf, 1024);
     let (mut values, mut metrics) = (Values::new(), Metrics::new());
-    emit(&buf, None, &mut values, &mut metrics);
+    emit(&buf, None, None, &mut values, &mut metrics);
     assert_eq!(metrics.get("binary.embedded_binaries"), Some(1.0));
     let entry = &values
         .get("binary.embedded")
@@ -442,7 +442,7 @@ fn images_inside_the_signature_are_not_payloads() {
     let mut buf = vec![0u8; 4096];
     make_synthetic_pe(&mut buf, 1024);
     let (mut values, mut metrics) = (Values::new(), Metrics::new());
-    emit(&buf, Some(1000..2000), &mut values, &mut metrics);
+    emit(&buf, Some(1000..2000), None, &mut values, &mut metrics);
     assert!(values.get("binary.embedded").is_none());
     assert_eq!(metrics.get("binary.embedded_binaries"), None);
 }
@@ -493,4 +493,80 @@ fn installer_markers_apply_to_the_stubs_before_them() {
     assert_eq!(formats[0], (1024, None, false));
     assert_eq!(formats[1], (near, Some("inno"), true));
     assert_eq!((formats[2].0, formats[2].1), (after, None));
+}
+
+/// What an ELF carries is the same list asked for ahead of its extraction
+/// and read from it, and asking ahead runs neither the extraction nor, once
+/// it does run, a second scan of the bytes.
+#[test]
+fn elf_images_ahead_are_the_ones_extraction_lists() {
+    let mut host = Vec::new();
+    make_synthetic_elf(&mut host, 0);
+    make_synthetic_elf(&mut host, 0x4000);
+    let parsed = crate::OpenOptions::new().cache(false).open(&host);
+    assert_eq!(parsed.fileid().file_type(), crate::FileType::Elf);
+
+    let ahead = parsed
+        .embedded_ahead()
+        .expect("an ELF that is no core dump");
+    assert_eq!(parsed.parse_count(), 0, "asking ahead does not extract");
+    assert_eq!(
+        ahead.iter().map(|image| image.offset).collect::<Vec<_>>(),
+        [0x4000]
+    );
+
+    let listed: Vec<(u64, u64, String)> = parsed
+        .values()
+        .get("binary.embedded")
+        .and_then(serde_json::Value::as_array)
+        .expect("extraction lists the image")
+        .iter()
+        .map(|entry| {
+            (
+                entry["offset"].as_u64().unwrap(),
+                entry["size"].as_u64().unwrap(),
+                entry["kind"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let asked: Vec<(u64, u64, String)> = ahead
+        .iter()
+        .map(|image| {
+            (
+                image.offset as u64,
+                image.size as u64,
+                image.family.to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(asked, listed);
+    assert_eq!(
+        parsed.embedded_ahead(),
+        Some(ahead),
+        "one scan, asked twice"
+    );
+}
+
+/// A core dump's memory holds the images it ran, so extraction lists none;
+/// nor is anything but an ELF answered ahead, a PE's list waiting on its
+/// certificate table.
+#[test]
+fn only_an_elf_that_is_no_core_dump_is_answered_ahead() {
+    let mut core = Vec::new();
+    make_synthetic_elf(&mut core, 0);
+    make_synthetic_elf(&mut core, 0x4000);
+    core[16..18].copy_from_slice(&4u16.to_le_bytes());
+    let parsed = crate::OpenOptions::new().cache(false).open(&core);
+    assert_eq!(parsed.fileid().file_type(), crate::FileType::Elf);
+    assert!(parsed.embedded_ahead().is_none());
+    assert!(parsed.values().get("binary.embedded").is_none());
+
+    let text = b"#!/bin/sh\necho hi\n";
+    assert!(
+        crate::OpenOptions::new()
+            .cache(false)
+            .open(text)
+            .embedded_ahead()
+            .is_none()
+    );
 }

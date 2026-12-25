@@ -54,13 +54,32 @@ const NUITKA_MAX_TABLE: u64 = 16 * 1024 * 1024;
 const CABINET: &[u8] = b"MSCF";
 
 /// Emit `binary.installer` for the PE `data`, given its embedded images.
-pub(crate) fn emit(data: &[u8], embedded: &[EmbeddedBinary], values: &mut Values) {
-    let Some((kind, marker_offset)) = detect(data, embedded) else {
+///
+/// `ahead` holds the search when a reader already ran it over the same
+/// bytes and images, and receives it otherwise: each marker is a pass over
+/// the whole file, and a 60 MB bundle was searched three times.
+pub(crate) fn emit(
+    data: &[u8],
+    embedded: &[EmbeddedBinary],
+    ahead: Option<&std::sync::OnceLock<Found>>,
+    values: &mut Values,
+) {
+    let own;
+    let found = match ahead {
+        Some(ahead) => ahead.get_or_init(|| find(data, embedded)),
+        None => {
+            own = find(data, embedded);
+            &own
+        }
+    };
+    let Some((kind, marker_offset)) = found.chosen else {
         return;
     };
     let mut obj = describe(data, kind, marker_offset);
-    let also: Vec<JsonValue> = windows_installers(data, embedded)
-        .into_iter()
+    let also: Vec<JsonValue> = found
+        .windows
+        .iter()
+        .copied()
         .filter(|&(other, _)| other != kind)
         .map(|(other, at)| (other, describe(data, other, Some(at))))
         // Inno's banner alone is only text; its setup block has checksums.
@@ -172,14 +191,37 @@ fn pyinstaller_python_version(data: &[u8], cookie: usize) -> Option<String> {
     (2..=3).contains(&major).then(|| format!("{major}.{minor}"))
 }
 
+/// What a search of a PE for the installers it carries found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Found {
+    /// Each Windows installer format present, most telling first.
+    windows: Vec<(&'static str, usize)>,
+    /// The installer `binary.installer` names: its kind and the offset of
+    /// the marker its data starts at.
+    pub(crate) chosen: Option<(&'static str, Option<usize>)>,
+}
+
+/// Search the PE `data` for installers outside its `embedded` images.
+pub(crate) fn find(data: &[u8], embedded: &[EmbeddedBinary]) -> Found {
+    let windows = windows_installers(data, embedded);
+    let chosen = match windows.first() {
+        Some(&(kind, at)) => Some((kind, Some(at))),
+        None => detect_other(data, embedded),
+    };
+    Found { windows, chosen }
+}
+
 /// The installer kind and the offset of the marker its data starts at.
+#[cfg(test)]
 pub(crate) fn detect(
     data: &[u8],
     embedded: &[EmbeddedBinary],
 ) -> Option<(&'static str, Option<usize>)> {
-    if let Some(&(kind, at)) = windows_installers(data, embedded).first() {
-        return Some((kind, Some(at)));
-    }
+    find(data, embedded).chosen
+}
+
+/// The installer of a PE that holds none of [`windows_installers`].
+fn detect_other(data: &[u8], embedded: &[EmbeddedBinary]) -> Option<(&'static str, Option<usize>)> {
     if let Some(at) = marker_outside(data, NSIS_DEADBEEF, embedded)
         && NSIS_STRINGS
             .iter()

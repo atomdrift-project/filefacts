@@ -172,3 +172,98 @@ fn overlapping_extents_are_walked_to_the_next_entry() {
     let mut ordinary = recovery(vec![sized(0x1000, 0x40), sized(0x1030, 0x20)]);
     assert_eq!(walkable(&mut ordinary, sizes), [0x40, 0x20]);
 }
+
+/// Naming every function's calls at once gives what naming them one function
+/// after another does, and a budget that cannot cover every name is spent in
+/// that order.
+#[test]
+fn symbols_built_at_once_match_symbols_built_in_turn() {
+    let call = |from, to| binform::Ref::new(from, binform::Dest::Code(to), binform::RefKind::Call);
+    let jump = |from, to| binform::Ref::new(from, binform::Dest::Code(to), binform::RefKind::Jump);
+    // Entries on both sides of eight hexadecimal digits, where the
+    // anonymous name grows.
+    let entry = |i: u64| 0x1000 + i * 0x0400_0000;
+    let count = 300_u64;
+    let listed: Vec<binform::Function> = (0..count)
+        .map(|i| {
+            let refs = (0..i % 7)
+                .flat_map(|j| {
+                    let from = entry(i) + 4 * j;
+                    let to = entry((i * 31 + j * 17) % (count + 40));
+                    [
+                        call(from, to),
+                        jump(from + 1, to),
+                        call(from + 2, 0x9000 + j),
+                    ]
+                })
+                .collect();
+            let mut function = function(entry(i), 1, refs);
+            function.name = match i % 5 {
+                0 => Some(format!("named_{i}")),
+                1 => Some(String::new()),
+                _ => None,
+            };
+            function
+        })
+        .collect();
+    let functions = Functions {
+        recovery: recovery(listed),
+        targets: HashMap::from([
+            (0x9000, "connect".to_string()),
+            (0x9002, String::new()),
+            (0x9003, "execve".to_string()),
+        ]),
+        call_args: HashMap::from([(entry(3), vec![binform::Value::Int(7)])]),
+    };
+    for to in (0..count + 40).map(entry).chain(0x9000..0x9008) {
+        assert_eq!(
+            functions.target_len(to),
+            functions.target(to).map(|name| name.len()),
+            "{to:#x}"
+        );
+    }
+    let in_turn = |budget: usize, seed: &crate::Symbols| {
+        let (mut symbols, mut metrics) = (seed.clone(), Metrics::default());
+        let functions_wanted = !crate::formats::common::has_functions(&symbols);
+        let calls_wanted = symbols
+            .iter_kind(crate::output::SymbolKind::Call)
+            .next()
+            .is_none();
+        let added = functions.apply_in_turn(
+            &mut symbols,
+            &mut metrics,
+            budget,
+            functions_wanted,
+            calls_wanted,
+        );
+        (added, symbols, metrics)
+    };
+    let within = |budget: usize, seed: &crate::Symbols| {
+        let (mut symbols, mut metrics) = (seed.clone(), Metrics::default());
+        let added = functions.apply_within(&mut symbols, &mut metrics, budget);
+        (added, symbols, metrics)
+    };
+    let empty = crate::Symbols::default();
+    let unbounded = in_turn(usize::MAX, &empty);
+    assert_eq!(unbounded.0, 300);
+    let mut refused = 0;
+    for budget in (0..40).chain((40..30_000).step_by(211)).chain([usize::MAX]) {
+        let expected = in_turn(budget, &empty);
+        assert_eq!(within(budget, &empty), expected, "budget {budget}");
+        refused += usize::from(expected != unbounded);
+    }
+    // Budgets on both sides of what every name takes were tried.
+    assert!(refused > 40 && refused < 180, "{refused}");
+    // A view the format parser filled is left as it is.
+    let mut with_call = crate::Symbols::default();
+    with_call.push(crate::output::Symbol::Call {
+        target: None,
+        args: Vec::new(),
+        offset: Some(1),
+    });
+    assert_eq!(
+        within(usize::MAX, &with_call),
+        in_turn(usize::MAX, &with_call)
+    );
+    assert_eq!(within(usize::MAX, &with_call).1.len(), 301);
+}

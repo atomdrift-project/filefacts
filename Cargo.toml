@@ -125,13 +125,18 @@ roxmltree = "0.21.3"  # 0.21.2 parses nested elements iteratively (deep-XML stac
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # Bounded Base64 transforms in reconstructed image-pixel payloads.
 base64 = "0.23"
-# Pure-Rust LZMA and xz decoders: 7z encoded headers and `.tar.xz` package
-# members (dpkg's default control compression). Its `xz` feature verifies
-# SHA-256 stream checksums with `sha2` 0.11, so the tree carries `sha2` 0.11
-# beside the 0.10 below until `rsa`, `p256`/`p384` and `cms` ship releases on
-# `digest` 0.11; the alternatives (`lzma-rs`, `xz2`) lack either a `Read`
-# decoder with a memory limit or a pure-Rust build.
+# Pure-Rust LZMA decoder: 7z encoded headers and installer payloads. Its `xz`
+# feature verifies SHA-256 stream checksums with `sha2` 0.11, so the tree
+# carries `sha2` 0.11 beside the 0.10 below until `rsa`, `p256`/`p384` and
+# `cms` ship releases on `digest` 0.11.
 lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
+# xz streams (`.tar.xz`, dpkg and pacman members) are decoded by liblzma,
+# with a memory limit (see `formats::bounded::xz_decoder`). Listing a 34 MB
+# `.tar.xz` of 105 MB took `lzma-rust2` 0.8 s and takes xz 5.8 0.6 s, and it
+# is what a scan of the tarball waited on once its members were analysed.
+# Named as its other users in the tree name it, since one build links one
+# liblzma: they patch `xz2` to the maintained `liblzma` crate together.
+xz2 = "0.1"
 
 # Image decoders — used only to compute pixel-statistic metrics
 # (per-channel entropy, edge density, histogram flatness) that power
@@ -372,6 +377,11 @@ regex-syntax = { git = "https://github.com/tstromberg/regex" }
 # resolver conflict.
 tree-sitter = { git = "https://github.com/tstromberg/tree-sitter" }
 tree-sitter-language = { git = "https://github.com/tstromberg/tree-sitter" }
+# Every `xz2` user (cleave, filefacts, unpack, fletch, apple-xar) gets the
+# maintained `liblzma` crate and its bundled xz 5.8, whose decoder is twice
+# as fast as the xz 5.2 that `xz2` 0.1.7 bundles: `vendor/xz2` re-exports it
+# under the old name. One build links one liblzma, so they move together.
+xz2 = { path = "vendor/xz2" }
 # tree-sitter-bash: the external scanner passes the lexer's lookahead, a
 # Unicode code point, to ctype's isdigit() while scanning `{1..9}` brace
 # ranges. isdigit() is undefined for values outside unsigned char, so a

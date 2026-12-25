@@ -197,6 +197,39 @@ fn oversized_dictionaries_are_refused() {
         .read_to_end(&mut out)
         .unwrap();
     assert_eq!(out, b"hello");
+
+    // The cap itself (property 28 is 64 MiB) decodes; the next dictionary
+    // size up (96 MiB) is refused.
+    let mut out = Vec::new();
+    xz_decoder(&xz_stream(Some(28))[..])
+        .read_to_end(&mut out)
+        .unwrap();
+    assert_eq!(out, b"hello");
+    let mut out = Vec::new();
+    assert!(
+        xz_decoder(&xz_stream(Some(29))[..])
+            .read_to_end(&mut out)
+            .is_err()
+    );
+}
+
+/// Concatenated xz streams read as one, and a stream cut short is an error
+/// and not a short read.
+#[test]
+fn xz_streams_concatenate_and_truncation_is_an_error() {
+    let one = xz_stream(None);
+    let mut two = one.clone();
+    two.extend_from_slice(&one);
+    let mut out = Vec::new();
+    xz_decoder(&two[..]).read_to_end(&mut out).unwrap();
+    assert_eq!(out, b"hellohello");
+
+    let mut out = Vec::new();
+    assert!(
+        xz_decoder(&one[..one.len() - 8])
+            .read_to_end(&mut out)
+            .is_err()
+    );
 }
 
 /// A tarball that is not gzip fails the walk; the recorded line names

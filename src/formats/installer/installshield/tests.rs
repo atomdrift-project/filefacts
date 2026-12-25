@@ -237,7 +237,7 @@ fn installer_values_list_the_stream() {
         Some(("installshield", Some(at)))
     );
     let mut values = crate::output::Values::default();
-    super::super::emit(&data, &[], &mut values);
+    super::super::emit(&data, &[], None, &mut values);
     let installer = values
         .lookup(crate::value_key!("binary.installer"))
         .unwrap();

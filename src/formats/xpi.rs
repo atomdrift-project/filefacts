@@ -37,7 +37,7 @@ use super::zip::JarSigning;
 use crate::output::{Errors, Values};
 use crate::value_key;
 
-pub(super) fn extract_from_archive<R: Read + Seek>(
+pub(super) fn extract_from_archive<R: Read + Seek + Clone + Sync>(
     zip: &mut ::zip::ZipArchive<R>,
     values: &mut Values,
     errors: &mut Errors,

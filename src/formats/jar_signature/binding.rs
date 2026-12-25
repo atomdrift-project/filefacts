@@ -25,9 +25,11 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use rayon::prelude::*;
 use sha1::Sha1;
 use sha2::digest::DynDigest;
 use sha2::{Digest, Sha256, Sha384, Sha512};
@@ -109,7 +111,7 @@ impl Verifier {
     }
 
     /// Whether `signature_file`, whose block verified over it, binds `zip`.
-    pub(super) fn bind<R: Read + Seek>(
+    pub(super) fn bind<R: Read + Seek + Clone + Sync>(
         &mut self,
         zip: &mut ::zip::ZipArchive<R>,
         signature_file: &[u8],
@@ -144,7 +146,7 @@ struct Archive {
 }
 
 impl Archive {
-    fn read<R: Read + Seek>(
+    fn read<R: Read + Seek + Clone + Sync>(
         zip: &mut ::zip::ZipArchive<R>,
         scheme: Scheme,
         budget: &mut u64,
@@ -200,7 +202,7 @@ impl Archive {
 
     /// Whether every needed member's manifest digests match its bytes.
     /// Each must have a digest before any member is hashed.
-    fn members_bound<R: Read + Seek>(
+    fn members_bound<R: Read + Seek + Clone + Sync>(
         &self,
         zip: &mut ::zip::ZipArchive<R>,
         budget: &mut u64,
@@ -211,6 +213,19 @@ impl Archive {
                 .is_none_or(|section| Digests::of(section, "-Digest").is_empty())
         }) {
             return unsigned;
+        }
+        if let Some(hashed) = self.hashed_side_by_side(zip, *budget) {
+            // In member order, as far as the first that fails: what hashing
+            // them in turn charges and finds.
+            for member in hashed {
+                *budget = budget.saturating_sub(member.charged);
+                match member.outcome {
+                    Ok(true) => {}
+                    Ok(false) => return unsigned,
+                    Err(reason) => return Binding::Unverifiable(reason),
+                }
+            }
+            return Binding::Bound;
         }
         let mut buf = vec![0; CHUNK];
         for name in &self.needed {
@@ -226,6 +241,81 @@ impl Archive {
             }
         }
         Binding::Bound
+    }
+
+    /// Every needed member hashed at once, each through a clone of `zip`:
+    /// an APK's 750 members were 0.17 s of inflating and hashing on one
+    /// thread before the first of them could be analysed.
+    ///
+    /// `None` when together they would take more than `budget`, which is
+    /// then for hashing them in turn to find: it stops at the first member
+    /// that fails, and where the budget runs out depends on that. All the
+    /// threads charge one count as they hash, so no more than the budget is
+    /// hashed here either, a chunk a thread aside.
+    fn hashed_side_by_side<R: Read + Seek + Clone + Sync>(
+        &self,
+        zip: &::zip::ZipArchive<R>,
+        budget: u64,
+    ) -> Option<Vec<Hashed>> {
+        if self.needed.len() < SIDE_BY_SIDE_MEMBERS {
+            return None;
+        }
+        let spent = AtomicU64::new(0);
+        self.needed
+            .par_iter()
+            .map_init(
+                || (zip.clone(), vec![0; CHUNK]),
+                |(zip, buf), name| {
+                    if spent.load(Ordering::Relaxed) > budget {
+                        return None;
+                    }
+                    let section = self.section(name.as_bytes())?;
+                    let mut digests = Digests::of(section, "-Digest");
+                    let mut charged = 0;
+                    let mut entry = match zip.by_name(name) {
+                        Ok(entry) => entry,
+                        Err(e) => {
+                            tracing::debug!(target: "filefacts::jar_signature", stage = "v1-binding", member = name, error = %e, "member will not open");
+                            return Some(Hashed {
+                                charged,
+                                outcome: Err("member unreadable"),
+                            });
+                        }
+                    };
+                    loop {
+                        let n = match entry.read(buf) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                tracing::debug!(target: "filefacts::jar_signature", stage = "v1-binding", member = name, error = %e, "member will not inflate");
+                                return Some(Hashed {
+                                    charged,
+                                    outcome: Err("member unreadable"),
+                                });
+                            }
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        // A member's own share is all of the budget: one
+                        // that alone is over it is over the shared count.
+                        let mut own = budget;
+                        if !digests.update(buf.get(..n).unwrap_or_default(), &mut own) {
+                            return None;
+                        }
+                        let cost = budget - own;
+                        charged += cost;
+                        if spent.fetch_add(cost, Ordering::Relaxed) + cost > budget {
+                            return None;
+                        }
+                    }
+                    drop(entry);
+                    Some(Hashed {
+                        charged,
+                        outcome: Ok(digests.matches()),
+                    })
+                },
+            )
+            .collect()
     }
 
     /// Whether `signature_file` binds this manifest and, for Android, lists
@@ -282,6 +372,17 @@ impl Archive {
         Binding::Bound
     }
 }
+
+/// What hashing one member charged the budget, and whether its digests
+/// matched or why the hash could not finish.
+struct Hashed {
+    charged: u64,
+    outcome: Result<bool, &'static str>,
+}
+
+/// The members from which they are hashed side by side: fewer are hashed
+/// before a second thread has opened the archive.
+const SIDE_BY_SIDE_MEMBERS: usize = 16;
 
 /// Whether member `name` of an APK must be digested in the manifest:
 /// everything but directories and the signing files directly under

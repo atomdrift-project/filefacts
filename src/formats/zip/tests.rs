@@ -1022,13 +1022,13 @@ fn failing_end_record_candidates_do_not_open() {
     record[8..10].copy_from_slice(&1_u16.to_le_bytes());
     record[10..12].copy_from_slice(&1_u16.to_le_bytes());
     let bytes = record.repeat((512 << 10) / record.len());
-    assert!(open_crate(Cow::Borrowed(&bytes)).is_err());
+    assert!(open_crate(Bytes::Input(&bytes)).is_err());
     assert!(open_archive(&bytes).is_err());
 
     // The budget: reads stop once it is spent.
     let mut budgeted = Budgeted {
         inner: Cursor::new(vec![0_u8; 16]),
-        left: Rc::new(Cell::new(4)),
+        left: Arc::new(AtomicU64::new(4)),
     };
     let mut buf = [0_u8; 16];
     assert_eq!(budgeted.read(&mut buf).unwrap(), 4);

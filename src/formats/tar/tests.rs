@@ -7,7 +7,14 @@ fn run(bytes: &[u8]) -> (Values, Metrics) {
     let mut m = Metrics::new();
     // Plain tar; compressed variants test elsewhere.
     let mut archive_members = Vec::new();
-    let _ = extract(bytes, FileType::Tar, &mut v, &mut m, &mut archive_members);
+    let _ = extract(
+        bytes,
+        FileType::Tar,
+        None,
+        &mut v,
+        &mut m,
+        &mut archive_members,
+    );
     (v, m)
 }
 
@@ -132,6 +139,7 @@ fn typed_members_track_tar_headers() {
     extract(
         &tar,
         FileType::Tar,
+        None,
         &mut values,
         &mut metrics,
         &mut archive_members,
@@ -216,6 +224,7 @@ fn extract_as(bytes: &[u8], file_type: FileType) -> (Result<(), Error>, Values, 
     let result = extract(
         bytes,
         file_type,
+        None,
         &mut values,
         &mut metrics,
         &mut archive_members,
@@ -457,7 +466,7 @@ fn members_past_the_cap_are_counted_not_listed() {
     let mut v = Values::new();
     let mut m = Metrics::new();
     let mut typed = Vec::new();
-    extract(&bytes, FileType::Tar, &mut v, &mut m, &mut typed).unwrap();
+    extract(&bytes, FileType::Tar, None, &mut v, &mut m, &mut typed).unwrap();
     assert_eq!(typed.len(), MAX_ARCHIVE_MEMBERS);
     let listed = v.get("archive.members").and_then(|x| x.as_array()).unwrap();
     assert_eq!(listed.len(), MAX_ARCHIVE_MEMBERS);
@@ -478,6 +487,7 @@ fn damaged_header_keeps_the_members_walked_before_it() {
     let result = extract(
         &bytes,
         FileType::Tar,
+        None,
         &mut values,
         &mut metrics,
         &mut members,

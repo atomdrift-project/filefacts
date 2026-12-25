@@ -131,6 +131,8 @@ mod functions;
 mod go_dependency_context;
 mod go_package_context;
 mod identity;
+mod inflated;
+pub use inflated::Inflating;
 pub mod package_context;
 pub mod size_probe;
 pub use output::{Replaced, Resolution, UnresolvedReason};
@@ -231,6 +233,22 @@ pub use formats::archive_magic::{archive_magic, payload_magic};
 /// LZX section read entries from here rather than re-walking the directory.
 pub mod chm {
     pub use crate::formats::chm::{DirEntry, Directory, directory};
+}
+
+/// One whole executable carried inside a file: the fields of its
+/// `binary.embedded[]` entry that place and decode it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddedExecutable {
+    /// Offset in the host; for a base64 payload, where the encoded run starts.
+    pub offset: usize,
+    /// `pe` or `elf`.
+    pub family: &'static str,
+    /// Physical size; for base64, the decoded size.
+    pub size: usize,
+    /// `Some("base64")` when the payload must be decoded first.
+    pub encoding: Option<&'static str>,
+    /// The installer the image is a stub of (`nsis`, `inno`), if any.
+    pub format: Option<&'static str>,
 }
 
 /// Whether `bytes` carries a whole PE or ELF executable inside it (raw or
@@ -349,6 +367,9 @@ pub struct ParsedFile<'a> {
     cache: Option<CacheSettings>,
     archive_text: bool,
     extracted: OnceLock<Extracted>,
+    // The searches of `bytes` run by `embedded_ahead`, `installer_ahead` or
+    // the extraction pipeline, whichever asks first, and read by the others.
+    ahead: formats::Ahead,
     // How many times this `ParsedFile` ran its extraction pipeline.
     // A correctly-implemented `ParsedFile` never reports more than 1
     // regardless of which views the caller reads.
@@ -710,8 +731,42 @@ impl<'a> ParsedFile<'a> {
         }))
     }
 
+    /// Offer to inflate this file for its extraction, which then reads the
+    /// bytes pushed to the returned [`Inflating`] in place of inflating the
+    /// file itself: for a caller that inflates the file anyway, beside the
+    /// extraction or before it.
+    ///
+    /// Only a `.tar.xz` is shared, and what is pushed must be, in order,
+    /// what the file's first xz stream decodes to by a liblzma decoder held
+    /// to [`Inflating::XZ_MEMORY`]. [`Inflating::whole`] says that stream
+    /// ended cleanly at the file's last byte; dropped without it, the
+    /// extraction inflates the rest itself, so what it reports is what it
+    /// reports alone. (One exception, within a read of the same byte: a
+    /// stream whose later block needs more memory than its first is refused
+    /// at that block either way, a few bytes sooner or later.)
+    ///
+    /// `None` for any other file, once the extraction has begun, and when
+    /// an inflation was already offered. The extraction waits for what is
+    /// offered: drop it rather than hold it idle.
+    #[must_use]
+    pub fn inflating(&self) -> Option<Inflating> {
+        if self.fileid.file_type() != FileType::TarXz || self.extracted.get().is_some() {
+            return None;
+        }
+        self.ahead.inflated.make()
+    }
+
     fn extracted(&self) -> &Extracted {
         self.extracted.get_or_init(|| {
+            // Whatever a caller offered to inflate is read by now, or never
+            // will be (an extraction answered from the cache reads nothing).
+            struct Close<'a>(&'a formats::Ahead);
+            impl Drop for Close<'_> {
+                fn drop(&mut self) {
+                    self.0.inflated.close();
+                }
+            }
+            let _close = Close(&self.ahead);
             let Some(cache) = &self.cache else {
                 return self.run_pipeline();
             };
@@ -750,6 +805,81 @@ impl<'a> ParsedFile<'a> {
     /// Run the extraction pipeline once and count it. The single place
     /// `run_extraction` is invoked, whether the result is destined for the
     /// cache or returned directly.
+    /// The whole executables an ELF carries, as its `binary.embedded[]`
+    /// will list them, without waiting for the rest of its extraction.
+    ///
+    /// The scan reads the bytes alone, while the list arrives with
+    /// everything else an ELF's extraction produces, function recovery
+    /// included: seconds later on a large binary. A caller that analyzes
+    /// each image as a child can start them here, beside the extraction,
+    /// and the pipeline then reads this scan in place of running its own.
+    ///
+    /// `None` when the list is not the scan alone: any other file type (a
+    /// PE's leaves out its certificate table, known only once parsed), and
+    /// a core dump, which is not scanned. Whether an ELF is a core dump is
+    /// read from its header here and from its parse there; where the two
+    /// disagree `binary.embedded[]` is the one to believe.
+    #[must_use]
+    pub fn embedded_ahead(&self) -> Option<Vec<EmbeddedExecutable>> {
+        const ET_CORE: u16 = 4;
+        if self.fileid.file_type() != FileType::Elf {
+            return None;
+        }
+        let kind: [u8; 2] = self.bytes.get(16..18)?.try_into().ok()?;
+        let kind = match self.bytes.get(5)? {
+            2 => u16::from_be_bytes(kind),
+            _ => u16::from_le_bytes(kind),
+        };
+        if kind == ET_CORE {
+            return None;
+        }
+        let found = self
+            .ahead
+            .embedded
+            .get_or_init(|| formats::embedded::scan(self.bytes));
+        Some(
+            found
+                .iter()
+                .map(|binary| EmbeddedExecutable {
+                    offset: binary.offset,
+                    family: binary.kind.family(),
+                    size: binary.size,
+                    encoding: binary.encoding,
+                    format: binary.format,
+                })
+                .collect(),
+        )
+    }
+
+    /// The self-extracting installer a PE carries, as its `binary.installer`
+    /// is expected to name it (`kind` and `marker_offset`), without waiting
+    /// for the rest of its extraction.
+    ///
+    /// The markers are read from the bytes alone, while the value arrives
+    /// with everything else a PE's extraction produces: over a second later
+    /// on a 60 MB PyInstaller bundle, whose archive a caller can unpack and
+    /// analyze in the meantime.
+    ///
+    /// A forecast, not the fact. The extraction tells a host's markers from
+    /// those of the images it carries, and leaves out of those images the
+    /// ones in its certificate table, known only once the PE is parsed: a
+    /// caller keeps what it made from this only where `binary.installer`
+    /// then says the same. `None` for any other file type.
+    #[must_use]
+    pub fn installer_ahead(&self) -> Option<(&'static str, Option<usize>)> {
+        if self.fileid.file_type() != FileType::Pe {
+            return None;
+        }
+        let found = self
+            .ahead
+            .embedded
+            .get_or_init(|| formats::embedded::scan(self.bytes));
+        self.ahead
+            .installer
+            .get_or_init(|| formats::installer::find(self.bytes, found))
+            .chosen
+    }
+
     fn run_pipeline(&self) -> Extracted {
         self.parse_count.fetch_add(1, Ordering::AcqRel);
         let mut extracted = run_extraction(
@@ -757,6 +887,7 @@ impl<'a> ParsedFile<'a> {
             &self.fileid,
             self.basename.as_deref(),
             self.archive_text,
+            &self.ahead,
             self.tree_cache(),
             self.tree_parse()
                 .and_then(formats::source::TreeParse::diagnostic),
@@ -858,6 +989,7 @@ fn run_extraction(
     fileid: &FileId,
     basename: Option<&str>,
     archive_text: bool,
+    ahead: &formats::Ahead,
     tree_cache: Option<&formats::source::TreeCache<'_>>,
     tree_diagnostic: Option<&formats::source::TreeSitterDiagnostic>,
 ) -> Extracted {
@@ -957,6 +1089,9 @@ fn run_extraction(
                 basename,
                 xor_pe_key,
                 xor_payload,
+                // A repaired PE is searched as repaired: what a reader
+                // found ahead, it found in the bytes as they were.
+                ahead: repaired.is_none().then_some(ahead),
             },
         )
     });
@@ -1164,6 +1299,7 @@ impl<'a> ParsedFile<'a> {
             cache: None,
             archive_text: true,
             extracted: OnceLock::new(),
+            ahead: formats::Ahead::default(),
             parse_count: AtomicU32::new(0),
         }
     }

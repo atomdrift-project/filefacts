@@ -102,13 +102,20 @@ pub(crate) struct EmbeddedBinary {
 /// leaving out images that start inside `signature` -- a PE's own
 /// certificate table, whose contents are signature data, not payloads --
 /// and return the images emitted.
+///
+/// `ahead` holds the scan when a reader already ran it over the same bytes,
+/// and receives it otherwise.
 pub(crate) fn emit(
     data: &[u8],
     signature: Option<std::ops::Range<usize>>,
+    ahead: Option<&std::sync::OnceLock<Vec<EmbeddedBinary>>>,
     values: &mut Values,
     metrics: &mut Metrics,
 ) -> Vec<EmbeddedBinary> {
-    let mut found = scan(data);
+    let mut found = match ahead {
+        Some(ahead) => ahead.get_or_init(|| scan(data)).clone(),
+        None => scan(data),
+    };
     if let Some(signature) = signature {
         found.retain(|binary| !signature.contains(&binary.offset));
     }

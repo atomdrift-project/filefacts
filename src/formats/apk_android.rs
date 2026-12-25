@@ -30,7 +30,7 @@ use crate::value_key;
 /// decompression bomb disguised as one.
 const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
 
-pub(super) fn extract_from_archive<R: Read + Seek>(
+pub(super) fn extract_from_archive<R: Read + Seek + Clone + Sync>(
     zip: &mut ::zip::ZipArchive<R>,
     values: &mut Values,
     metrics: &mut Metrics,
@@ -191,7 +191,7 @@ fn manifest<R: Read + Seek>(
     }
 }
 
-fn signer<R: Read + Seek>(
+fn signer<R: Read + Seek + Clone + Sync>(
     zip: &mut ::zip::ZipArchive<R>,
     values: &mut Values,
     metrics: &mut Metrics,

@@ -198,7 +198,12 @@ fn configure_var<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 /// type — already covered by an ecosystem manifest, or not source — no-ops.
 /// Best-effort throughout: a container we can't open yields nothing and the
 /// filename fallback still applies.
-pub(super) fn extract(bytes: &[u8], file_type: FileType, values: &mut Values) {
+pub(super) fn extract(
+    bytes: &[u8],
+    file_type: FileType,
+    inflated: Option<&crate::inflated::Shared>,
+    values: &mut Values,
+) {
     match file_type {
         // A zip is probed from the archive walk (see [`probe_zip`]). bzip2
         // tarballs are not inflated, filefacts carrying no bzip2 decoder, so
@@ -226,10 +231,15 @@ pub(super) fn extract(bytes: &[u8], file_type: FileType, values: &mut Values) {
                 ),
             }
         }
-        FileType::TarXz => probe_tar(
-            tar::Archive::new(super::bounded::xz_decoder(bytes).take(MAX_INFLATE)),
-            values,
-        ),
+        FileType::TarXz => {
+            // The member listing's inflation, where a caller shared it.
+            let alone = || -> Box<dyn Read + '_> { Box::new(super::bounded::xz_decoder(bytes)) };
+            let stream: Box<dyn Read + '_> = match inflated {
+                Some(shared) => Box::new(shared.reader(alone)),
+                None => alone(),
+            };
+            probe_tar(tar::Archive::new(stream.take(MAX_INFLATE)), values);
+        }
         FileType::Tar => probe_tar(tar::Archive::new(bytes), values),
         FileType::Php => {
             let head = bytes.get(..HEADER_SCAN).unwrap_or(bytes);

@@ -48,7 +48,7 @@ pub(super) const MAX_MANIFEST_BYTES: u64 = 1 << 20;
 /// Inflated bytes a gzipped-tar manifest search reads before giving up.
 /// Package manifests sit near the front of the tarball, so this only
 /// bounds the walk past them: a small `.tgz` can inflate a thousandfold.
-pub(super) const MAX_TARGZ_SEARCH: u64 = 128 << 20;
+pub(crate) const MAX_TARGZ_SEARCH: u64 = 128 << 20;
 
 /// Largest LZ dictionary (zstd window, xz/LZMA dictionary) a decoder may
 /// allocate, as a power of two. The stream header names its own size and
@@ -56,6 +56,12 @@ pub(super) const MAX_TARGZ_SEARCH: u64 = 128 << 20;
 /// frame of a few bytes asks for gigabytes. 64 MiB is what `xz -9` and
 /// `zstd --ultra -22` on large inputs use; real package members need less.
 const MAX_DICTIONARY_LOG: u32 = 26;
+
+/// What an xz stream may ask of its decoder, as liblzma counts it for its
+/// `memlimit`. The limit is the decoder's whole footprint: the dictionary
+/// plus the coder state, which a few MiB more covers. Dictionary sizes step
+/// by half again at least, so the next one up is past it.
+pub(crate) const XZ_MEMORY: u64 = (1 << MAX_DICTIONARY_LOG) + (4 << 20);
 
 /// A zstd decoder over `input` that refuses frames whose window exceeds
 /// [`MAX_DICTIONARY_LOG`].
@@ -70,11 +76,29 @@ pub(super) fn zstd_decoder<R: io::BufRead>(
 /// An xz decoder over `input` that refuses streams whose dictionary exceeds
 /// [`MAX_DICTIONARY_LOG`]. Concatenated streams are read as one, as `xz`
 /// itself does.
-pub(super) fn xz_decoder<R: Read>(input: R) -> lzma_rust2::XzReader<R> {
-    // The limit is the decoder's whole footprint in KiB: the dictionary
-    // plus the coder state, which a few MiB more covers.
-    const MEM_LIMIT_KIB: u32 = (1 << (MAX_DICTIONARY_LOG - 10)) + (4 << 10);
-    lzma_rust2::XzReader::new_mem_limit(input, true, MEM_LIMIT_KIB)
+pub(super) fn xz_decoder<R: Read>(input: R) -> XzDecoder<R> {
+    XzDecoder(
+        xz2::stream::Stream::new_stream_decoder(XZ_MEMORY, xz2::stream::CONCATENATED)
+            .map(|stream| xz2::bufread::XzDecoder::new_stream(io::BufReader::new(input), stream))
+            .map_err(|error| Some(io::Error::from(error))),
+    )
+}
+
+/// What [`xz_decoder`] returns: liblzma's decoder, or the reason it could
+/// not be set up, which the first read reports. Callers read either way.
+pub(super) struct XzDecoder<R: Read>(
+    Result<xz2::bufread::XzDecoder<io::BufReader<R>>, Option<io::Error>>,
+);
+
+impl<R: Read> Read for XzDecoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match &mut self.0 {
+            Ok(decoder) => decoder.read(buf),
+            Err(error) => Err(error
+                .take()
+                .unwrap_or_else(|| io::Error::other("xz decoder was not set up"))),
+        }
+    }
 }
 
 /// One bound a walk hit: the stage it was in, and what was cut short.
