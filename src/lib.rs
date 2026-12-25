@@ -138,6 +138,7 @@ pub mod size_probe;
 pub use output::{Replaced, Resolution, UnresolvedReason};
 mod output;
 mod panic_guard;
+mod patched_files;
 mod registry;
 mod scan;
 mod time;
@@ -228,6 +229,7 @@ use std::sync::{Arc, OnceLock};
 
 pub use embedded_sources::{EmbeddedSource, Origin, ScriptScope};
 pub use formats::archive_magic::{archive_magic, payload_magic};
+pub use patched_files::PatchedFile;
 /// The directory of a Compiled HTML Help (`.chm`) file: every internal
 /// file, its content section and extent. Consumers that decompress the
 /// LZX section read entries from here rather than re-walking the directory.
@@ -523,6 +525,15 @@ impl<'a> ParsedFile<'a> {
                 })
                 .flatten(),
             )
+    }
+
+    /// The files a unified diff changes, each rebuilt from the diff's added and
+    /// context lines. Empty for anything but text. Parsed on every call.
+    pub fn patched_files(&self) -> Vec<PatchedFile> {
+        if self.fileid.file_type() != FileType::Text {
+            return Vec::new();
+        }
+        patched_files(self.bytes)
     }
 
     /// Byte-scan extracted strings (printable ASCII / UTF-16LE runs).
@@ -935,6 +946,14 @@ fn cache_outcome(extracted: Extracted, parse_transient: bool) -> cache::Computed
 /// The message of a panic caught by [`guarded`].
 #[derive(Debug)]
 struct PanicMessage(String);
+
+/// The files the unified diff `diff` changes, as [`ParsedFile::patched_files`]
+/// yields them, for a caller that already knows what it holds. Empty when
+/// `diff` has no hunk.
+#[must_use]
+pub fn patched_files(diff: &[u8]) -> Vec<PatchedFile> {
+    guarded("patched_files", || patched_files::patched_files(diff)).unwrap_or_default()
+}
 
 /// Run `work`, turning a panic into its message instead of unwinding into the
 /// host. Every stage of the pipeline runs under one of these, through

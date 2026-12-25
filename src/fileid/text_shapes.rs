@@ -37,6 +37,7 @@ pub(super) const TEXT_SHAPES: &[(&str, Holds)] = &[
     ("ollama_blob_text", ollama_blob_text),
     ("llm_prompt_file", llm_prompt_file),
     ("ollama_modelfile", ollama_modelfile),
+    ("unified_diff", unified_diff),
 ];
 
 /// The name of the first shape `sniff` has.
@@ -343,6 +344,60 @@ fn restructuredtext_document(sniff: &Sniff<'_>) -> bool {
         Some("doctest") => rst_document_structure(sniff.data, true),
         _ => false,
     }
+}
+
+/// How much of a diff is searched for its first hunk. A patch may open with a
+/// description, or with the message and diffstat `git format-patch` writes.
+const DIFF_WINDOW: usize = 64 * 1024;
+
+/// A unified diff under a name that does not say so. A Debian source package
+/// keeps its changes in `debian/patches/`, where most files have no extension
+/// (`debian-changes`, `CVE-2026-1234`), so only the content names them.
+///
+/// The proof is one file header and its hunk, on consecutive lines: `--- old`,
+/// `+++ new`, `@@ -1,2 +1,2 @@`. A script that carries a patch in a heredoc
+/// has its shebang or its `<<` before that and is left to the scorer.
+fn unified_diff(sniff: &Sniff<'_>) -> bool {
+    let data = strip_utf8_bom(sniff.data);
+    let head = data.get(..DIFF_WINDOW).unwrap_or(data);
+    sniff.ext_type().is_none()
+        && diff_preamble(head)
+            .is_some_and(|before| !before.starts_with(b"#!") && !text::contains(before, b"<<"))
+}
+
+/// What precedes the first file header of a unified diff, or `None` when
+/// `head` holds no header followed by a hunk.
+fn diff_preamble(head: &[u8]) -> Option<&[u8]> {
+    let mut start = 0;
+    for line in head.split_inclusive(|&b| b == b'\n') {
+        if line.starts_with(b"--- ") {
+            let (before, header) = head.split_at_checked(start)?;
+            let mut next = header.split(|&b| b == b'\n').skip(1);
+            if next.next().is_some_and(|new| new.starts_with(b"+++ "))
+                && next.next().is_some_and(is_hunk_header)
+            {
+                return Some(before);
+            }
+        }
+        start += line.len();
+    }
+    None
+}
+
+/// `@@ -<range> +<range> @@`, each range a line number and an optional count.
+fn is_hunk_header(line: &[u8]) -> bool {
+    let is_range = |field: &[u8], sign: u8| {
+        field.split_first().is_some_and(|(&first, range)| {
+            first == sign
+                && range.first().is_some_and(u8::is_ascii_digit)
+                && range.iter().all(|&b| b.is_ascii_digit() || b == b',')
+        })
+    };
+    let mut fields = line.trim_ascii_end().split(|&b| b == b' ');
+    fields.next() == Some(b"@@")
+        && fields.next().is_some_and(|old| is_range(old, b'-'))
+        && fields.next().is_some_and(|new| is_range(new, b'+'))
+        && fields.next() == Some(b"@@")
 }
 
 /// How much of a REXX or ABAP source is read.
