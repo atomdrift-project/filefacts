@@ -152,7 +152,7 @@ const ORIGINAL: &[u8] = b"one\ntwo\nthree\nfour\nfive\nsix\n";
 
 fn applied(diff: &str, original: &[u8]) -> Option<String> {
     let made = one(&format!("--- a/x.c\n+++ b/x.c\n{diff}")).apply(original)?;
-    Some(String::from_utf8(made).unwrap())
+    Some(String::from_utf8(made.source).unwrap())
 }
 
 #[test]
@@ -206,12 +206,54 @@ fn a_series_in_one_file_builds_on_its_own_result() {
     assert_eq!(applied(diff, b"one\n").as_deref(), Some("one\nnewer\n"));
 }
 
+/// The added lines of `original` once `diff` is applied to it.
+fn added_to(diff: &str, original: &[u8]) -> Vec<String> {
+    let made = one(&format!("--- a/x.c\n+++ b/x.c\n{diff}"));
+    let made = made.apply(original).unwrap();
+    added(&made).into_iter().map(str::to_owned).collect()
+}
+
+#[test]
+fn an_applied_file_knows_its_added_lines() {
+    let diff = "@@ -1,2 +1,3 @@\n one\n+1.5\n two\n@@ -5,2 +6,3 @@\n-five\n+FIVE\n+5.5\n six\n";
+    assert_eq!(added_to(diff, ORIGINAL), ["1.5\n", "FIVE\n5.5\n"]);
+    let moved = [b"zero\nzero\n", ORIGINAL].concat();
+    assert_eq!(added_to(diff, &moved), ["1.5\n", "FIVE\n5.5\n"]);
+    let note = "\\ No newline at end of file\n";
+    let diff = format!("@@ -1,2 +1,2 @@\n a\n-b\n{note}+c\n{note}");
+    assert_eq!(added_to(&diff, b"a\nb"), ["c"]);
+}
+
+/// Else a patch could add a line and have a second pass call it old.
+#[test]
+fn a_line_an_earlier_pass_added_stays_added() {
+    let again = "\n--- a/x.c\n+++ b/x.c\n";
+    let first = "@@ -2 +2,4 @@\n two\n+a\n+b\n+c\n";
+    let context = format!("{first}{again}@@ -1,4 +1,5 @@\n+zero\n one\n two\n a\n b\n");
+    assert_eq!(added_to(&context, ORIGINAL), ["zero\n", "a\nb\nc\n"]);
+    let removed = format!("{first}{again}@@ -4 +3,0 @@\n-b\n");
+    assert_eq!(added_to(&removed, ORIGINAL), ["a\nc\n"]);
+}
+
+/// Notes about a missing newline where none belongs: the lines no longer
+/// match the original's, and nothing may be read past either.
+#[test]
+fn misplaced_newline_notes_are_harmless() {
+    let note = "\\ No newline at end of file\n";
+    let diff = format!("@@ -1,2 +1,3 @@\n o\n{note}{note} ne\n+x\n{note}{note}");
+    assert_eq!(
+        applied(&diff, ORIGINAL).as_deref(),
+        Some("one\nxtwo\nthree\nfour\nfive\nsix\n")
+    );
+    assert_eq!(added_to(&diff, ORIGINAL), ["x"]);
+}
+
 #[test]
 fn keeps_bytes_that_are_not_utf8() {
     let diff = b"--- a/x.c\n+++ b/x.c\n@@ -1 +1,2 @@ caf\xe9\n \xe9\n+\xe8\n";
     let file = patched_files(diff).remove(0);
     assert_eq!(file.source, b"\xe9\n\xe8\n");
-    assert_eq!(file.apply(b"\xe9\n").unwrap(), b"\xe9\n\xe8\n");
+    assert_eq!(file.apply(b"\xe9\n").unwrap().source, b"\xe9\n\xe8\n");
 }
 
 #[test]

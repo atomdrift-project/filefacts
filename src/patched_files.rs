@@ -2,11 +2,10 @@
 //!
 //! A patch is a container: every file it touches has its own name and
 //! language. With the original at hand, [`PatchedFile::apply`] yields the
-//! file the patch makes. Without it, [`PatchedFile::source`] holds what the
+//! whole file the patch makes. Without it, [`PatchedFile::source`] holds what the
 //! diff proves of that file: the added and context lines of its hunks, in
 //! order. The rest is not there, so nothing should be concluded from what
 //! that text lacks.
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -30,9 +29,10 @@ pub struct PatchedFile {
     /// The name of the file the patch starts from, or `None` when the patch
     /// creates the file, whose `source` is then complete.
     pub original: Option<String>,
-    /// The lines the diff shows of the patched file. Unseen lines are blank
-    /// where the diff's line numbers are plausible, so that a line keeps the
-    /// number it has in the real file.
+    /// The lines the diff shows of the patched file, or all of it once
+    /// [applied](Self::apply). Unseen lines are blank where the diff's line
+    /// numbers are plausible, so that a line keeps the number it has in the
+    /// real file.
     pub source: Vec<u8>,
     /// The byte ranges of `source` that the diff adds, in order. All else is
     /// context that was there before.
@@ -42,33 +42,38 @@ pub struct PatchedFile {
     passes: Vec<Vec<Hunk>>,
 }
 
-/// One hunk: the lines it expects and the lines it leaves.
+/// One hunk: the lines it expects and those it adds among them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Hunk {
     /// The line (from 1) of the first old line, or of the line before the
     /// insertion when there is no old line.
     old_start: usize,
+    /// The context and removed lines.
     old: Vec<u8>,
     new: Vec<u8>,
+    /// Every line in order, with its length in `old` or, if added, in `new`.
+    lines: Vec<(Line, usize)>,
 }
 
 impl PatchedFile {
-    /// The file this patch makes of `original`, or `None` when it is not the
-    /// file the patch was made for. Every old and context line must be there,
+    /// This file with the whole text the patch makes of `original` as its
+    /// `source`, or `None` when that is not the file the patch was made for. Every old and context line must be there,
     /// byte for byte and in order. A hunk may sit at another line than it
     /// says, as in patch(1), but nothing is matched loosely.
     #[must_use]
-    pub fn apply(&self, original: &[u8]) -> Option<Vec<u8>> {
+    pub fn apply(&self, original: &[u8]) -> Option<Self> {
         // With no old line anywhere, nothing says this is the right file.
         if self.passes.iter().flatten().all(|hunk| hunk.old.is_empty()) {
             return None;
         }
         let mut budget = MAX_SEARCH;
-        let mut text = Cow::Borrowed(original);
+        let mut made = Self::new(self.path.clone(), self.original.clone());
+        let mut text = original;
         for hunks in &self.passes {
-            text = Cow::Owned(apply_hunks(&text, hunks, &mut budget)?);
+            (made.source, made.added) = apply_hunks(text, &made.added, hunks, &mut budget)?;
+            text = &made.source;
         }
-        Some(text.into_owned())
+        Some(made)
     }
 
     fn new(path: String, original: Option<String>) -> Self {
@@ -101,12 +106,8 @@ impl PatchedFile {
 
     fn push(&mut self, text: &[u8], kind: Line) {
         if let Some(hunk) = self.passes.last_mut().and_then(|pass| pass.last_mut()) {
-            if kind != Line::Added {
-                hunk.old.extend_from_slice(text);
-            }
-            if kind != Line::Removed {
-                hunk.new.extend_from_slice(text);
-            }
+            hunk.side(kind).extend_from_slice(text);
+            hunk.lines.push((kind, text.len()));
         }
         if kind == Line::Removed {
             return;
@@ -114,25 +115,40 @@ impl PatchedFile {
         let start = self.source.len();
         self.source.extend_from_slice(text);
         if kind == Line::Added {
-            let end = self.source.len();
-            match self.added.last_mut() {
-                Some(last) if last.end == start => last.end = end,
-                _ => self.added.push(start..end),
-            }
+            mark(&mut self.added, start..self.source.len());
         }
     }
 
-    /// `\ No newline at end of file`: the last line, of `kind`, has none.
-    /// `source` keeps its own, so that a following hunk starts a line.
-    fn chomp(&mut self, kind: Line) {
-        if let Some(hunk) = self.passes.last_mut().and_then(|pass| pass.last_mut()) {
-            if kind != Line::Added {
-                hunk.old.pop_if(|&mut b| b == b'\n');
-            }
-            if kind != Line::Removed {
-                hunk.new.pop_if(|&mut b| b == b'\n');
-            }
+    /// `\ No newline at end of file`: the last line has none. `source` keeps
+    /// its own, so that a following hunk starts a line.
+    fn chomp(&mut self) {
+        if let Some(hunk) = self.passes.last_mut().and_then(|pass| pass.last_mut())
+            && let Some((kind, len)) = hunk.lines.pop()
+        {
+            let ended = len > 0 && hunk.side(kind).pop_if(|&mut b| b == b'\n').is_some();
+            hunk.lines.push((kind, len - usize::from(ended)));
         }
+    }
+}
+
+impl Hunk {
+    /// Where the text of a line of `kind` is kept.
+    fn side(&mut self, kind: Line) -> &mut Vec<u8> {
+        if kind == Line::Added {
+            &mut self.new
+        } else {
+            &mut self.old
+        }
+    }
+}
+
+/// Add `range`, which starts at or after the end of `ranges`, joining the two
+/// that touch.
+fn mark(ranges: &mut Vec<Range<usize>>, range: Range<usize>) {
+    match ranges.last_mut() {
+        Some(last) if last.end == range.start => last.end = range.end,
+        _ if range.is_empty() => {}
+        _ => ranges.push(range),
     }
 }
 
@@ -143,8 +159,15 @@ enum Line {
     Context,
 }
 
-/// `text` with every hunk applied, or `None` when one finds no place.
-fn apply_hunks(text: &[u8], hunks: &[Hunk], budget: &mut usize) -> Option<Vec<u8>> {
+/// `text` with every hunk applied and the ranges of it that were added, or
+/// `None` when a hunk finds no place. What an earlier pass `added` to `text`
+/// still counts where it is left alone or shown as context.
+fn apply_hunks(
+    text: &[u8],
+    added: &[Range<usize>],
+    hunks: &[Hunk],
+    budget: &mut usize,
+) -> Option<(Vec<u8>, Vec<Range<usize>>)> {
     // Where each line starts, and the end of the text.
     let mut starts: Vec<usize> = std::iter::once(0)
         .chain(memchr::memchr_iter(b'\n', text).map(|at| at + 1))
@@ -153,6 +176,17 @@ fn apply_hunks(text: &[u8], hunks: &[Hunk], budget: &mut usize) -> Option<Vec<u8
         starts.push(text.len());
     }
     let mut out = Vec::with_capacity(text.len());
+    let mut marks = Vec::new();
+    let keep = |from: usize, to: usize, out: &mut Vec<u8>, marks: &mut Vec<Range<usize>>| {
+        let base = out.len();
+        out.extend_from_slice(text.get(from..to)?);
+        let first = added.partition_point(|range| range.end <= from);
+        for range in added.iter().skip(first).take_while(|r| r.start < to) {
+            let (start, end) = (range.start.max(from), range.end.min(to));
+            mark(marks, base + start - from..base + end - from);
+        }
+        Some(())
+    };
     // The first line not yet written, and how far the last hunk had moved.
     let (mut line, mut drift) = (0_usize, 0_isize);
     for hunk in hunks {
@@ -184,14 +218,27 @@ fn apply_hunks(text: &[u8], hunks: &[Hunk], budget: &mut usize) -> Option<Vec<u8
             return None;
         }
         let (from, to) = (*starts.get(line)?, *starts.get(at)?);
-        out.extend_from_slice(text.get(from..to)?);
-        out.extend_from_slice(&hunk.new);
-        let end = to + hunk.old.len();
+        keep(from, to, &mut out, &mut marks)?;
+        let (mut end, mut new) = (to, hunk.new.as_slice());
+        for &(kind, len) in &hunk.lines {
+            match kind {
+                Line::Context => keep(end, end + len, &mut out, &mut marks)?,
+                Line::Removed => {}
+                Line::Added => {
+                    let (text, rest) = new.split_at_checked(len)?;
+                    mark(&mut marks, out.len()..out.len() + len);
+                    out.extend_from_slice(text);
+                    new = rest;
+                    continue;
+                }
+            }
+            end += len;
+        }
         line = starts.binary_search(&end).ok()?;
         drift = isize::try_from(at).ok()? - isize::try_from(stated).ok()?;
     }
-    out.extend_from_slice(text.get(*starts.get(line)?..)?);
-    Some(out)
+    keep(*starts.get(line)?, text.len(), &mut out, &mut marks)?;
+    Some((out, marks))
 }
 
 /// The line of `within` closest to `expected` that `fits`.
@@ -228,14 +275,13 @@ pub(crate) fn patched_files(diff: &[u8]) -> Vec<PatchedFile> {
     let mut target: Option<usize> = None;
     // Lines the current hunk still owes the old and the new file.
     let (mut old_left, mut new_left) = (0_usize, 0_usize);
-    let mut last = Line::Context;
 
     for line in diff.split_inclusive(|&b| b == b'\n') {
         let first = line.first();
         // This note follows the line it is about, which may end the hunk.
         if first == Some(&b'\\') {
             if let Some((file, _)) = target.and_then(|i| files.get_mut(i)) {
-                file.chomp(last);
+                file.chomp();
             }
             continue;
         }
@@ -281,7 +327,6 @@ pub(crate) fn patched_files(diff: &[u8]) -> Vec<PatchedFile> {
                 continue;
             }
         };
-        last = kind;
         if kind != Line::Added {
             old_left = old_left.saturating_sub(1);
         }
