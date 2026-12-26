@@ -29,7 +29,7 @@ include = [
 # vendored grammar is third-party code, built as a dependency but not held to
 # this workspace's fmt and lint gates.
 [workspace]
-members = [".", "fuzz"]
+members = ["fuzz"]
 default-members = ["."]
 exclude = ["vendor"]
 
