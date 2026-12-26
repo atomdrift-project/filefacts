@@ -27,7 +27,9 @@ include = [
 # The fuzz crate shares this lock file and the [patch.crates-io] forks below;
 # plain `cargo build`/`test`/`clippy` touch only the library and CLI. The
 # vendored grammar is third-party code, built as a dependency but not held to
-# this workspace's fmt and lint gates.
+# this workspace's fmt and lint gates. The root package is a member without
+# being listed; listing "." would match every path below it and so override
+# `exclude`.
 [workspace]
 members = ["fuzz"]
 default-members = ["."]
