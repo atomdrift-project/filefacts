@@ -232,7 +232,7 @@ pub(super) fn extract(bytes: &[u8], ctx: super::ExtractCtx<'_>) {
         functions: go,
         extents: stated,
     } = go_inventory(elf, bytes).unwrap_or_default();
-    let read_structure = || {
+    let read_structure = move || {
         // Every PT_NOTE reader below shares one guarded walk.
         let segment_notes =
             notes::drain(elf.iter_note_headers(bytes), &mut bytes.len(), errors_out);
@@ -288,6 +288,7 @@ pub(super) fn extract(bytes: &[u8], ctx: super::ExtractCtx<'_>) {
         for function in go {
             symbols_out.push(function);
         }
+        (values, metrics, sections_out, symbols_out)
     };
     // binform is the authority for every non-Go inventory: one recovery feeds
     // both the function list (named from the symbol-table seeds it reads, with
@@ -303,53 +304,70 @@ pub(super) fn extract(bytes: &[u8], ctx: super::ExtractCtx<'_>) {
             .then(|| crate::functions::recover(layout, &stated))
             .flatten()
     };
+    // What the structure and the functions lead to: the syscall sites, the
+    // function inventory and the facts drawn from both. None of it reads the
+    // strings, so on a large binary it does not wait for them either: a
+    // 148 MB Go binary's took 0.25 s on the thread its analysis waits on,
+    // after strings that had outlasted the functions.
+    type Views<'v> = (
+        &'v mut Values,
+        &'v mut Metrics,
+        &'v mut Vec<Section>,
+        &'v mut crate::Symbols,
+    );
+    let derive = |native: Option<crate::functions::Native>, views: Views<'_>| {
+        let (values, metrics, sections_out, symbols_out) = views;
+        if let Some(native) = native {
+            let indirect = elf.dynsyms.iter().any(|sym| {
+                sym.st_shndx == 0 && elf.dynstrtab.get_at(sym.st_name) == Some("syscall")
+            });
+            syscalls::emit(&native.syscalls, native.arch, indirect, values, metrics);
+            if !super::common::has_functions(symbols_out) {
+                native.functions.apply(symbols_out, metrics);
+            }
+        }
+        // Symbol-table names when nothing above produced a function inventory
+        // (binform recovered none and there was no pclntab); otherwise only the
+        // public `.symtab` aliases the inventory lacks.
+        symbols::static_function_fallback(elf, bytes.len(), symbols_out);
+        linker_family(elf, values);
+        comment_fingerprint(values);
+        hashes::emit(elf, bytes.len(), values, symbols_out);
+        super::upx::detect(bytes, values);
+        let go_sections = super::go_buildinfo::GoSections {
+            buildinfo: go_buildinfo_region(elf, bytes),
+            buildid_note: read_section(elf, bytes, ".note.go.buildid"),
+            pclntab: read_section(elf, bytes, ".gopclntab"),
+            rodata: read_section(elf, bytes, ".rodata"),
+        };
+        // The pre-1.18 build-info layout stores pointers, not inline strings.
+        let resolve =
+            |va| load_segment_va_to_offset(elf, va).and_then(|off| usize::try_from(off).ok());
+        super::go_buildinfo::detect(
+            bytes,
+            values,
+            value_key!("elf.go"),
+            Some(&resolve),
+            &go_sections,
+        );
+        super::build_toolchain::from_elf(values, sections_out, bytes);
+    };
     // The strings, the structure and the functions are read from the same
     // bytes and write to views of their own, so a large binary reads all
     // three at once, as a Mach-O and a PE read two: on a 41 MB Go library the
     // strings took 0.17 s, the structure 0.09 s and the functions 0.62 s, one
     // after the other on the one thread the file's analysis waits on. A small
     // one is done before a second thread could take a part of it.
-    let native = if bytes.len() >= SIDE_BY_SIDE_MIN_BYTES {
-        rayon::join(recover, || rayon::join(read_strings, read_structure)).0
+    if bytes.len() >= SIDE_BY_SIDE_MIN_BYTES {
+        rayon::join(read_strings, || {
+            let (native, views) = rayon::join(recover, read_structure);
+            derive(native, views);
+        });
     } else {
         read_strings();
-        read_structure();
-        recover()
-    };
-    if let Some(native) = native {
-        let indirect = elf
-            .dynsyms
-            .iter()
-            .any(|sym| sym.st_shndx == 0 && elf.dynstrtab.get_at(sym.st_name) == Some("syscall"));
-        syscalls::emit(&native.syscalls, native.arch, indirect, values, metrics);
-        if !super::common::has_functions(symbols_out) {
-            native.functions.apply(symbols_out, metrics);
-        }
+        let views = read_structure();
+        derive(recover(), views);
     }
-    // Symbol-table names when nothing above produced a function inventory
-    // (binform recovered none and there was no pclntab); otherwise only the
-    // public `.symtab` aliases the inventory lacks.
-    symbols::static_function_fallback(elf, bytes.len(), symbols_out);
-    linker_family(elf, values);
-    comment_fingerprint(values);
-    hashes::emit(elf, bytes.len(), values, symbols_out);
-    super::upx::detect(bytes, values);
-    let go_sections = super::go_buildinfo::GoSections {
-        buildinfo: go_buildinfo_region(elf, bytes),
-        buildid_note: read_section(elf, bytes, ".note.go.buildid"),
-        pclntab: read_section(elf, bytes, ".gopclntab"),
-        rodata: read_section(elf, bytes, ".rodata"),
-    };
-    // The pre-1.18 build-info layout stores pointers, not inline strings.
-    let resolve = |va| load_segment_va_to_offset(elf, va).and_then(|off| usize::try_from(off).ok());
-    super::go_buildinfo::detect(
-        bytes,
-        values,
-        value_key!("elf.go"),
-        Some(&resolve),
-        &go_sections,
-    );
-    super::build_toolchain::from_elf(values, sections_out, bytes);
 }
 
 /// The size from which an ELF file's strings, structure and functions are

@@ -22,8 +22,11 @@ use crate::output::{Symbol, SymbolKind, Symbols, Values};
 use crate::value_key;
 
 pub(super) fn emit(symbols: &Symbols, values: &mut Values) {
-    sanitizers(symbols, values);
-    fortify(symbols, values);
+    // The imports are read once for both: a large binary's symbols are
+    // mostly its call sites, a million records to pass over for each.
+    let imports: Vec<&str> = each_import_name(symbols).collect();
+    sanitizers(&imports, values);
+    fortify(&imports, values);
 }
 
 fn each_import_name(symbols: &Symbols) -> impl Iterator<Item = &str> {
@@ -35,7 +38,7 @@ fn each_import_name(symbols: &Symbols) -> impl Iterator<Item = &str> {
         })
 }
 
-fn sanitizers(symbols: &Symbols, values: &mut Values) {
+fn sanitizers(imports: &[&str], values: &mut Values) {
     /// Runtime symbol prefixes (leading underscores stripped) and the
     /// instrumentation each one names.
     const PREFIXES: &[(&str, &str)] = &[
@@ -52,7 +55,8 @@ fn sanitizers(symbols: &Symbols, values: &mut Values) {
         ("gcov_", "gcov"),
         ("llvm_gcov_", "gcov"),
     ];
-    let out: BTreeSet<&str> = each_import_name(symbols)
+    let out: BTreeSet<&str> = imports
+        .iter()
         .filter_map(|name| {
             let s = name.trim_start_matches('_');
             PREFIXES
@@ -70,9 +74,9 @@ fn sanitizers(symbols: &Symbols, values: &mut Values) {
     );
 }
 
-fn fortify(symbols: &Symbols, values: &mut Values) {
+fn fortify(imports: &[&str], values: &mut Values) {
     let mut out: BTreeSet<&str> = BTreeSet::new();
-    for name in each_import_name(symbols) {
+    for name in imports {
         let s = name.trim_start_matches('_');
         let Some(base) = s.strip_suffix("_chk") else {
             continue;

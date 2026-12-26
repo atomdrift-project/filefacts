@@ -32,18 +32,6 @@ use crate::value_key;
 pub(super) fn static_function_fallback(elf: &Elf<'_>, file_len: usize, out: &mut crate::Symbols) {
     use crate::output::{Symbol, SymbolKind};
     let have_inventory = crate::formats::common::has_functions(out);
-    // The names are borrowed, so what is found is added once the walk is
-    // done: copying each of a Go library's 30,000 names to look them up was
-    // 6 ms its evaluation waited for.
-    let present: std::collections::HashSet<&str> = if have_inventory {
-        out.iter()
-            .filter(|symbol| matches!(symbol.kind(), SymbolKind::Function | SymbolKind::Export))
-            .filter_map(Symbol::name)
-            .collect()
-    } else {
-        std::collections::HashSet::new()
-    };
-    let mut found = Vec::new();
     // Hashing a name costs its length, as copying it does.
     let mut hashed = NameBudget::new(file_len);
     let exported: std::collections::HashSet<&str> = elf
@@ -53,7 +41,10 @@ pub(super) fn static_function_fallback(elf: &Elf<'_>, file_len: usize, out: &mut
         .filter_map(|sym| elf.dynstrtab.get_at(sym.st_name))
         .take_while(|name| hashed.take(name.len()))
         .collect();
-    let mut names = NameBudget::new(file_len);
+    // The functions `.symtab` names that `.dynsym` does not export, in its
+    // order. The names are borrowed, so what is found is added once the walk
+    // is done.
+    let mut wanted: Vec<(&str, u64)> = Vec::new();
     for sym in &elf.syms {
         if !sym.is_function() || sym.st_value == 0 || sym.st_size == 0 {
             continue;
@@ -72,21 +63,39 @@ pub(super) fn static_function_fallback(elf: &Elf<'_>, file_len: usize, out: &mut
         }
         if name.is_empty()
             || (sym.st_bind() != STB_LOCAL && exported.contains(name))
-            || (have_inventory && (sym.st_bind() == STB_LOCAL || present.contains(name)))
+            || (have_inventory && sym.st_bind() == STB_LOCAL)
         {
             continue;
         }
-        if !names.take(name.len()) {
-            break;
+        wanted.push((name, sym.st_value));
+    }
+    // The names wanted are struck where the inventory has them, and not the
+    // inventory's gathered to ask each of: binform names every function of
+    // a 148 MB Go library, 300,000 names that took 0.1 s to table for the
+    // few C symbols asked of them, on the thread its evaluation waited for.
+    if have_inventory && !wanted.is_empty() {
+        let mut lacking: std::collections::HashSet<&str> =
+            wanted.iter().map(|&(name, _)| name).collect();
+        let inventory = out
+            .iter()
+            .filter(|symbol| matches!(symbol.kind(), SymbolKind::Function | SymbolKind::Export))
+            .filter_map(Symbol::name);
+        for name in inventory {
+            lacking.remove(name);
         }
-        found.push(Symbol::Function {
+        wanted.retain(|(name, _)| lacking.contains(name));
+    }
+    let mut names = NameBudget::new(file_len);
+    let found: Vec<Symbol> = wanted
+        .into_iter()
+        .take_while(|(name, _)| names.take(name.len()))
+        .map(|(name, address)| Symbol::Function {
             name: name.to_string(),
-            offset: Some(sym.st_value),
+            offset: Some(address),
             complexity: None,
             callees: Vec::new(),
-        });
-    }
-    drop(present);
+        })
+        .collect();
     for symbol in found {
         out.push(symbol);
     }

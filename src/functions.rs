@@ -175,8 +175,9 @@ fn syscall_facts(
     // (`syscall(nr, a0, ...)`, Go `Syscall6`), where the arguments (sockaddr,
     // PROT_RWX, O_TMPFILE, BPF_PROG_LOAD, ...) live at the *caller's* `call`.
     let connect = image.syscall_number("connect");
-    let fixed_wrappers = fixed_syscall_wrappers(recovery, &calls, connect);
-    let variadic_wrappers = variadic_syscall_wrappers(recovery, &calls);
+    let sites = syscall_sites(&calls);
+    let fixed_wrappers = fixed_syscall_wrappers(recovery, &calls, &sites, connect);
+    let variadic_wrappers = variadic_syscall_wrappers(recovery, &calls, &sites);
     let mut facts = Vec::new();
     let mut call_args = HashMap::new();
     for call in calls {
@@ -297,6 +298,25 @@ fn walkable<T>(recovery: &mut binform::Recovery, walk: impl FnOnce(&binform::Rec
     result
 }
 
+/// The addresses of the syscall instructions among `calls`, in their order,
+/// which is by address.
+///
+/// A syscall wrapper holds one, and few functions do: finding each small
+/// function's calls among a 148 MB Go binary's million, to learn that it
+/// makes no syscall, took the two searches below 0.1 s.
+fn syscall_sites(calls: &[binform::Call]) -> Vec<u64> {
+    let syscalls = calls
+        .iter()
+        .filter(|call| matches!(call.target, binform::Target::Syscall(_)));
+    syscalls.map(|call| call.addr).collect()
+}
+
+/// Whether one of `sites`, which are in order, lies in `entry..end`.
+fn any_within(sites: &[u64], entry: u64, end: u64) -> bool {
+    let from = sites.partition_point(|&site| site < entry);
+    sites.get(from).is_some_and(|&site| site < end)
+}
+
 /// Map thin fixed-syscall wrapper entries to the syscall number they issue.
 /// `connect` keeps its 512-byte budget (for glibc's cancellation path); other
 /// thin wrappers require `size <= 192` and no outgoing calls so ordinary helper
@@ -304,6 +324,7 @@ fn walkable<T>(recovery: &mut binform::Recovery, walk: impl FnOnce(&binform::Rec
 fn fixed_syscall_wrappers(
     recovery: &binform::Recovery,
     calls: &[binform::Call],
+    sites: &[u64],
     connect: Option<u64>,
 ) -> HashMap<u64, u64> {
     use binform::Target;
@@ -316,6 +337,9 @@ fn fixed_syscall_wrappers(
             continue;
         }
         let end = function.entry.saturating_add(function.size);
+        if !any_within(sites, function.entry, end) {
+            continue;
+        }
         let first = calls.partition_point(|c| c.addr < function.entry);
         let last = calls.partition_point(|c| c.addr < end);
         let Some(fn_calls) = calls.get(first..last) else {
@@ -363,6 +387,7 @@ fn fixed_syscall_wrappers(
 fn variadic_syscall_wrappers(
     recovery: &binform::Recovery,
     calls: &[binform::Call],
+    sites: &[u64],
 ) -> HashSet<u64> {
     use binform::Target;
     const MAX_TRAMPOLINE_SIZE: u64 = 192;
@@ -373,6 +398,9 @@ fn variadic_syscall_wrappers(
             continue;
         }
         let end = function.entry.saturating_add(function.size);
+        if !any_within(sites, function.entry, end) {
+            continue;
+        }
         let first = calls.partition_point(|c| c.addr < function.entry);
         let last = calls.partition_point(|c| c.addr < end);
         let Some(fn_calls) = calls.get(first..last) else {

@@ -74,18 +74,29 @@ const PREFIXES: &[(&[u8], u8)] = &[
     (b"D:\\Users\\", b'\\'),
 ];
 
-/// Scan `bytes` for builder paths and emit `build.*`. `pdb_path` is the PE
-/// debug directory's PDB path, when the binary has one.
-pub(super) fn emit(bytes: &[u8], pdb_path: Option<&str>, values: &mut Values) {
-    let scan = bytes.get(..MAX_SCAN_BYTES).unwrap_or(bytes);
-    let mut people = BTreeSet::new();
-    let mut homes: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut paths: Vec<String> = Vec::new();
+/// Bytes from which the prefixes are searched for on a thread each.
+const APART_BYTES: usize = 1 << 20;
 
-    for &(prefix, separator) in PREFIXES {
+/// What the paths under one home-directory prefix say.
+#[derive(Default)]
+struct Found {
+    /// The users named who are people.
+    people: BTreeSet<String>,
+    /// Every user named, with the home directory.
+    homes: BTreeSet<(String, String)>,
+    /// The first [`MAX_SOURCE_PATHS`] distinct paths, in the order met.
+    paths: Vec<String>,
+}
+
+impl Found {
+    /// The paths in `scan` that start with `prefix`, whose components
+    /// `separator` divides.
+    fn of(scan: &[u8], prefix: &[u8], separator: u8) -> Self {
+        let mut found = Self::default();
+        let finder = memchr::memmem::Finder::new(prefix);
         let mut start = 0;
         while let Some(rest) = scan.get(start..)
-            && let Some(pos) = memchr::memmem::find(rest, prefix)
+            && let Some(pos) = finder.find(rest)
         {
             let at = start + pos;
             let run = rest.get(pos..).unwrap_or_default();
@@ -104,17 +115,49 @@ pub(super) fn emit(bytes: &[u8], pdb_path: Option<&str>, values: &mut Values) {
                 .and_then(|tail| first_component(tail, char::from(separator)));
             if let Some(user) = user.filter(|u| is_valid_username(u)) {
                 if !is_generic_username(user) {
-                    people.insert(user.to_owned());
+                    found.people.insert(user.to_owned());
                 }
-                homes.insert((
+                found.homes.insert((
                     user.to_owned(),
                     format!("{}{user}", String::from_utf8_lossy(prefix)),
                 ));
             }
-            if paths.len() < MAX_SOURCE_PATHS && !paths.contains(&path) {
-                paths.push(path);
+            if found.paths.len() < MAX_SOURCE_PATHS && !found.paths.contains(&path) {
+                found.paths.push(path);
             }
         }
+        found
+    }
+}
+
+/// Scan `bytes` for builder paths and emit `build.*`. `pdb_path` is the PE
+/// debug directory's PDB path, when the binary has one.
+pub(super) fn emit(bytes: &[u8], pdb_path: Option<&str>, values: &mut Values) {
+    use rayon::prelude::*;
+    let scan = bytes.get(..MAX_SCAN_BYTES).unwrap_or(bytes);
+    // Each prefix is a pass over the bytes that asks nothing of the others:
+    // one after another they took one thread 0.16 s of a 32 MB library.
+    let found: Vec<Found> = if scan.len() >= APART_BYTES {
+        let found = PREFIXES.par_iter();
+        found
+            .map(|&(prefix, separator)| Found::of(scan, prefix, separator))
+            .collect()
+    } else {
+        let found = PREFIXES.iter();
+        found
+            .map(|&(prefix, separator)| Found::of(scan, prefix, separator))
+            .collect()
+    };
+    let mut people = BTreeSet::new();
+    let mut homes: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut paths: Vec<String> = Vec::new();
+    // No path of one prefix is a path of another, so the first of each in
+    // turn are the first of all.
+    for found in found {
+        people.extend(found.people);
+        homes.extend(found.homes);
+        let room = MAX_SOURCE_PATHS.saturating_sub(paths.len());
+        paths.extend(found.paths.into_iter().take(room));
     }
 
     let scanned = (people.len() == 1).then(|| people.pop_first()).flatten();
