@@ -1,0 +1,4 @@
+# Third-party code outside the workspace. cargo-machete reads this file; without
+# it, `--with-metadata` resolves each vendored crate alone, where the root's
+# [patch.crates-io] does not apply, and leaves a Cargo.lock behind.
+/vendor/
