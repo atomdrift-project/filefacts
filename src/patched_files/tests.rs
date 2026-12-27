@@ -286,3 +286,23 @@ fn a_new_file_loses_the_tree_the_other_files_name() {
     let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(paths, ["new.c", "m.c"]);
 }
+
+/// The old side is what the file held, and nothing the patch brings.
+#[test]
+fn the_old_side_is_the_file_as_it_was() {
+    let before = |file: &PatchedFile| String::from_utf8(file.before.clone()).unwrap();
+    let diff = "--- a/x.c\n+++ b/x.c\n@@ -1,2 +1,2 @@\n a\n-b\n+B\n@@ -9 +9,2 @@\n i\n+j\n";
+    let file = one(diff);
+    assert_eq!(before(&file), "a\nb\n\ni\n", "hunks are kept apart");
+    let original = "a\nb\nc\nd\ne\nf\ng\nh\ni\n";
+    let whole = file.apply(original.as_bytes()).unwrap();
+    assert_eq!(before(&whole), original);
+
+    let created = one("--- /dev/null\n+++ b/x.c\n@@ -0,0 +1 @@\n+a\n");
+    assert_eq!(before(&created), "");
+
+    // A second change shows as old what the first one added.
+    let again = "--- a/x.c\n+++ b/x.c\n@@ -1 +1,2 @@\n a\n+new\n\
+                 --- a/x.c\n+++ b/x.c\n@@ -1,2 +1,3 @@\n a\n new\n+more\n";
+    assert_eq!(before(&one(again)), "a\n");
+}

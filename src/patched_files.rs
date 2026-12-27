@@ -37,6 +37,11 @@ pub struct PatchedFile {
     /// The byte ranges of `source` that the diff adds, in order. All else is
     /// context that was there before.
     pub added: Vec<Range<usize>>,
+    /// The file as it was: the context and removed lines the diff shows, or
+    /// all of it once [applied](Self::apply). Empty for a file the patch
+    /// creates. When one diff changes a file twice, only the first change
+    /// counts, since the second shows lines the first one added as old.
+    pub before: Vec<u8>,
     /// The hunks, by the pass that holds them: a series in one file can patch
     /// a file again, counting lines from its own earlier result.
     passes: Vec<Vec<Hunk>>,
@@ -73,6 +78,7 @@ impl PatchedFile {
             (made.source, made.added) = apply_hunks(text, &made.added, hunks, &mut budget)?;
             text = &made.source;
         }
+        made.before = original.to_vec();
         Some(made)
     }
 
@@ -82,6 +88,7 @@ impl PatchedFile {
             original,
             source: Vec::new(),
             added: Vec::new(),
+            before: Vec::new(),
             passes: Vec::new(),
         }
     }
@@ -96,6 +103,9 @@ impl PatchedFile {
         *padding = padding.saturating_sub(blank);
         self.source.resize(self.source.len() + blank, b'\n');
         *lines += blank;
+        if self.passes.len() == 1 && !self.before.is_empty() {
+            self.before.push(b'\n');
+        }
         if let Some(pass) = self.passes.last_mut() {
             pass.push(Hunk {
                 old_start: head.old_start,
@@ -108,6 +118,9 @@ impl PatchedFile {
         if let Some(hunk) = self.passes.last_mut().and_then(|pass| pass.last_mut()) {
             hunk.side(kind).extend_from_slice(text);
             hunk.lines.push((kind, text.len()));
+        }
+        if kind != Line::Added && self.passes.len() == 1 {
+            self.before.extend_from_slice(text);
         }
         if kind == Line::Removed {
             return;
