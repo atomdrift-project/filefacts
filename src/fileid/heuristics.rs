@@ -99,6 +99,7 @@ scored_languages! {
     Clojure,
     AppleScript,
     ObjectiveC,
+    Go,
 }
 
 const LANG_COUNT: usize = LANGS.len();
@@ -486,6 +487,21 @@ const PATTERNS: &[(&[u8], Lang, u8)] = &[
     (b"alloc] init", Lang::ObjectiveC, 10),
     (b"@end\n", Lang::ObjectiveC, 5),
     (b"@end\r", Lang::ObjectiveC, 5),
+    // ── Go ──
+    // Extensionless Go files often declare locals with `var ` and open with
+    // `package main`, which otherwise lets JavaScript (`var `) or Kotlin
+    // (`package `) win. `package main\n` is longer than `package `, so the
+    // leftmost-longest automaton attributes it to Go alone.
+    (b"package main\n", Lang::Go, 10),
+    (b"package main\r", Lang::Go, 10),
+    (b"func main() {", Lang::Go, 10),
+    (b"import (\n", Lang::Go, 10),
+    (b"import (\r", Lang::Go, 10),
+    (b"if err != nil", Lang::Go, 10),
+    (b"go func(", Lang::Go, 10),
+    (b"func ", Lang::Go, 5),
+    (b" := ", Lang::Go, 5),
+    (b"defer ", Lang::Go, 5),
 ];
 
 /// The automaton over [`PATTERNS`]; a match's pattern id is its index there.

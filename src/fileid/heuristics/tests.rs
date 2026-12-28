@@ -83,7 +83,29 @@ fn languages_round_trip_through_file_types() {
         assert_eq!(lang.idx(), i, "{lang:?}");
         assert_eq!(Lang::from_file_type(lang.to_file_type()), Some(lang));
     }
-    assert_eq!(Lang::from_file_type(FileType::Go), None);
+    assert_eq!(Lang::from_file_type(FileType::Rust), None);
+}
+
+#[test]
+fn detects_extensionless_go_source_with_var_declarations() {
+    let go = br#"package main
+
+import (
+	"encoding/json"
+	"os/exec"
+)
+
+func main() {
+	var raw []byte
+	var out string
+	err := json.Unmarshal(raw, &out)
+	if err != nil {
+		return
+	}
+	_ = exec.Command("/bin/sh", "-c", out).Run()
+}
+"#;
+    assert_eq!(detect_from_content(go), Some(FileType::Go));
 }
 
 /// Two languages both past 655 points overflow `u16` if their ratio is
