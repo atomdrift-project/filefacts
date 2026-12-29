@@ -150,6 +150,33 @@ pub(super) fn has_xor_intent(bytes: &[u8]) -> bool {
         || XOR_WORD.as_ref().is_some_and(|ac| ac.find(bytes).is_some())
 }
 
+/// Return contiguous ranges of `bytes` excluding 64 KiB all-zero blocks
+/// (such as the unbacked middle of sparse snapshots of huge text/CSV/JSON
+/// files). Dense files return a single full-file range `0..bytes.len()`.
+pub(super) fn nonzero_ranges(bytes: &[u8]) -> Vec<std::ops::Range<usize>> {
+    const ZERO_BLOCK: usize = 64 * 1024;
+    if bytes.len() <= ZERO_BLOCK * 2 {
+        return std::iter::once(0..bytes.len()).collect();
+    }
+    let mut ranges = Vec::new();
+    let mut active_start: Option<usize> = None;
+    for (idx, block) in bytes.chunks(ZERO_BLOCK).enumerate() {
+        let pos = idx * ZERO_BLOCK;
+        let is_zero = block.len() == ZERO_BLOCK && block.iter().all(|&b| b == 0);
+        if is_zero {
+            if let Some(start) = active_start.take() {
+                ranges.push(start..pos);
+            }
+        } else if active_start.is_none() {
+            active_start = Some(pos);
+        }
+    }
+    if let Some(start) = active_start {
+        ranges.push(start..bytes.len());
+    }
+    ranges
+}
+
 /// `strings(1)`-tier byte view for a text/source member. Mirrors
 /// [`extract_binary_strings`] but for text/source bytes; callers gate source
 /// files on [`has_xor_intent`].
@@ -162,6 +189,11 @@ pub(super) fn extract_text_strings(bytes: &[u8], strings: &mut Strings, xor: Xor
             row.data_offset = row.data_offset.saturating_add(2);
         }
         push_stng_strings(rows, strings);
+        return;
+    }
+    let ranges = nonzero_ranges(bytes);
+    if ranges.len() > 1 || ranges.first().is_some_and(|r| r.len() < bytes.len()) {
+        extract_text_strings_in(bytes, &ranges, strings);
         return;
     }
     let opts = string_opts_for(xor, bytes);

@@ -123,7 +123,9 @@ pub(super) fn extract_markup(bytes: &[u8], values: &mut Values, metrics: &mut Me
 /// Facts for a document made of quoted strings.
 pub(super) fn extract_strings(bytes: &[u8], values: &mut Values, metrics: &mut Metrics) {
     let mut scanner = Scanner::new(bytes);
-    scanner.feed(STRING, b"", 0, bytes.len());
+    for range in super::common::nonzero_ranges(bytes) {
+        scanner.feed(STRING, b"", range.start, range.end);
+    }
     scanner.finish();
     emit(scanner, values, metrics);
 }
