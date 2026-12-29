@@ -34,6 +34,7 @@ mod binary_attribution;
 pub(crate) mod bounded;
 mod build_toolchain;
 mod builder_paths;
+mod bundler_lock;
 pub(crate) mod cab;
 mod carrier;
 pub(crate) mod cfml;
@@ -860,6 +861,11 @@ fn extract_format(
             }
             Ok(())
         }
+        FileType::GemfileLock => {
+            bundler_lock::extract(bytes, ctx.values);
+            Ok(())
+        }
+
         // Recognized, but nothing to extract here: bare compressed streams
         // (the caller decompresses them), package and disk images walked by
         // the caller, lockfiles and manifests read by the reference layer,
@@ -878,7 +884,6 @@ fn extract_format(
         | FileType::Zlib
         | FileType::Beam
         | FileType::RequirementsTxt
-        | FileType::GemfileLock
         | FileType::YarnLock
         | FileType::GoMod
         | FileType::GoSum

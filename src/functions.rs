@@ -21,7 +21,7 @@ use crate::output::Metrics;
 /// The disk-cache key's part for function recovery. Bump it whenever the
 /// binform commit in Cargo.lock, or what filefacts takes from it, changes:
 /// either changes what a cached extraction holds.
-pub(crate) const POLICY: &str = "binform=v13";
+pub(crate) const POLICY: &str = "binform=v14";
 
 /// Recovered functions, and names for the call targets that are no
 /// recovered function (an import's slot or stub).
@@ -474,6 +474,31 @@ impl Functions {
             .collect()
     }
 
+    /// Named direct calls made by the recovered function at `entry`, with
+    /// the argument values already tracked at each call site.
+    pub(crate) fn named_calls(
+        &self,
+        entry: u64,
+        reference_limit: usize,
+    ) -> impl Iterator<Item = (&str, &[binform::Value])> {
+        self.recovery
+            .function(entry)
+            .into_iter()
+            .flat_map(|function| &function.refs)
+            .take(reference_limit)
+            .filter(|r| r.kind == binform::RefKind::Call)
+            .filter_map(|r| {
+                let target = r.addr();
+                let name = self
+                    .targets
+                    .get(&target)
+                    .map(String::as_str)
+                    .or_else(|| self.recovery.function(target)?.name.as_deref())?;
+                let args = self.call_args.get(&r.from).map_or(&[][..], Vec::as_slice);
+                Some((name, args))
+            })
+    }
+
     /// The name of what a call to `to` reaches, if it is known.
     fn target(&self, to: u64) -> Option<String> {
         if let Some(name) = self.targets.get(&to) {
@@ -649,6 +674,17 @@ fn function_symbol(
 /// binform's tracked argument values as the typed `Arg` view: constants as
 /// numbers, pointers to readable text as strings, anything unresolved as an
 /// opaque expression so positions line up with the call's parameters.
+pub(crate) fn call_argument_text(value: &binform::Value) -> Option<String> {
+    let binform::Value::Mem { bytes, .. } = value else {
+        return None;
+    };
+    let text: Vec<u8> = bytes
+        .iter()
+        .map_while(|b| b.filter(|b| (0x20..0x7f).contains(b)))
+        .collect();
+    String::from_utf8(text).ok().filter(|s| !s.is_empty())
+}
+
 fn call_arguments(values: &[binform::Value]) -> Vec<crate::output::Arg> {
     use crate::output::Arg;
     values
@@ -659,15 +695,8 @@ fn call_arguments(values: &[binform::Value]) -> Vec<crate::output::Arg> {
                 value: i64::try_from(*n).unwrap_or(i64::MAX),
                 radix: 10,
             },
-            binform::Value::Mem { bytes, .. } => {
-                let text: Vec<u8> = bytes
-                    .iter()
-                    .map_while(|b| b.filter(|b| (0x20..0x7f).contains(b)))
-                    .collect();
-                match String::from_utf8(text) {
-                    Ok(value) if !value.is_empty() => Arg::String { value },
-                    _ => Arg::Expression,
-                }
+            binform::Value::Mem { .. } => {
+                call_argument_text(value).map_or(Arg::Expression, |value| Arg::String { value })
             }
             binform::Value::Unknown => Arg::Expression,
             _ => Arg::Expression,

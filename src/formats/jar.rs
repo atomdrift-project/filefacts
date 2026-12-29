@@ -19,7 +19,8 @@
 //!   `digest_algorithms`, `class_path_count`, and `boot_class_path_count`
 //!   describe the manifest's section structure.
 //! - `jar.pom.{group_id, artifact_id, version}` — first
-//!   `META-INF/maven/<g>/<a>/pom.properties` we find.
+//!   `META-INF/maven/<g>/<a>/pom.properties` we find. A conflicting directory
+//!   is reported in `jar.pom.coordinate_path_mismatch`.
 //!   Embedded `pom.xml` files additionally supply direct dependency rows and
 //!   explicit effective-model coverage gaps. XML parsing is bounded and offline.
 //! - `jar.features[]` — presence flags (`signed`,
@@ -147,6 +148,7 @@ pub(super) fn extract_from_archive<R: Read + Seek>(
     let mut pom_group: Option<String> = None;
     let mut pom_artifact: Option<String> = None;
     let mut pom_version: Option<String> = None;
+    let mut pom_coordinate_path_mismatch = None;
     let mut pom_reads = 0_usize;
     let mut pom_xml_names = BTreeSet::new();
     let mut pom_dependencies = Vec::new();
@@ -223,15 +225,40 @@ pub(super) fn extract_from_archive<R: Read + Seek>(
         {
             pom_reads += 1;
             if let Some(text) = read_text(zip, name, errors) {
+                let (mut group, mut artifact, mut version) = (None, None, None);
                 for line in text.lines() {
                     let line = line.trim();
                     if let Some(v) = line.strip_prefix("groupId=") {
-                        pom_group = Some(v.trim().to_string());
+                        group = Some(v.trim());
                     } else if let Some(v) = line.strip_prefix("artifactId=") {
-                        pom_artifact = Some(v.trim().to_string());
+                        artifact = Some(v.trim());
                     } else if let Some(v) = line.strip_prefix("version=") {
-                        pom_version = Some(v.trim().to_string());
+                        version = Some(v.trim());
                     }
+                }
+                // Compare claims from this member. A shaded JAR can
+                // legitimately contain several POMs with different coordinates.
+                if let Some((directory_group, directory_artifact)) = name
+                    .strip_prefix("META-INF/maven/")
+                    .and_then(|path| path.strip_suffix("/pom.properties"))
+                    .and_then(|path| path.split_once('/'))
+                    .filter(|(group, artifact)| {
+                        !group.is_empty() && !artifact.is_empty() && !artifact.contains('/')
+                    })
+                    && (group.is_some_and(|claim| !claim.is_empty() && claim != directory_group)
+                        || artifact
+                            .is_some_and(|claim| !claim.is_empty() && claim != directory_artifact))
+                {
+                    pom_coordinate_path_mismatch.get_or_insert(name.clone());
+                }
+                if let Some(group) = group {
+                    pom_group = Some(group.to_owned());
+                }
+                if let Some(artifact) = artifact {
+                    pom_artifact = Some(artifact.to_owned());
+                }
+                if let Some(version) = version {
+                    pom_version = Some(version.to_owned());
                 }
             }
         }
@@ -316,8 +343,12 @@ pub(super) fn extract_from_archive<R: Read + Seek>(
         || pom_version.is_some()
         || !pom_dependencies.is_empty()
         || !pom_dependency_gaps.is_empty()
+        || pom_coordinate_path_mismatch.is_some()
     {
         let mut pom = serde_json::Map::new();
+        if let Some(member) = pom_coordinate_path_mismatch {
+            pom.insert("coordinate_path_mismatch".into(), JsonValue::String(member));
+        }
         if let Some(g) = pom_group {
             pom.insert("group_id".into(), JsonValue::String(g));
         }

@@ -7,7 +7,7 @@
 //! AArch64 relocation numbers, the targets it was written for; other ELFs
 //! still get every count and table above.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use goblin::elf::sym::{STB_WEAK, STT_FUNC, STT_GNU_IFUNC, STV_HIDDEN, STV_PROTECTED};
 use goblin::elf::{Elf, dynamic, header, program_header};
@@ -569,6 +569,66 @@ pub(super) fn init_arrays(elf: &Elf<'_>, bytes: &[u8], values: &mut Values, metr
             values.insert_key(key, JsonValue::Array(out));
         }
     }
+}
+
+/// Add callees and constant call arguments to their own loader entry. Keeping
+/// the facts on each entry lets readers distinguish one initializer doing
+/// several things from unrelated calls scattered across the binary.
+pub(super) fn init_array_calls(functions: &crate::functions::Functions, values: &mut Values) {
+    const MAX_REFERENCES_PER_ENTRY: usize = 128;
+    const MAX_CALL_BYTES: usize = 32 * 1024;
+
+    let key = value_key!("elf.init_array");
+    let Some(mut slots) = values.lookup(key).and_then(JsonValue::as_array).cloned() else {
+        return;
+    };
+    let mut budget = NameBudget {
+        left: Some(MAX_CALL_BYTES),
+    };
+    for slot in &mut slots {
+        let Some(slot) = slot.as_object_mut() else {
+            continue;
+        };
+        let Some(entry) = slot
+            .get("addr")
+            .and_then(JsonValue::as_str)
+            .and_then(|addr| addr.strip_prefix("0x"))
+            .and_then(|addr| u64::from_str_radix(addr, 16).ok())
+        else {
+            continue;
+        };
+        let mut callees = BTreeSet::new();
+        let mut literals = Vec::new();
+        for (target, args) in functions.named_calls(entry, MAX_REFERENCES_PER_ENTRY) {
+            if callees.insert(target) && !budget.take(target.len()) {
+                callees.remove(target);
+                break;
+            }
+            for (index, arg) in args.iter().enumerate() {
+                let Some(text) = crate::functions::call_argument_text(arg) else {
+                    continue;
+                };
+                if !budget.take(text.len().saturating_add(target.len())) {
+                    break;
+                }
+                literals.push(serde_json::json!({"index": index, "target": target, "value": text}));
+            }
+            if budget.refused() {
+                break;
+            }
+        }
+        // Keep call facts in key order even with serde_json's preserve_order feature.
+        if !literals.is_empty() {
+            slot.insert("call_literals".into(), JsonValue::Array(literals));
+        }
+        if !callees.is_empty() {
+            slot.insert("callees".into(), serde_json::json!(callees));
+        }
+        if budget.refused() {
+            break;
+        }
+    }
+    values.insert_key(key, JsonValue::Array(slots));
 }
 
 /// One JSON entry per 8-byte slot of an init/fini array mapped at

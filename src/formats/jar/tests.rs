@@ -260,6 +260,45 @@ fn pom_properties_surface() {
     );
 }
 
+#[test]
+fn pom_coordinates_must_disagree_with_their_own_member_path() {
+    const MEMBER: &str = "META-INF/maven/com.example/app/pom.properties";
+    let matching = stored_zip(&[
+        (
+            MEMBER,
+            b"groupId=com.example\nartifactId=wrong\nartifactId=app\nversion=1\n",
+        ),
+        (
+            "META-INF/maven/com.example/dep/pom.properties",
+            b"groupId=com.example\nartifactId=dep\nversion=1\n",
+        ),
+    ]);
+    assert!(
+        run(&matching)
+            .0
+            .get("jar.pom.coordinate_path_mismatch")
+            .is_none()
+    );
+
+    let mismatched = stored_zip(&[(
+        MEMBER,
+        b"groupId=com.example\nartifactId=other\nversion=1\n",
+    )]);
+    let (values, _) = run(&mismatched);
+    assert_eq!(
+        values
+            .get("jar.pom.coordinate_path_mismatch")
+            .and_then(|value| value.as_str()),
+        Some(MEMBER)
+    );
+    assert_eq!(
+        values
+            .get("jar.pom.artifact_id")
+            .and_then(|value| value.as_str()),
+        Some("other")
+    );
+}
+
 /// Only the first `MAX_POM_READS` pom.properties are read: a group named
 /// past them is not found.
 #[test]

@@ -188,6 +188,7 @@ pub(crate) const VALUE_CATALOG: &[&str] = &[
     "build.toolchain.version",
     "build.user_home",
     "build.username",
+    "bundler_lock.direct_registry_conflicts",
     "cab.compression",
     "cab.header_reserve",
     "cab.limits",
