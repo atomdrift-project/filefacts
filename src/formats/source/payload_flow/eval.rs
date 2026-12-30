@@ -4,7 +4,8 @@ use super::model::Body;
 use super::{
     AUTHPATH, Analysis, Bindings, Bits, CARGO, CARGOHOME, CARGOPATH, CLIENT, CREDFILE,
     CREDFILENAME, CURL_COMMAND, CURL_DATA_NEXT, ENV, ENV_OBJECT, ENV_VALUE, FILE, PARAM_BITS,
-    PARAM_COUNT, PARAM_START, REQUEST, SECRET, SECRETPATH, Summary, add_bits, python_imports,
+    PARAM_COUNT, PARAM_START, REQUEST, SECRET, SECRETPATH, Summary, add_bits, field,
+    python_imports,
 };
 use crate::formats::source::langs::Lang;
 use crate::formats::source::{
@@ -160,8 +161,7 @@ impl<'s> Analysis<'s> {
             return self.match_expression(node, bindings, out, depth);
         }
         if kind == "macro_invocation"
-            && node
-                .child_by_field_name("macro")
+            && field(node, self.fields.macro_)
                 .is_some_and(|n| matches!(self.text(n), "format" | "format_args" | "std::format"))
         {
             return self.format_macro(node, bindings, out, depth);
@@ -199,19 +199,17 @@ impl<'s> Analysis<'s> {
                 | "assignment_statement"
                 | "var_spec"
         ) {
-            let value = node
-                .child_by_field_name("value")
-                .or_else(|| node.child_by_field_name("right"))
+            let value = field(node, self.fields.value)
+                .or_else(|| field(node, self.fields.right))
                 .or_else(|| {
                     (self.language == Lang::CSharp && kind == "variable_declarator")
                         .then(|| named_children(node).nth(1))
                         .flatten()
                 });
-            let target = node
-                .child_by_field_name("pattern")
-                .or_else(|| node.child_by_field_name("left"))
-                .or_else(|| node.child_by_field_name("name"))
-                .or_else(|| node.child_by_field_name("declarator"))
+            let target = field(node, self.fields.pattern)
+                .or_else(|| field(node, self.fields.left))
+                .or_else(|| field(node, self.fields.name))
+                .or_else(|| field(node, self.fields.declarator))
                 .or_else(|| {
                     (self.language == Lang::CSharp && kind == "variable_declarator")
                         .then(|| named_children(node).next())
@@ -220,10 +218,8 @@ impl<'s> Analysis<'s> {
             if let (Some(target), Some(value)) = (target, value) {
                 if self.language == Lang::Go && target.kind() == "selector_expression" {
                     // `req.Body = …` replaces a request's body.
-                    if target
-                        .child_by_field_name("field")
-                        .is_some_and(|n| self.text(n) == "Body")
-                        && let Some(receiver) = target.child_by_field_name("operand")
+                    if field(target, self.fields.field).is_some_and(|n| self.text(n) == "Body")
+                        && let Some(receiver) = field(target, self.fields.operand)
                     {
                         let bits = self.eval(value, bindings, out, depth + 1);
                         let receiver = self.text(receiver);
@@ -238,10 +234,8 @@ impl<'s> Analysis<'s> {
                 }
                 if self.language == Lang::Ruby && target.kind() == "call" {
                     // `req.body = …` attaches a request body on Net::HTTP::Post.
-                    if target
-                        .child_by_field_name("method")
-                        .is_some_and(|n| self.text(n) == "body")
-                        && let Some(receiver) = target.child_by_field_name("receiver")
+                    if field(target, self.fields.method).is_some_and(|n| self.text(n) == "body")
+                        && let Some(receiver) = field(target, self.fields.receiver)
                     {
                         let bits = self.eval(value, bindings, out, depth + 1);
                         let receiver = self.text(receiver);
@@ -257,9 +251,7 @@ impl<'s> Analysis<'s> {
                 let bits = self.eval(value, bindings, out, depth + 1);
                 let is_compound =
                     matches!(kind, "augmented_assignment" | "compound_assignment_expr")
-                        || node
-                            .child_by_field_name("operator")
-                            .is_some_and(|op| self.text(op) != "=");
+                        || field(node, self.fields.operator).is_some_and(|op| self.text(op) != "=");
                 if is_compound && target.kind() == "identifier" {
                     add_bits(bindings, self.text(target), bits);
                 } else {
@@ -272,16 +264,13 @@ impl<'s> Analysis<'s> {
             kind,
             "for_expression" | "for_statement" | "for_in_statement" | "range_clause"
         ) {
-            let iterable = node
-                .child_by_field_name("value")
-                .or_else(|| node.child_by_field_name("right"));
-            let pat = node
-                .child_by_field_name("pattern")
-                .or_else(|| node.child_by_field_name("left"));
+            let iterable =
+                field(node, self.fields.value).or_else(|| field(node, self.fields.right));
+            let pat = field(node, self.fields.pattern).or_else(|| field(node, self.fields.left));
             if let (Some(value), Some(pattern)) = (iterable, pat) {
                 let bits = self.eval(value, bindings, out, depth + 1);
                 self.bind(pattern, bits, bindings);
-                if let Some(body) = node.child_by_field_name("body") {
+                if let Some(body) = field(node, self.fields.body) {
                     self.eval(body, bindings, out, depth + 1);
                 }
                 return 0;
@@ -429,7 +418,7 @@ impl<'s> Analysis<'s> {
         out: &mut Summary,
         depth: usize,
     ) -> Bits {
-        let condition = node.child_by_field_name("condition");
+        let condition = field(node, self.fields.condition);
         // A literal boolean determines which branch can produce a payload.
         // Keep the alternative of `if false`; dropping both branches loses
         // real sends. Other conditions remain conservative branch unions.
@@ -450,9 +439,9 @@ impl<'s> Analysis<'s> {
         {
             let mut init_layer = Bindings::under(bindings);
             let mut init_declared = Bindings::default();
-            if let Some(initializer) = node.child_by_field_name("initializer") {
+            if let Some(initializer) = field(node, self.fields.initializer) {
                 if initializer.kind() == "short_var_declaration"
-                    && let Some(pattern) = initializer.child_by_field_name("left")
+                    && let Some(pattern) = field(initializer, self.fields.left)
                 {
                     self.bind(pattern, 0, &mut init_declared);
                 }
@@ -461,11 +450,14 @@ impl<'s> Analysis<'s> {
             if let Some(condition) = condition {
                 self.eval(condition, &mut init_layer, out, depth + 1);
             }
-            for field in ["consequence", "alternative"] {
-                if constant.is_some_and(|value| value != (field == "consequence")) {
+            for (is_consequence, branch_id) in [
+                (true, self.fields.consequence),
+                (false, self.fields.alternative),
+            ] {
+                if constant.is_some_and(|value| value != is_consequence) {
                     continue;
                 }
-                if let Some(branch) = node.child_by_field_name(field) {
+                if let Some(branch) = field(node, branch_id) {
                     let mut branch_bindings = Bindings::under(&init_layer);
                     result |= self.eval(branch, &mut branch_bindings, out, depth + 1);
                     for (name, bits) in branch_bindings.bound() {
@@ -516,20 +508,15 @@ impl<'s> Analysis<'s> {
         if !self.language.is_ecmascript() {
             return selects_variable.then(|| env_bits(text));
         }
-        let object = node
-            .child_by_field_name("object")
-            .or_else(|| node.child_by_field_name("value"));
-        let property = node
-            .child_by_field_name("property")
-            .or_else(|| node.child_by_field_name("field"));
+        let object = field(node, self.fields.object).or_else(|| field(node, self.fields.value));
+        let property = field(node, self.fields.property).or_else(|| field(node, self.fields.field));
         let object_bits = object.map(|object| self.eval(object, bindings, out, depth + 1));
         if object_bits.is_some_and(|bits| bits & ENV_OBJECT != 0) {
             if let Some(property) = property {
                 return Some(env_bits(self.text(property)));
             }
-            let index = node
-                .child_by_field_name("index")
-                .or_else(|| node.child_by_field_name("subscript"));
+            let index =
+                field(node, self.fields.index).or_else(|| field(node, self.fields.subscript));
             if let Some(index) = index {
                 let key = self.text(index).trim_matches(['\'', '"', '`']);
                 if key != self.text(index) {
@@ -610,11 +597,11 @@ impl<'s> Analysis<'s> {
             return self.ruby_call(node, bindings, out, depth);
         }
         let model = self.model;
-        let Some(mut callee) = node.child_by_field_name("function") else {
+        let Some(mut callee) = field(node, self.fields.function) else {
             return 0;
         };
         while callee.kind() == "generic_function" {
-            let Some(function) = callee.child_by_field_name("function") else {
+            let Some(function) = field(callee, self.fields.function) else {
                 break;
             };
             callee = function;
@@ -626,22 +613,19 @@ impl<'s> Analysis<'s> {
         } else {
             self.canonical(raw)
         };
-        let receiver = callee
-            .child_by_field_name("value")
-            .or_else(|| callee.child_by_field_name("object"))
-            .or_else(|| callee.child_by_field_name("operand"))
-            .or_else(|| callee.child_by_field_name("expression"))
-            .or_else(|| callee.child_by_field_name("argument"));
+        let receiver = field(callee, self.fields.value)
+            .or_else(|| field(callee, self.fields.object))
+            .or_else(|| field(callee, self.fields.operand))
+            .or_else(|| field(callee, self.fields.expression))
+            .or_else(|| field(callee, self.fields.argument));
         let recv = receiver.map_or(0, |n| self.eval(n, bindings, out, depth + 1));
-        let method = callee
-            .child_by_field_name("field")
-            .or_else(|| callee.child_by_field_name("attribute"))
-            .or_else(|| callee.child_by_field_name("property"))
-            .or_else(|| callee.child_by_field_name("name"))
+        let method = field(callee, self.fields.field)
+            .or_else(|| field(callee, self.fields.attribute))
+            .or_else(|| field(callee, self.fields.property))
+            .or_else(|| field(callee, self.fields.name))
             .map(|n| self.text(n))
             .unwrap_or_else(|| name.rsplit("::").next().unwrap_or(&name));
-        let args = node
-            .child_by_field_name("arguments")
+        let args = field(node, self.fields.arguments)
             .map(|args| named_children(args).collect::<Vec<_>>())
             .unwrap_or_default();
         let bits: Vec<Bits> = args

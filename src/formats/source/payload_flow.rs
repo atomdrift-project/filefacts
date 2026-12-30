@@ -90,6 +90,77 @@ struct Prepared<'t> {
     test_only: HashSet<usize>,
 }
 
+/// Pre-resolved tree-sitter field IDs for a language so hot-path AST lookups
+/// use O(1) integer `child_by_field_id` instead of C `strncmp`.
+#[derive(Clone, Copy)]
+struct FlowFieldIds {
+    macro_: Option<u16>,
+    value: Option<u16>,
+    right: Option<u16>,
+    pattern: Option<u16>,
+    left: Option<u16>,
+    name: Option<u16>,
+    declarator: Option<u16>,
+    field: Option<u16>,
+    operand: Option<u16>,
+    method: Option<u16>,
+    receiver: Option<u16>,
+    operator: Option<u16>,
+    body: Option<u16>,
+    condition: Option<u16>,
+    initializer: Option<u16>,
+    consequence: Option<u16>,
+    alternative: Option<u16>,
+    object: Option<u16>,
+    property: Option<u16>,
+    index: Option<u16>,
+    subscript: Option<u16>,
+    function: Option<u16>,
+    expression: Option<u16>,
+    argument: Option<u16>,
+    attribute: Option<u16>,
+    arguments: Option<u16>,
+}
+
+impl FlowFieldIds {
+    fn of(lang: &tree_sitter::LanguageRef<'_>) -> Self {
+        let id = |name: &str| lang.field_id_for_name(name).map(std::num::NonZeroU16::get);
+        Self {
+            macro_: id("macro"),
+            value: id("value"),
+            right: id("right"),
+            pattern: id("pattern"),
+            left: id("left"),
+            name: id("name"),
+            declarator: id("declarator"),
+            field: id("field"),
+            operand: id("operand"),
+            method: id("method"),
+            receiver: id("receiver"),
+            operator: id("operator"),
+            body: id("body"),
+            condition: id("condition"),
+            initializer: id("initializer"),
+            consequence: id("consequence"),
+            alternative: id("alternative"),
+            object: id("object"),
+            property: id("property"),
+            index: id("index"),
+            subscript: id("subscript"),
+            function: id("function"),
+            expression: id("expression"),
+            argument: id("argument"),
+            attribute: id("attribute"),
+            arguments: id("arguments"),
+        }
+    }
+}
+
+#[inline]
+fn field<'t>(node: Node<'t>, id: Option<u16>) -> Option<Node<'t>> {
+    node.child_by_field_id(id?)
+}
+
 struct Analysis<'s> {
     source: &'s str,
     /// The source spells an HTTP request by hand, so a raw socket carries one.
@@ -97,6 +168,7 @@ struct Analysis<'s> {
     language: Lang,
     config: &'static LangConfig,
     model: &'static Model,
+    fields: FlowFieldIds,
     aliases: HashMap<String, String>,
     test_only: Option<&'s HashSet<usize>>,
     summaries: BTreeMap<String, Summary>,
@@ -448,6 +520,10 @@ fn analyse(
             truncated: false,
         };
     };
+    let mut initial_summaries = seeds.clone();
+    for name in prepared.functions.keys() {
+        initial_summaries.entry(name.clone()).or_default();
+    }
     let mut a = Analysis {
         source,
         writes_http: ["HTTP/1.", "POST ", "PUT "]
@@ -456,14 +532,16 @@ fn analyse(
         language,
         config,
         model,
+        fields: FlowFieldIds::of(&root.language()),
         aliases: prepared.aliases.clone(),
         test_only: Some(&prepared.test_only),
-        summaries: seeds.clone(),
+        summaries: initial_summaries,
         budget: budget.steps,
         truncated: false,
     };
     let functions = &prepared.functions;
     let mut settled = false;
+    let mut last_go_top: Option<(Summary, Bindings<'_>)> = None;
     // Rounds settle helper declaration order and bounded recursion.
     for _ in 0..rounds {
         if budget
@@ -473,10 +551,11 @@ fn analyse(
             a.truncated = true;
             break;
         }
-        let before = a.summaries.clone();
+        let mut changed = false;
         let mut globals = Bindings::over(global_seeds);
+        let mut round_top = Summary::default();
         if language == Lang::Go {
-            a.eval(root, &mut globals, &mut Summary::default(), 0);
+            a.eval(root, &mut globals, &mut round_top, 0);
         }
         for (name, node) in functions {
             let mut bindings = Bindings::under(&globals);
@@ -508,10 +587,23 @@ fn analyse(
                     summary.returns |= tail;
                 }
             }
-            a.summaries.insert(name.clone(), summary);
+            match a.summaries.get_mut(name) {
+                Some(prev) if *prev == summary => {}
+                Some(prev) => {
+                    *prev = summary;
+                    changed = true;
+                }
+                None => {
+                    a.summaries.insert(name.clone(), summary);
+                    changed = true;
+                }
+            }
         }
-        if a.summaries == before {
+        if !changed {
             settled = true;
+            if language == Lang::Go {
+                last_go_top = Some((round_top, globals));
+            }
             break;
         }
     }
@@ -521,9 +613,14 @@ fn analyse(
             events.extend(events_for(summary, name, node.start_byte()));
         }
     }
-    let mut top = Summary::default();
-    let mut globals = Bindings::over(global_seeds);
-    a.eval(root, &mut globals, &mut top, 0);
+    let (top, globals) = if let Some(cached) = last_go_top {
+        cached
+    } else {
+        let mut top = Summary::default();
+        let mut globals = Bindings::over(global_seeds);
+        a.eval(root, &mut globals, &mut top, 0);
+        (top, globals)
+    };
     events.extend(events_for(&top, "<module>", 0));
     if language == Lang::Go {
         let mut startup = top.clone();

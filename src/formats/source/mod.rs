@@ -278,6 +278,7 @@ pub(super) fn extract(
         batch_cycles::emit(&lines, metrics);
     }
 
+    let direct_surface = visit::Surface::supports(lang);
     let mut walked = visit::Collectors {
         comments: Some(visit::Comments::default()),
         literals: Some(visit::Literals::default()),
@@ -293,6 +294,7 @@ pub(super) fn extract(
         python: (lang == Lang::Python)
             .then(|| python_module_calls::Collector::new(source, cache.cancel())),
         shell: (lang == Lang::Bash).then(|| shell_fifo::Collector::new(cache.cancel())),
+        surface: direct_surface.then(visit::Surface::default),
     };
     // The walk, the text metrics and the surface queries each read the
     // parse and nothing of one another, so a large source has them side by
@@ -307,18 +309,21 @@ pub(super) fn extract(
             .unwrap_or_default()
     };
     // Rust and Go imports are read from their syntax below, not queried.
-    let queries_imports = !matches!(lang, Lang::Rust | Lang::Go);
+    let queries_imports = !matches!(lang, Lang::Rust | Lang::Go) && !direct_surface;
     let measure = |metrics: &mut Metrics| {
         // Byte-level / line-level / whitespace text metrics —
         // language-agnostic.
         text_metrics::emit(source, metrics);
+        if direct_surface {
+            return (None, QueryCollection::default(), QueryCollection::default());
+        }
         let imports = queries_imports.then(|| surface(QueryKind::Imports));
         let [functions, classes] = [QueryKind::Functions, QueryKind::Classes].map(surface);
         (imports, functions, classes)
     };
     let side_by_side =
         source.len() >= SIDE_BY_SIDE_BYTES && rayon::current_thread_index().is_some();
-    let (import_rows, functions, classes) = if side_by_side {
+    let (mut import_rows, mut functions, mut classes) = if side_by_side {
         let walked = &mut walked;
         let metrics = &mut *metrics;
         rayon::join(
@@ -331,6 +336,14 @@ pub(super) fn extract(
         visit::walk(root, source, config, &mut walked);
         measured
     };
+    if let Some(surface) = walked.surface.take() {
+        let (surf_imports, surf_functions, surf_classes) = surface.into_collections();
+        if !matches!(lang, Lang::Rust | Lang::Go) {
+            import_rows = Some(surf_imports);
+        }
+        functions = surf_functions;
+        classes = surf_classes;
+    }
     // Comment metrics over the comment nodes the walk found; also fills the
     // comment-scoped string tier with their bodies.
     comment_metrics::emit(

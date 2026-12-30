@@ -338,7 +338,7 @@ fn subtree_has_mod(node: Node<'_>, source: &str, depth: u32) -> bool {
         return false;
     }
     if let Some(op) = node.child_by_field_name("operator")
-        && let Ok(t) = op.utf8_text(source.as_bytes())
+        && let Some(t) = source.get(op.byte_range())
         && canonical_op(t) == Some("mod")
     {
         return true;
@@ -362,7 +362,6 @@ pub(super) const INFINITE_LOOP_KINDS: &[&str] = &[
 /// obfuscation shape (`function(x){ return x }`, `lambda x: x`). The
 /// param↔return backreference is why a regex can't express this.
 fn is_identity_function(node: Node<'_>, source: &str) -> bool {
-    let bytes = source.as_bytes();
     // Collect parameter identifier names.
     let Some(params) = node.child_by_field_name("parameters") else {
         return false;
@@ -376,8 +375,8 @@ fn is_identity_function(node: Node<'_>, source: &str) -> bool {
             } else {
                 p.named_child(0)?
             };
-            id.utf8_text(bytes)
-                .ok()
+            source
+                .get(id.byte_range())
                 .filter(|_| id.kind() == "identifier")
         })
         .collect();
@@ -388,7 +387,7 @@ fn is_identity_function(node: Node<'_>, source: &str) -> bool {
     let Some(body) = node.child_by_field_name("body") else {
         return false;
     };
-    let returned = returned_identifier(body, bytes);
+    let returned = returned_identifier(body, source);
     returned.is_some_and(|r| param_names.contains(&r))
 }
 
@@ -415,15 +414,15 @@ fn sole_return_argument(body: Node<'_>) -> Option<Node<'_>> {
 
 /// The single identifier returned by a function body, if the body is exactly
 /// one `return <identifier>` (JS `{ return x }` / arrow `x` / Python `return x`).
-fn returned_identifier<'a>(body: Node<'_>, bytes: &'a [u8]) -> Option<&'a str> {
+fn returned_identifier<'a>(body: Node<'_>, source: &'a str) -> Option<&'a str> {
     // Arrow-function expression body: the body *is* the identifier.
     if body.kind() == "identifier" {
-        return body.utf8_text(bytes).ok();
+        return source.get(body.byte_range());
     }
     // Block body: a lone `return <identifier>`.
     let arg = sole_return_argument(body)?;
     if arg.kind() == "identifier" {
-        arg.utf8_text(bytes).ok()
+        source.get(arg.byte_range())
     } else {
         None
     }
@@ -518,7 +517,6 @@ fn is_const_return_function(node: Node<'_>) -> bool {
 /// node-scoped check, so a bare `while true` in prose or a comment never fires.
 fn is_infinite_loop(node: Node<'_>, source: &str) -> bool {
     let kind = node.kind();
-    let bytes = source.as_bytes();
     // C-style `for (;;)`: a for_statement with neither condition nor update.
     if kind == "for_statement"
         && node.child_by_field_name("condition").is_none()
@@ -527,7 +525,7 @@ fn is_infinite_loop(node: Node<'_>, source: &str) -> bool {
     {
         // Only C-style fors have these fields; for-in/for-of lack them too, so
         // require the literal `for (;;)`/`for(;;)` spelling to avoid those.
-        return node.utf8_text(bytes).is_ok_and(|t| {
+        return source.get(node.byte_range()).is_some_and(|t| {
             t.chars()
                 .take(12)
                 .filter(|c| !c.is_whitespace())
@@ -545,7 +543,7 @@ fn is_infinite_loop(node: Node<'_>, source: &str) -> bool {
         .child_by_field_name("condition")
         .or_else(|| node.named_child(0));
     let Some(cond) = cond else { return false };
-    let Ok(text) = cond.utf8_text(bytes) else {
+    let Some(text) = source.get(cond.byte_range()) else {
         return false;
     };
     // Strip whitespace and one layer of wrapping parens.
@@ -663,6 +661,14 @@ impl State {
     /// Record `visit`'s node. The walk passes every node down to
     /// [`MAX_AST_DEPTH`] in pre-order, left to right; a node at the cap only
     /// counts, and nothing below it is passed.
+    #[inline]
+    pub(super) fn visit_anonymous(&mut self, depth: u32) {
+        self.node_count += 1;
+        if depth > self.max_depth {
+            self.max_depth = depth;
+        }
+    }
+
     pub(super) fn visit<'t>(
         &mut self,
         visit: &Visit<'t>,
@@ -743,7 +749,7 @@ impl State {
             .operator_field
             .and_then(|field| node.child_by_field_id(field));
         if let Some(op_node) = op_node
-            && let Ok(op) = op_node.utf8_text(source.as_bytes())
+            && let Some(op) = source.get(op_node.byte_range())
         {
             if op == "delete"
                 && config.lang.is_ecmascript()
@@ -769,10 +775,8 @@ impl State {
             if !matches!(op, "!=" | "!==" | "<>") {
                 let field = |id: Option<u16>| id.and_then(|id| node.child_by_field_id(id));
                 if let (Some(l), Some(r)) = (field(ids.left_field), field(ids.right_field))
-                    && let (Ok(lt), Ok(rt)) = (
-                        l.utf8_text(source.as_bytes()),
-                        r.utf8_text(source.as_bytes()),
-                    )
+                    && let (Some(lt), Some(rt)) =
+                        (source.get(l.byte_range()), source.get(r.byte_range()))
                     && lt == rt
                     && !lt.is_empty()
                 {
@@ -1236,8 +1240,8 @@ pub(super) fn build_arg(node: Node<'_>, source: &str, config: &LangConfig) -> Ar
     // The command of `qx{…}` is the text between the delimiters, without the
     // quotes a string literal has.
     if config.lang == Lang::Perl && node.kind() == "string_content" {
-        let value = node
-            .utf8_text(source.as_bytes())
+        let value = source
+            .get(node.byte_range())
             .map(str::to_string)
             .unwrap_or_default();
         return if super::named_children(node).any(|part| part.kind() != "escape_sequence") {
@@ -1253,7 +1257,7 @@ pub(super) fn build_arg(node: Node<'_>, source: &str, config: &LangConfig) -> Ar
             Some((text, value, radix)) => Arg::Number { text, value, radix },
             None => Arg::Expression,
         },
-        ArgShape::Identifier => match node.utf8_text(source.as_bytes()).ok() {
+        ArgShape::Identifier => match source.get(node.byte_range()) {
             Some(name) if !name.is_empty() => Arg::Identifier {
                 name: name.to_string(),
             },
@@ -1261,13 +1265,13 @@ pub(super) fn build_arg(node: Node<'_>, source: &str, config: &LangConfig) -> Ar
         },
         ArgShape::Bool => Arg::Bool {
             value: matches!(
-                node.utf8_text(source.as_bytes()).unwrap_or(""),
+                source.get(node.byte_range()).unwrap_or(""),
                 "true" | "True" | "yes" | "on"
             ),
         },
         ArgShape::Template => Arg::Template {
-            value: node
-                .utf8_text(source.as_bytes())
+            value: source
+                .get(node.byte_range())
                 .map(str::to_string)
                 .unwrap_or_default(),
         },
@@ -1298,7 +1302,7 @@ fn static_js_string(node: Node<'_>, source: &str, config: &LangConfig) -> Option
                 if node.end_byte().checked_sub(node.start_byte())? > MAX_BYTES * 6 + 2 {
                     return None;
                 }
-                if !supported_js_literal(node.utf8_text(source.as_bytes()).ok()?) {
+                if !supported_js_literal(source.get(node.byte_range())?) {
                     return None;
                 }
                 let part = decode_string_literal(node, source, config)?;
@@ -1309,7 +1313,7 @@ fn static_js_string(node: Node<'_>, source: &str, config: &LangConfig) -> Option
             }
             "binary_expression" => {
                 let operator = node.child_by_field_name("operator")?;
-                if operator.utf8_text(source.as_bytes()).ok()? != "+" {
+                if source.get(operator.byte_range())? != "+" {
                     return None;
                 }
                 stack.push(node.child_by_field_name("right")?);
@@ -1388,7 +1392,7 @@ fn static_shell_word(node: Node<'_>, source: &str, depth: usize) -> Option<Strin
     if depth > 32 {
         return None;
     }
-    let raw = node.utf8_text(source.as_bytes()).ok()?;
+    let raw = source.get(node.byte_range())?;
     match node.kind() {
         "word" if !raw.contains(['$', '`', '\\']) => Some(raw.to_owned()),
         "raw_string" => Some(raw.strip_prefix('\'')?.strip_suffix('\'')?.to_owned()),
@@ -1415,7 +1419,7 @@ fn parse_numeric_literal_node(
     source: &str,
     config: &LangConfig,
 ) -> Option<(String, i64, u32)> {
-    let text = node.utf8_text(source.as_bytes()).ok()?;
+    let text = source.get(node.byte_range())?;
     if text.contains('.') {
         return None;
     }
@@ -1519,7 +1523,7 @@ fn part<'t>(
             0,
         )
     };
-    let text = || node.utf8_text(source.as_bytes()).ok();
+    let text = || source.get(node.byte_range());
     let kind = node.kind();
     if config.lang.is_ecmascript()
         && matches!(kind, "parenthesized_expression" | "sequence_expression")
@@ -1584,10 +1588,7 @@ fn part<'t>(
     if config.lang == Lang::Perl {
         match kind {
             "eval_expression" | "require_expression" => {
-                return root(
-                    node.child(0)
-                        .and_then(|word| word.utf8_text(source.as_bytes()).ok()),
-                );
+                return root(node.child(0).and_then(|word| source.get(word.byte_range())));
             }
             "command_string" => return root(Some("qx")),
             _ => {}
@@ -1599,7 +1600,7 @@ fn part<'t>(
         let plain = node.named_child(0).is_some_and(|name| {
             name.kind() == "varname"
                 && name.named_child_count() == 0
-                && name.utf8_text(source.as_bytes()).is_ok_and(|value| {
+                && source.get(name.byte_range()).is_some_and(|value| {
                     !value.is_empty()
                         && value
                             .chars()
@@ -1632,9 +1633,8 @@ fn part<'t>(
         if config.lang == Lang::Perl && prop.named_child_count() != 0 {
             return DYNAMIC;
         }
-        let name = prop
-            .utf8_text(source.as_bytes())
-            .ok()
+        let name = source
+            .get(prop.byte_range())
             .filter(|name| !name.is_empty());
         let part = name.map_or(Part::Dynamic, |name| {
             if matches!(config.lang, Lang::JavaScript | Lang::TypeScript) && name.contains('\\') {

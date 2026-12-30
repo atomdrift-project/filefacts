@@ -47,6 +47,13 @@ pub(super) struct Collector<'t> {
 }
 
 impl<'t> Collector<'t> {
+    #[inline]
+    pub(super) fn note_depth(&mut self, depth: u32) {
+        if depth >= MAX_AST_DEPTH {
+            self.capped = true;
+        }
+    }
+
     pub(super) fn enter(&mut self, visit: &Visit<'t>, source: &'t str, ids: &NodeIds) {
         // Nothing useful lives past the AST walk's depth cap, and a tree this
         // deep is itself an anti-analysis signal — record that we truncated.
@@ -146,7 +153,7 @@ fn build_info<'t>(
 ) -> FunctionInfo<'t> {
     let name = node
         .child_by_field_name("name")
-        .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+        .and_then(|n| source.get(n.byte_range()))
         .unwrap_or_default();
 
     let line_count = end_line.saturating_sub(start_line) + 1;
@@ -191,7 +198,6 @@ fn swift_parameter_parent(node: Node<'_>) -> Option<Node<'_>> {
 /// The number of parameters in `params`, and the byte length of each one's
 /// name.
 fn param_name_lens(params: Node<'_>, source: &str) -> (u32, Vec<usize>) {
-    let bytes = source.as_bytes();
     let mut count = 0u32;
     let mut names = Vec::new();
     let mut cursor = params.walk();
@@ -208,8 +214,8 @@ fn param_name_lens(params: Node<'_>, source: &str) -> (u32, Vec<usize>) {
             .child_by_field_name("name")
             .or_else(|| param.child_by_field_name("pattern"))
             .or_else(|| first_identifier(param))
-            .and_then(|n| n.utf8_text(bytes).ok())
-            .unwrap_or_else(|| param.utf8_text(bytes).unwrap_or(""));
+            .and_then(|n| source.get(n.byte_range()))
+            .unwrap_or_else(|| source.get(param.byte_range()).unwrap_or(""));
         if !name.is_empty() {
             names.push(name.len());
         }

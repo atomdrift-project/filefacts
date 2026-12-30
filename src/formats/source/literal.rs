@@ -18,7 +18,7 @@ pub(super) fn decode_string_literal(
     source: &str,
     config: &LangConfig,
 ) -> Option<String> {
-    let raw = node.utf8_text(source.as_bytes()).ok()?;
+    let raw = source.get(node.byte_range())?;
     let kind = node.kind();
     match config.strings {
         StringSyntax::Quoted => quoted(raw, kind.contains("raw") || kind.contains("verbatim")),
@@ -38,7 +38,7 @@ pub(super) fn decode_string_literal(
 /// Source text of a string-kind node that has no opening quote at all, which
 /// [`decode_string_literal`] leaves to its caller.
 pub(super) fn unquoted_literal<'s>(node: Node<'_>, source: &'s str) -> Option<&'s str> {
-    let raw = node.utf8_text(source.as_bytes()).ok()?;
+    let raw = source.get(node.byte_range())?;
     let first = raw.trim_start_matches(is_string_prefix).chars().next()?;
     (!matches!(first, '"' | '\'' | '`')).then_some(raw)
 }

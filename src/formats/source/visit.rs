@@ -15,6 +15,8 @@
 //! Node kinds are compared as grammar symbol ids ([`NodeIds`]): `Node::kind`
 //! measures and validates a C string on every call.
 
+use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroU16;
 use std::sync::OnceLock;
 
 use tree_sitter::{Language, Node, TreeCursor};
@@ -98,6 +100,137 @@ pub(super) struct NodeIds {
     pub(super) operator_field: Option<u16>,
     pub(super) left_field: Option<u16>,
     pub(super) right_field: Option<u16>,
+    pub(super) surface: Option<SurfaceIds>,
+}
+
+/// Pre-resolved kind and field ids for direct surface collection inside
+/// [`walk`] on the core package languages, replacing 2–3 separate
+/// `QueryCursor` passes with O(1) `kind_id` checks.
+pub(super) struct SurfaceIds {
+    lang: Lang,
+    name_field: Option<u16>,
+    name_field_nz: Option<NonZeroU16>,
+    type_field: Option<u16>,
+    source_field: Option<u16>,
+    function_field: Option<u16>,
+    arguments_field: Option<u16>,
+    module_name_field: Option<u16>,
+    fn_decl: Option<u16>,
+    method_decl: Option<u16>,
+    gen_fn_decl: Option<u16>,
+    type_spec: Option<u16>,
+    class_decl: Option<u16>,
+    iface_decl: Option<u16>,
+    struct_item: Option<u16>,
+    enum_item: Option<u16>,
+    trait_item: Option<u16>,
+    import_stmt: Option<u16>,
+    import_from_stmt: Option<u16>,
+    call_expr: Option<u16>,
+    ident: Option<u16>,
+    field_ident: Option<u16>,
+    prop_ident: Option<u16>,
+    type_ident: Option<u16>,
+    struct_type: Option<u16>,
+    interface_type: Option<u16>,
+    aliased_import: Option<u16>,
+    dotted_name: Option<u16>,
+    relative_import: Option<u16>,
+    string_kind: Option<u16>,
+    import_kw: Option<u16>,
+    arguments: Option<u16>,
+    comment: Option<u16>,
+}
+
+impl SurfaceIds {
+    fn new(lang: Lang, language: &Language) -> Option<Self> {
+        if !matches!(
+            lang,
+            Lang::Go | Lang::Rust | Lang::Python | Lang::JavaScript | Lang::TypeScript
+        ) {
+            return None;
+        }
+        let k = |name: &str| {
+            NonZeroU16::new(language.id_for_node_kind(name, true))
+                .or_else(|| NonZeroU16::new(language.id_for_node_kind(name, false)))
+                .map(u16::from)
+        };
+        let f = |name: &str| language.field_id_for_name(name).map(u16::from);
+        Some(Self {
+            lang,
+            name_field: f("name"),
+            name_field_nz: language.field_id_for_name("name"),
+            type_field: f("type"),
+            source_field: f("source"),
+            function_field: f("function"),
+            arguments_field: f("arguments"),
+            module_name_field: f("module_name"),
+            fn_decl: match lang {
+                Lang::Go | Lang::JavaScript | Lang::TypeScript => k("function_declaration"),
+                Lang::Rust => k("function_item"),
+                Lang::Python => k("function_definition"),
+                _ => None,
+            },
+            method_decl: match lang {
+                Lang::Go => k("method_declaration"),
+                Lang::JavaScript | Lang::TypeScript => k("method_definition"),
+                _ => None,
+            },
+            gen_fn_decl: (lang == Lang::JavaScript)
+                .then(|| k("generator_function_declaration"))
+                .flatten(),
+            type_spec: (lang == Lang::Go).then(|| k("type_spec")).flatten(),
+            class_decl: match lang {
+                Lang::Python => k("class_definition"),
+                Lang::JavaScript | Lang::TypeScript => k("class_declaration"),
+                _ => None,
+            },
+            iface_decl: (lang == Lang::TypeScript)
+                .then(|| k("interface_declaration"))
+                .flatten(),
+            struct_item: (lang == Lang::Rust).then(|| k("struct_item")).flatten(),
+            enum_item: (lang == Lang::Rust).then(|| k("enum_item")).flatten(),
+            trait_item: (lang == Lang::Rust).then(|| k("trait_item")).flatten(),
+            import_stmt: matches!(lang, Lang::Python | Lang::JavaScript | Lang::TypeScript)
+                .then(|| k("import_statement"))
+                .flatten(),
+            import_from_stmt: (lang == Lang::Python)
+                .then(|| k("import_from_statement"))
+                .flatten(),
+            call_expr: matches!(lang, Lang::JavaScript | Lang::TypeScript)
+                .then(|| k("call_expression"))
+                .flatten(),
+            ident: k("identifier"),
+            field_ident: (lang == Lang::Go).then(|| k("field_identifier")).flatten(),
+            prop_ident: matches!(lang, Lang::JavaScript | Lang::TypeScript)
+                .then(|| k("property_identifier"))
+                .flatten(),
+            type_ident: matches!(lang, Lang::Go | Lang::Rust | Lang::TypeScript)
+                .then(|| k("type_identifier"))
+                .flatten(),
+            struct_type: (lang == Lang::Go).then(|| k("struct_type")).flatten(),
+            interface_type: (lang == Lang::Go).then(|| k("interface_type")).flatten(),
+            aliased_import: (lang == Lang::Python)
+                .then(|| k("aliased_import"))
+                .flatten(),
+            dotted_name: (lang == Lang::Python).then(|| k("dotted_name")).flatten(),
+            relative_import: (lang == Lang::Python)
+                .then(|| k("relative_import"))
+                .flatten(),
+            string_kind: matches!(lang, Lang::JavaScript | Lang::TypeScript)
+                .then(|| k("string"))
+                .flatten(),
+            import_kw: matches!(lang, Lang::JavaScript | Lang::TypeScript)
+                .then(|| k("import"))
+                .flatten(),
+            arguments: matches!(lang, Lang::JavaScript | Lang::TypeScript)
+                .then(|| k("arguments"))
+                .flatten(),
+            comment: matches!(lang, Lang::JavaScript | Lang::TypeScript)
+                .then(|| k("comment"))
+                .flatten(),
+        })
+    }
 }
 
 impl NodeIds {
@@ -137,6 +270,7 @@ impl NodeIds {
             operator_field: field("operator"),
             left_field: field("left"),
             right_field: field("right"),
+            surface: SurfaceIds::new(config.lang, &language),
         }
     }
 }
@@ -169,6 +303,7 @@ pub(super) struct Collectors<'t> {
     pub(super) runtime_imports: Option<runtime_imports::Collector>,
     pub(super) python: Option<python_module_calls::Collector<'t>>,
     pub(super) shell: Option<shell_fifo::Collector<'t>>,
+    pub(super) surface: Option<Surface>,
 }
 
 /// Visit every node under `root` once, depth first, left to right, and pass
@@ -202,19 +337,31 @@ pub(super) fn walk<'t>(
     walk.enter(root, &mut open);
     loop {
         if cursor.goto_first_child() {
-            walk.enter(cursor.node(), &mut open);
-            continue;
+            let node = cursor.node();
+            if !node.is_named() && node.child_count() == 0 {
+                walk.visit_anonymous(u32::try_from(open.len()).unwrap_or(u32::MAX));
+            } else {
+                walk.enter(node, &mut open);
+                continue;
+            }
+        } else if let Some(visit) = open.pop() {
+            walk.collectors.exit(&visit);
         }
         loop {
-            if let Some(visit) = open.pop() {
-                walk.collectors.exit(&visit);
-            }
             if cursor.goto_next_sibling() {
-                walk.enter(cursor.node(), &mut open);
+                let node = cursor.node();
+                if !node.is_named() && node.child_count() == 0 {
+                    walk.visit_anonymous(u32::try_from(open.len()).unwrap_or(u32::MAX));
+                    continue;
+                }
+                walk.enter(node, &mut open);
                 break;
             }
             if !cursor.goto_parent() {
                 return;
+            }
+            if let Some(visit) = open.pop() {
+                walk.collectors.exit(&visit);
             }
         }
     }
@@ -230,6 +377,18 @@ struct Walk<'w, 't> {
 }
 
 impl<'t> Walk<'_, 't> {
+    #[inline]
+    fn visit_anonymous(&mut self, depth: u32) {
+        if let Some(functions) = &mut self.collectors.functions {
+            functions.note_depth(depth);
+        }
+        if depth <= MAX_AST_DEPTH
+            && let Some(ast) = &mut self.collectors.ast
+        {
+            ast.visit_anonymous(depth);
+        }
+    }
+
     fn enter(&mut self, node: Node<'t>, open: &mut Vec<Visit<'t>>) {
         let visit = Visit {
             node,
@@ -287,6 +446,11 @@ impl<'t> Collectors<'t> {
         }
         if let Some(shell) = &mut self.shell {
             shell.enter(visit, source);
+        }
+        if let Some(surface) = &mut self.surface
+            && let Some(sids) = &ids.surface
+        {
+            surface.enter(visit, source, sids, scratch);
         }
     }
 
@@ -381,7 +545,7 @@ impl<'t> Comments<'t> {
     fn enter(&mut self, visit: &Visit<'t>, source: &'t str, ids: &NodeIds) {
         if self.inside.is_none() && ids.comment.contains(visit.kind_id) {
             self.inside = Some(visit.depth);
-            if let Ok(text) = visit.node.utf8_text(source.as_bytes()) {
+            if let Some(text) = source.get(visit.node.byte_range()) {
                 let start = visit.node.start_byte();
                 if text.starts_with('#') && text.contains('\n') {
                     let mut offset = start;
@@ -422,6 +586,352 @@ impl<'t> Identifiers<'t> {
             if !text.is_empty() {
                 self.found.push((text, visit.node.start_byte()));
             }
+        }
+    }
+}
+
+/// Direct surface collector for Go, Rust, Python, JavaScript, and TypeScript.
+/// Mirrors `collect_query` for `Imports`, `Functions`, and `Classes` inside the
+/// shared [`walk`] pass so those languages avoid 2–3 separate `QueryCursor`
+/// traversals of the tree.
+#[derive(Default)]
+pub(super) struct Surface {
+    imports_seen: BTreeMap<(String, Option<String>), u64>,
+    imports_libraries: HashMap<u64, String>,
+    imports_limited: bool,
+    functions_seen: BTreeMap<(String, Option<String>), u64>,
+    functions_limited: bool,
+    classes_seen: BTreeMap<(String, Option<String>), u64>,
+    classes_limited: bool,
+}
+
+impl Surface {
+    pub(super) const fn supports(lang: Lang) -> bool {
+        matches!(
+            lang,
+            Lang::Go | Lang::Rust | Lang::Python | Lang::JavaScript | Lang::TypeScript
+        )
+    }
+
+    pub(super) fn into_collections(
+        self,
+    ) -> (
+        super::QueryCollection,
+        super::QueryCollection,
+        super::QueryCollection,
+    ) {
+        let imports = super::QueryCollection {
+            items: self
+                .imports_seen
+                .into_iter()
+                .map(|((name, _), offset)| (name, offset))
+                .collect(),
+            libraries: self.imports_libraries,
+            timed_out: false,
+            match_limited: false,
+            output_limited: self.imports_limited,
+        };
+        let functions = super::QueryCollection {
+            items: self
+                .functions_seen
+                .into_iter()
+                .map(|((name, _), offset)| (name, offset))
+                .collect(),
+            libraries: HashMap::new(),
+            timed_out: false,
+            match_limited: false,
+            output_limited: self.functions_limited,
+        };
+        let classes = super::QueryCollection {
+            items: self
+                .classes_seen
+                .into_iter()
+                .map(|((name, _), offset)| (name, offset))
+                .collect(),
+            libraries: HashMap::new(),
+            timed_out: false,
+            match_limited: false,
+            output_limited: self.classes_limited,
+        };
+        (imports, functions, classes)
+    }
+
+    fn record_simple(
+        seen: &mut BTreeMap<(String, Option<String>), u64>,
+        limited: &mut bool,
+        node: Node<'_>,
+        source: &str,
+    ) {
+        if *limited {
+            return;
+        }
+        let cleaned = super::strip_quotes(super::text(node, source));
+        if cleaned.is_empty() {
+            return;
+        }
+        seen.entry((cleaned.to_owned(), None))
+            .or_insert(node.start_byte() as u64);
+        if seen.len() >= super::SOURCE_QUERY_OUTPUT_LIMIT {
+            *limited = true;
+        }
+    }
+
+    fn record_import(&mut self, node: Node<'_>, source: &str) {
+        if self.imports_limited {
+            return;
+        }
+        let cleaned = super::strip_quotes(super::text(node, source));
+        if cleaned.is_empty() {
+            return;
+        }
+        let offset = node.start_byte() as u64;
+        let library = super::python_import_library(node, source);
+        if let Some(lib) = &library {
+            self.imports_libraries.insert(offset, lib.clone());
+        }
+        let key = (super::import_name(node, cleaned, source), library);
+        self.imports_seen.entry(key).or_insert(offset);
+        if self.imports_seen.len() >= super::SOURCE_QUERY_OUTPUT_LIMIT {
+            self.imports_limited = true;
+        }
+    }
+
+    fn enter<'t>(
+        &mut self,
+        visit: &Visit<'t>,
+        source: &str,
+        ids: &SurfaceIds,
+        scratch: &mut TreeCursor<'t>,
+    ) {
+        if !visit.named
+            || visit.depth > super::SOURCE_QUERY_MAX_START_DEPTH
+            || visit.node.start_byte() >= super::SOURCE_QUERY_BYTE_LIMIT
+        {
+            return;
+        }
+        let kid = Some(visit.kind_id);
+        let node = visit.node;
+
+        match ids.lang {
+            Lang::Go => {
+                if kid == ids.fn_decl {
+                    if let Some(fid) = ids.name_field
+                        && let Some(name) = node.child_by_field_id(fid)
+                        && Some(name.kind_id()) == ids.ident
+                    {
+                        Self::record_simple(
+                            &mut self.functions_seen,
+                            &mut self.functions_limited,
+                            name,
+                            source,
+                        );
+                    }
+                } else if kid == ids.method_decl {
+                    if let Some(fid) = ids.name_field
+                        && let Some(name) = node.child_by_field_id(fid)
+                        && Some(name.kind_id()) == ids.field_ident
+                    {
+                        Self::record_simple(
+                            &mut self.functions_seen,
+                            &mut self.functions_limited,
+                            name,
+                            source,
+                        );
+                    }
+                } else if kid == ids.type_spec
+                    && let (Some(nf), Some(tf)) = (ids.name_field, ids.type_field)
+                    && let (Some(name), Some(ty)) =
+                        (node.child_by_field_id(nf), node.child_by_field_id(tf))
+                    && Some(name.kind_id()) == ids.type_ident
+                    && (Some(ty.kind_id()) == ids.struct_type
+                        || Some(ty.kind_id()) == ids.interface_type)
+                {
+                    Self::record_simple(
+                        &mut self.classes_seen,
+                        &mut self.classes_limited,
+                        name,
+                        source,
+                    );
+                }
+            }
+            Lang::Rust => {
+                if kid == ids.fn_decl {
+                    if let Some(fid) = ids.name_field
+                        && let Some(name) = node.child_by_field_id(fid)
+                        && Some(name.kind_id()) == ids.ident
+                    {
+                        Self::record_simple(
+                            &mut self.functions_seen,
+                            &mut self.functions_limited,
+                            name,
+                            source,
+                        );
+                    }
+                } else if (kid == ids.struct_item || kid == ids.enum_item || kid == ids.trait_item)
+                    && let Some(fid) = ids.name_field
+                    && let Some(name) = node.child_by_field_id(fid)
+                    && Some(name.kind_id()) == ids.type_ident
+                {
+                    Self::record_simple(
+                        &mut self.classes_seen,
+                        &mut self.classes_limited,
+                        name,
+                        source,
+                    );
+                }
+            }
+            Lang::Python => {
+                if kid == ids.fn_decl {
+                    if let Some(fid) = ids.name_field
+                        && let Some(name) = node.child_by_field_id(fid)
+                        && Some(name.kind_id()) == ids.ident
+                    {
+                        Self::record_simple(
+                            &mut self.functions_seen,
+                            &mut self.functions_limited,
+                            name,
+                            source,
+                        );
+                    }
+                } else if kid == ids.class_decl {
+                    if let Some(fid) = ids.name_field
+                        && let Some(name) = node.child_by_field_id(fid)
+                        && Some(name.kind_id()) == ids.ident
+                    {
+                        Self::record_simple(
+                            &mut self.classes_seen,
+                            &mut self.classes_limited,
+                            name,
+                            source,
+                        );
+                    }
+                } else if kid == ids.import_stmt {
+                    if !node.has_error()
+                        && let Some(fid) = ids.name_field_nz
+                    {
+                        for child in node.children_by_field_id(fid, scratch) {
+                            let ck = Some(child.kind_id());
+                            if ck == ids.aliased_import || ck == ids.dotted_name {
+                                self.record_import(child, source);
+                            }
+                        }
+                    }
+                } else if kid == ids.import_from_stmt {
+                    if let Some(mf) = ids.module_name_field
+                        && let Some(module) = node.child_by_field_id(mf)
+                    {
+                        let mk = Some(module.kind_id());
+                        if mk == ids.dotted_name || mk == ids.relative_import {
+                            self.record_import(module, source);
+                        }
+                    }
+                    if let Some(nf) = ids.name_field_nz {
+                        for child in node.children_by_field_id(nf, scratch) {
+                            let ck = Some(child.kind_id());
+                            if ck == ids.aliased_import || ck == ids.dotted_name {
+                                self.record_import(child, source);
+                            }
+                        }
+                    }
+                }
+            }
+            Lang::JavaScript | Lang::TypeScript => {
+                if kid == ids.fn_decl || kid == ids.gen_fn_decl {
+                    if let Some(fid) = ids.name_field
+                        && let Some(name) = node.child_by_field_id(fid)
+                        && Some(name.kind_id()) == ids.ident
+                    {
+                        Self::record_simple(
+                            &mut self.functions_seen,
+                            &mut self.functions_limited,
+                            name,
+                            source,
+                        );
+                    }
+                } else if kid == ids.method_decl {
+                    if let Some(fid) = ids.name_field
+                        && let Some(name) = node.child_by_field_id(fid)
+                        && Some(name.kind_id()) == ids.prop_ident
+                    {
+                        Self::record_simple(
+                            &mut self.functions_seen,
+                            &mut self.functions_limited,
+                            name,
+                            source,
+                        );
+                    }
+                } else if kid == ids.class_decl || kid == ids.iface_decl {
+                    let want = if ids.lang == Lang::JavaScript {
+                        ids.ident
+                    } else {
+                        ids.type_ident
+                    };
+                    if let Some(fid) = ids.name_field
+                        && let Some(name) = node.child_by_field_id(fid)
+                        && Some(name.kind_id()) == want
+                    {
+                        Self::record_simple(
+                            &mut self.classes_seen,
+                            &mut self.classes_limited,
+                            name,
+                            source,
+                        );
+                    }
+                } else if kid == ids.import_stmt {
+                    if !node.has_error()
+                        && let Some(sf) = ids.source_field
+                        && let Some(src) = node.child_by_field_id(sf)
+                        && Some(src.kind_id()) == ids.string_kind
+                    {
+                        self.record_import(src, source);
+                    }
+                } else if kid == ids.call_expr
+                    && let (Some(ff), Some(af)) = (ids.function_field, ids.arguments_field)
+                    && let (Some(func), Some(args)) =
+                        (node.child_by_field_id(ff), node.child_by_field_id(af))
+                    && Some(args.kind_id()) == ids.arguments
+                {
+                    let fk = Some(func.kind_id());
+                    if fk == ids.import_kw {
+                        scratch.reset(args);
+                        if scratch.goto_first_child() {
+                            loop {
+                                let child = scratch.node();
+                                if child.is_named() {
+                                    let ck = Some(child.kind_id());
+                                    if ck == ids.comment {
+                                        if !scratch.goto_next_sibling() {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    if ck == ids.string_kind {
+                                        self.record_import(child, source);
+                                    }
+                                    break;
+                                }
+                                if !scratch.goto_next_sibling() {
+                                    break;
+                                }
+                            }
+                        }
+                    } else if fk == ids.ident && super::text(func, source) == "require" {
+                        scratch.reset(args);
+                        if scratch.goto_first_child() {
+                            loop {
+                                let child = scratch.node();
+                                if child.is_named() && Some(child.kind_id()) == ids.string_kind {
+                                    self.record_import(child, source);
+                                }
+                                if !scratch.goto_next_sibling() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }

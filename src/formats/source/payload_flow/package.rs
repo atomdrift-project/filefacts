@@ -141,10 +141,28 @@ pub(crate) fn package_flow(
             truncated: true,
         };
     }
+    // Pre-populate every non-duplicate, non-init helper across the package
+    // with `Summary::default()` before round 0 so benign packages settle in
+    // one round instead of always paying a second round to stabilize zero
+    // summaries. Duplicates are detected across all members as before.
     let mut seeds: BTreeMap<String, Summary> = BTreeMap::new();
+    let mut pre_dups: Vec<String> = Vec::new();
+    for member in members {
+        for name in member.prepared.functions.keys() {
+            if name.starts_with("init@") {
+                continue;
+            }
+            if seeds.insert(name.clone(), Summary::default()).is_some() {
+                pre_dups.push(name.clone());
+            }
+        }
+    }
+    let mut truncated = !pre_dups.is_empty();
+    for name in &pre_dups {
+        seeds.remove(name);
+    }
     let mut globals = BTreeMap::new();
     let mut files = Vec::new();
-    let mut truncated = false;
     let mut settled = false;
     for _ in 0..MAX_PACKAGE_ROUNDS {
         if budget.spent() {

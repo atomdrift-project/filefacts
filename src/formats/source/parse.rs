@@ -712,9 +712,15 @@ impl<'a> TreeCache<'a> {
             let Some(tree) = parsed else {
                 return Err(ParseFailure::Stopped(stop.get()));
             };
-            let cost = anonymous_run_cost(tree.root_node(), ANONYMOUS_RUN_COST_CAP);
-            if cost > ANONYMOUS_RUN_COST_CAP {
-                return Err(ParseFailure::AnonymousRuns(cost));
+            let root = tree.root_node();
+            // An error-free tree over <= 4096 bytes has at most 4096 tokens
+            // total, whose quadratic run cost cannot exceed 4096^2 = 1 << 24 =
+            // ANONYMOUS_RUN_COST_CAP.
+            if root.has_error() || source.len() > 4096 {
+                let cost = anonymous_run_cost(root, ANONYMOUS_RUN_COST_CAP);
+                if cost > ANONYMOUS_RUN_COST_CAP {
+                    return Err(ParseFailure::AnonymousRuns(cost));
+                }
             }
             Ok(tree)
         });
@@ -818,12 +824,19 @@ fn anonymous_run_cost(root: tree_sitter::Node<'_>, cap: u64) -> u64 {
         let Some(run) = runs.last_mut() else {
             return cost;
         };
-        if cursor.node().is_named() {
+        let node = cursor.node();
+        if node.is_named() {
             close(std::mem::take(run), &mut cost);
         } else {
             *run += 1;
         }
-        if cursor.node().start_byte() < super::SOURCE_QUERY_BYTE_LIMIT && cursor.goto_first_child()
+        // An error-free subtree shorter than ANONYMOUS_RUN_MIN bytes cannot
+        // contain a run of ANONYMOUS_RUN_MIN non-empty anonymous children.
+        let worth_descending = node.has_error()
+            || (node.end_byte().saturating_sub(node.start_byte()) as u64) >= ANONYMOUS_RUN_MIN;
+        if worth_descending
+            && node.start_byte() < super::SOURCE_QUERY_BYTE_LIMIT
+            && cursor.goto_first_child()
         {
             runs.push(0);
             continue;
