@@ -14,6 +14,16 @@ pub(crate) fn filetime_to_unix(ticks: u64) -> i64 {
     (ticks / 10_000_000).cast_signed() - FILETIME_UNIX_EPOCH_SECS
 }
 
+/// A system time as Windows FILETIME ticks, rounded down to 100 ns.
+pub(crate) fn system_time_to_filetime(time: std::time::SystemTime) -> Option<u64> {
+    let unix_nanos = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => i128::try_from(duration.as_nanos()).ok()?,
+        Err(error) => -i128::try_from(error.duration().as_nanos()).ok()?,
+    };
+    let epoch = i128::from(FILETIME_UNIX_EPOCH_SECS) * 10_000_000;
+    u64::try_from(epoch + unix_nanos.div_euclid(100)).ok()
+}
+
 /// An MS-DOS date and time (as ZIP and RAR store them, with no time zone,
 /// read as UTC) as Unix seconds. `None` when a field is out of range: a
 /// zero month or day (the zeroed "no time recorded" stamp), a day past the

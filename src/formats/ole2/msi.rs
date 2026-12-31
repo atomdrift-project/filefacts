@@ -24,12 +24,17 @@
 //! - `msi.registry[].{root, key, name, value}` — `Registry`.
 //! - `msi.tables[]`, `msi.streams[]` — table names and the demangled names
 //!   of the non-table streams (embedded cabinets, `Binary.*`).
+//! - `msi.database` — codepage, string-reference width, non-table stream
+//!   sizes, and standard or custom tables keyed by their database names.
+//!   Table entries expose the stored column schema and decoded row values.
+//! - `msi.signatures[]` — signer and signing-time evidence from the package's
+//!   Authenticode CMS stream. The package digest is not recomputed here.
 //! - `msi.limits[]` — coverage the caps cut short.
 //!
 //! The layout follows Wine's `dlls/msi` reader, the reference for the
 //! undocumented on-disk format.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 
 use serde_json::{Map, Value as JsonValue, json};
@@ -53,11 +58,18 @@ const MAX_STRINGS: usize = 1 << 20;
 const MAX_COLUMNS: usize = 64;
 /// Streams listed in `msi.streams`.
 const MAX_STREAMS: usize = 1024;
+const MAX_DATABASE_TABLES: usize = 512;
+const MAX_DATABASE_READ_BYTES: u64 = 64 << 20;
+const MAX_DATABASE_CELLS: usize = 128 * 1024;
+const MAX_DATABASE_TEXT: usize = 8 << 20;
+const MAX_SIGNATURE_BYTES: u64 = 1 << 20;
 
 const COL_SIZE_MASK: i32 = 0xFF;
 const COL_STRING: i32 = 0x0800;
 const COL_NULLABLE: i32 = 0x1000;
 const COL_VALID: i32 = 0x0100;
+const COL_LOCALIZABLE: i32 = 0x0200;
+const COL_KEY: i32 = 0x2000;
 
 fn mime_char(v: u32) -> char {
     const ALPHABET: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._";
@@ -94,6 +106,7 @@ enum Cell<'p> {
     Null,
     Int(i64),
     Str(&'p str),
+    Stream,
 }
 
 impl<'p> Cell<'p> {
@@ -111,7 +124,7 @@ impl<'p> Cell<'p> {
     }
     fn json(&self) -> JsonValue {
         match self {
-            Self::Null => JsonValue::Null,
+            Self::Null | Self::Stream => JsonValue::Null,
             Self::Int(v) => json!(v),
             Self::Str(s) => json!(s),
         }
@@ -123,7 +136,7 @@ enum ColumnKind {
     Str,
     Int2,
     Int4,
-    /// A `Binary`-style column: a 2-byte stream marker, no value here.
+    /// A `Binary`-style column: a 2-byte marker for a separately stored stream.
     Stream,
 }
 
@@ -137,6 +150,15 @@ impl ColumnKind {
             Self::Int4
         } else {
             Self::Int2
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Str => "string",
+            Self::Int2 => "int16",
+            Self::Int4 => "int32",
+            Self::Stream => "stream",
         }
     }
 }
@@ -184,7 +206,8 @@ impl<'p> Database<'p> {
                     .checked_sub(1)
                     .and_then(|i| self.strings.get(i as usize))
                     .map_or(Cell::Null, |s| Cell::Str(s)),
-                ColumnKind::Stream => Cell::Null,
+                ColumnKind::Stream if v == 0 => Cell::Null,
+                ColumnKind::Stream => Cell::Stream,
                 ColumnKind::Int2 | ColumnKind::Int4 if v == 0 => Cell::Null,
                 ColumnKind::Int2 => Cell::Int(i64::from(v) - 0x8000),
                 ColumnKind::Int4 => Cell::Int(i64::from((v ^ 0x8000_0000).cast_signed())),
@@ -355,6 +378,148 @@ struct TableData<'p> {
     rows: Vec<Vec<Cell<'p>>>,
 }
 
+type TableSchema<'p> = HashMap<&'p str, Vec<(i64, &'p str, i32)>>;
+
+struct DatabaseBudget {
+    cells: usize,
+    text: usize,
+}
+
+/// Object streams are addressed by the table name and its primary-key values.
+fn object_stream_name(
+    table: &str,
+    columns: &[(i64, &str, i32)],
+    row: &[Cell<'_>],
+) -> Option<String> {
+    let mut stream = table.to_owned();
+    let mut has_key = false;
+    for ((_, _, ty), cell) in columns.iter().zip(row) {
+        if ty & COL_KEY == 0 {
+            continue;
+        }
+        has_key = true;
+        stream.push('.');
+        match cell {
+            Cell::Str(value) if value.len() <= 256 => stream.push_str(value),
+            Cell::Int(value) => stream.push_str(&value.to_string()),
+            _ => return None,
+        }
+        if stream.len() > 256 {
+            return None;
+        }
+    }
+    has_key.then_some(stream)
+}
+
+impl Database<'_> {
+    fn table_values(
+        &self,
+        table: &str,
+        columns: &[(i64, &str, i32)],
+        body: Option<&[u8]>,
+        stream_sizes: &HashMap<&str, u64>,
+        budget: &mut DatabaseBudget,
+        limits: &mut Limits,
+    ) -> JsonValue {
+        let kinds: Vec<_> = columns
+            .iter()
+            .map(|column| ColumnKind::from_type(column.2))
+            .collect();
+        let schema: Vec<_> = columns
+            .iter()
+            .zip(&kinds)
+            .map(|(&(number, name, ty), &kind)| {
+                json!({
+                    "name": name,
+                    "number": number,
+                    "type": ty,
+                    "kind": kind.label(),
+                    "storage_width": self.width(kind),
+                    "nullable": ty & COL_NULLABLE != 0,
+                    "primary_key": ty & COL_KEY != 0,
+                    "localizable": ty & COL_LOCALIZABLE != 0,
+                })
+            })
+            .collect();
+        let mut info = Map::new();
+        info.insert("columns".into(), json!(schema));
+        let Some(body) = body else {
+            return JsonValue::Object(info);
+        };
+        let row_width: usize = kinds.iter().map(|&kind| self.width(kind)).sum();
+        let mut unique_names = HashSet::new();
+        let valid_schema = columns
+            .iter()
+            .enumerate()
+            .all(|(index, &(number, name, _))| {
+                usize::try_from(number) == Ok(index + 1)
+                    && unique_names.insert(name)
+                    && name.len() <= 256
+            });
+        if row_width == 0 || !valid_schema || !body.len().is_multiple_of(row_width) {
+            limits.push(
+                "database-table-layout",
+                format!("table {table}: invalid column or row layout"),
+            );
+            return JsonValue::Object(info);
+        }
+        let total = body.len() / row_width;
+        let name_bytes: usize = columns.iter().map(|column| column.1.len()).sum();
+        let mut rows = Vec::new();
+        for index in 0..total.min(MAX_ROWS) {
+            if budget.cells < columns.len() {
+                break;
+            }
+            let row: Vec<_> = self.row(body, &kinds, total, index).collect();
+            let stream = if row.contains(&Cell::Stream) {
+                object_stream_name(table, columns, &row)
+            } else {
+                None
+            };
+            let text_bytes = name_bytes
+                + row
+                    .iter()
+                    .map(|cell| match cell {
+                        Cell::Str(value) => value.len(),
+                        Cell::Stream => stream.as_ref().map_or(0, String::len),
+                        _ => 0,
+                    })
+                    .sum::<usize>();
+            let Some(remaining) = budget.text.checked_sub(text_bytes) else {
+                break;
+            };
+            budget.text = remaining;
+            budget.cells -= columns.len();
+            let object: Map<String, JsonValue> = columns
+                .iter()
+                .zip(row)
+                .map(|(&(_, name, _), cell)| {
+                    let value = match cell {
+                        Cell::Stream => match &stream {
+                            Some(name) => {
+                                json!({ "stream": name, "size": stream_sizes.get(name.as_str()) })
+                            }
+                            None => json!({ "stream": null }),
+                        },
+                        _ => cell.json(),
+                    };
+                    (name.to_owned(), value)
+                })
+                .collect();
+            rows.push(JsonValue::Object(object));
+        }
+        if rows.len() < total {
+            limits.push(
+                "database-row-cap",
+                format!("table {table}: exported {} of {total} rows", rows.len()),
+            );
+        }
+        info.insert("row_count".into(), json!(total));
+        info.insert("rows".into(), JsonValue::Array(rows));
+        JsonValue::Object(info)
+    }
+}
+
 impl<'p> TableData<'p> {
     fn col(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|&c| c == name)
@@ -380,10 +545,14 @@ pub(super) fn extract<R: Read + Seek>(
     // Root-level stream names, raw → demangled. MSI keeps everything at
     // the root. Not capped: `cfb` already holds every entry, and tables left
     // out behind a run of other streams would hide the whole database.
-    let by_name: HashMap<String, String> = comp
+    let streams: HashMap<String, (String, u64)> = comp
         .read_root_storage()
         .filter(cfb::Entry::is_stream)
-        .map(|e| (demangle(e.name()), format!("/{}", e.name())))
+        .map(|e| (demangle(e.name()), (format!("/{}", e.name()), e.len())))
+        .collect();
+    let by_name: HashMap<&str, &str> = streams
+        .iter()
+        .map(|(name, (path, _))| (name.as_str(), path.as_str()))
         .collect();
     let (Some(pool_path), Some(data_path)) =
         (by_name.get("!_StringPool"), by_name.get("!_StringData"))
@@ -424,7 +593,7 @@ pub(super) fn extract<R: Read + Seek>(
 
     // `_Columns`: Table, Number, Name, Type. Not row-capped: every table's
     // schema is in it.
-    let mut schema: HashMap<&str, Vec<(i64, &str, i32)>> = HashMap::new();
+    let mut schema = TableSchema::new();
     if let Some(body) = by_name
         .get("!_Columns")
         .and_then(|p| read(comp, p, &mut limits))
@@ -458,7 +627,7 @@ pub(super) fn extract<R: Read + Seek>(
 
     let mut load = |comp: &mut cfb::CompoundFile<R>, name: &str| -> Option<TableData<'_>> {
         let cols = schema.get(name)?;
-        let body = read(comp, by_name.get(&format!("!{name}"))?, &mut limits)?;
+        let body = read(comp, by_name.get(format!("!{name}").as_str())?, &mut limits)?;
         let kinds: Vec<ColumnKind> = cols.iter().map(|c| ColumnKind::from_type(c.2)).collect();
         Some(TableData {
             columns: cols.iter().map(|c| c.1).collect(),
@@ -621,24 +790,106 @@ pub(super) fn extract<R: Read + Seek>(
     if !tables.is_empty() {
         values.insert_key(value_key!("msi.tables"), json!(tables));
     }
-    let mut streams: Vec<String> = by_name
+    let mut stream_names: Vec<&str> = by_name
         .keys()
         .filter(|n| !n.starts_with('!') && !n.starts_with(['\u{1}', '\u{5}']))
-        .cloned()
+        .copied()
         .collect();
-    streams.sort();
-    if streams.len() > MAX_STREAMS {
+    stream_names.sort_unstable();
+    if stream_names.len() > MAX_STREAMS {
         limits.push(
             "stream-list-cap",
             format!(
                 "streams past the first {MAX_STREAMS} of {} not listed",
-                streams.len()
+                stream_names.len()
             ),
         );
-        streams.truncate(MAX_STREAMS);
+        stream_names.truncate(MAX_STREAMS);
     }
-    if !streams.is_empty() {
-        values.insert_key(value_key!("msi.streams"), json!(streams));
+    if !stream_names.is_empty() {
+        values.insert_key(value_key!("msi.streams"), json!(stream_names));
+    }
+
+    let mut table_names: Vec<_> = schema.keys().copied().collect();
+    table_names.sort_unstable();
+    if table_names.len() > MAX_DATABASE_TABLES {
+        limits.push(
+            "database-table-cap",
+            format!(
+                "exporting the first {MAX_DATABASE_TABLES} of {} table schemas",
+                table_names.len()
+            ),
+        );
+        table_names.truncate(MAX_DATABASE_TABLES);
+    }
+    let stream_sizes: HashMap<_, _> = streams
+        .iter()
+        .filter(|(name, _)| !name.starts_with('!'))
+        .map(|(name, (_, size))| (name.as_str(), *size))
+        .collect();
+    let mut database_tables = Map::new();
+    let mut budget = DatabaseBudget {
+        cells: MAX_DATABASE_CELLS,
+        text: MAX_DATABASE_TEXT,
+    };
+    let mut read_bytes = MAX_DATABASE_READ_BYTES;
+    for name in table_names {
+        if name.len() > 256 {
+            continue;
+        }
+        let Some(columns) = schema.get(name) else {
+            continue;
+        };
+        let body = match streams.get(format!("!{name}").as_str()) {
+            Some((path, size)) if *size <= read_bytes && *size <= MAX_TABLE_BYTES => {
+                read_bytes -= *size;
+                read(comp, path, &mut limits)
+            }
+            Some(_) => {
+                limits.push(
+                    "database-read-cap",
+                    format!("table {name}: stream exceeds the database read budget or table limit"),
+                );
+                None
+            }
+            None if tables.contains(&name) => Some(Vec::new()),
+            None => None,
+        };
+        let entry = db.table_values(
+            name,
+            columns,
+            body.as_deref(),
+            &stream_sizes,
+            &mut budget,
+            &mut limits,
+        );
+        database_tables.insert(name.to_owned(), entry);
+    }
+    let database_streams: Map<String, JsonValue> = stream_names
+        .into_iter()
+        .filter_map(|name| Some((name.to_owned(), json!(stream_sizes.get(name)?))))
+        .collect();
+    let codepage = pool
+        .first_chunk::<2>()
+        .map(|bytes| u16::from_le_bytes(*bytes));
+    values.insert_key(
+        value_key!("msi.database"),
+        json!({
+            "codepage": codepage,
+            "string_reference_width": db.width(ColumnKind::Str),
+            "tables": database_tables,
+            "streams": database_streams,
+        }),
+    );
+    if let Some(path) = by_name.get("\x05DigitalSignature")
+        && let Some(blob) = read_stream_data(comp, path, MAX_SIGNATURE_BYTES, &mut limits, errors)
+        && let Some(signature) = crate::formats::cms::der_element(&blob)
+            .and_then(crate::formats::cms::parse_unbound_cms_blob)
+    {
+        values.insert_key(
+            value_key!("msi.signatures"),
+            JsonValue::Array(vec![signature.to_json()]),
+        );
     }
     limits.emit(values, value_key!("msi.limits"));
 }

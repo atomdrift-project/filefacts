@@ -13,6 +13,8 @@
 //! - `office.streams[]` — Pike-style flat list of every storage /
 //!   stream path inside the document. Trait rules can match stream
 //!   names directly (e.g. `office.streams[*] regex: VBA`).
+//! - `office.storage_entries[]` — storage paths, CLSIDs, state bits and
+//!   directory timestamps, with exact FILETIME ticks for recorded dates.
 //! - `office.features[]` — array tokens like `"macros"` (any
 //!   `VBA`-named storage), `"encryption"` (`EncryptionInfo` /
 //!   `EncryptedPackage` streams), `"ole_objects"`
@@ -36,7 +38,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Seek};
 
-use serde_json::Value as JsonValue;
+use serde_json::{Value as JsonValue, json};
 
 use crate::bytes::{self, Reader, sat_usize};
 use crate::error::Error;
@@ -183,6 +185,7 @@ pub(super) fn extract<R: Read + Seek>(
     let mut had_encrypted_summary = false;
     let mut had_object_pool = false;
     let mut dangerous_clsids: Vec<JsonValue> = Vec::new();
+    let mut storage_entries = Vec::new();
     let mut stream_entries: Vec<embedded::StreamEntry> = Vec::new();
     let mut limits = Limits::default();
 
@@ -222,6 +225,7 @@ pub(super) fn extract<R: Read + Seek>(
             // surface every match as a structural fact for traits to
             // act on.
             let clsid = entry.clsid().to_string();
+            storage_entries.push(storage_entry(&entry, &path, &clsid));
             if let Some(name) = lookup_dangerous_clsid(&clsid) {
                 let mut obj = serde_json::Map::new();
                 obj.insert("clsid".into(), JsonValue::String(clsid));
@@ -302,6 +306,12 @@ pub(super) fn extract<R: Read + Seek>(
         value_key!("office.streams"),
         JsonValue::Array(streams.into_iter().map(JsonValue::String).collect()),
     );
+    if !storage_entries.is_empty() {
+        values.insert_key(
+            value_key!("office.storage_entries"),
+            JsonValue::Array(storage_entries),
+        );
+    }
 
     let summary_data = read_stream_data(
         comp,
@@ -514,6 +524,35 @@ pub(super) fn extract<R: Read + Seek>(
         }
     }
     limits.emit(values, value_key!("office.limits"));
+}
+
+fn storage_entry(entry: &cfb::Entry, path: &str, clsid: &str) -> JsonValue {
+    let mut object = serde_json::Map::new();
+    object.insert("path".into(), json!(path));
+    if !entry.clsid().is_nil() {
+        object.insert("clsid".into(), json!(clsid));
+    }
+    if entry.state_bits() != 0 {
+        object.insert("state_bits".into(), json!(entry.state_bits()));
+    }
+    for (key, raw_key, time) in [
+        ("created", "created_filetime", entry.created()),
+        ("modified", "modified_filetime", entry.modified()),
+    ] {
+        let Some(ticks) = crate::time::system_time_to_filetime(time).filter(|&ticks| ticks != 0)
+        else {
+            continue;
+        };
+        object.insert(
+            key.into(),
+            json!(crate::time::iso8601_utc(crate::time::filetime_to_unix(
+                ticks
+            ))),
+        );
+        // Contemporary FILETIME values exceed the exact integer range of a JSON double.
+        object.insert(raw_key.into(), json!(ticks.to_string()));
+    }
+    JsonValue::Object(object)
 }
 
 /// Read the first section of a property-set stream (MS-OLEPS) into a map

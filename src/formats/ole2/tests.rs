@@ -167,6 +167,35 @@ fn detects_word_document() {
 }
 
 #[test]
+fn reports_storage_timestamps_and_exact_filetimes() {
+    use std::io::Cursor;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let mut comp = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    comp.create_storage("/Payload").unwrap();
+    comp.create_stream("/Payload/Blob").unwrap();
+    comp.set_created_time("/Payload", UNIX_EPOCH - Duration::from_nanos(100))
+        .unwrap();
+    comp.set_modified_time("/Payload", UNIX_EPOCH + Duration::from_nanos(100))
+        .unwrap();
+    comp.set_state_bits("/Payload", 3).unwrap();
+    let (v, _) = run(&comp.into_inner().into_inner());
+    let stores = v.get("office.storage_entries").unwrap().as_array().unwrap();
+    assert_eq!(stores.len(), 2);
+    let storage = stores
+        .iter()
+        .find(|entry| entry["path"] == "/Payload")
+        .unwrap();
+    assert_eq!(storage["created"], "1969-12-31T23:59:59Z");
+    assert_eq!(storage["created_filetime"], "116444735999999999");
+    assert_eq!(storage["modified"], "1970-01-01T00:00:00Z");
+    assert_eq!(storage["modified_filetime"], "116444736000000001");
+    assert_eq!(storage["state_bits"], 3);
+    let root = stores.iter().find(|entry| entry["path"] == "/").unwrap();
+    assert!(root.get("created_filetime").is_none());
+}
+
+#[test]
 fn detects_excel_workbook() {
     let cfb = build_cfb(&[("/Workbook", b"fake-xl-body")]);
     let (v, _) = run(&cfb);

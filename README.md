@@ -41,6 +41,28 @@ Views include `fileid`, `identity`, `values`, `text`, `literals`, `metrics`,
 |---|---|
 | `-f`, `--format <terminal\|json>` | Output format (default `terminal`) |
 
+### Windows Installer databases
+
+Run `filefacts --format json values setup.msi` to inspect `msi.database`.
+Its `tables` object uses the original MSI table names. Each entry contains
+the column schema, the total `row_count` when available, and the decoded
+`rows`. Standard and vendor-specific tables use the same layout. A trait can
+read a column across rows using `msi.database.tables.ServiceInstall.rows[*].StartType`.
+
+Rows preserve original column names, numeric values, nulls, and formatted
+strings such as `[SERVICE_NAME]`. MSI expressions are shown as authored.
+Binary cells reference their named streams and sizes. The `streams` object
+also lists sizes for independently stored payloads. `msi.limits` records
+tables or rows omitted when the extractor reaches its read or output limits.
+
+For timeline work, `office.created` and `office.modified` come from the MSI
+summary properties. `office.storage_entries` records compound directory
+timestamps with exact 100 ns FILETIME ticks as decimal strings. CAB member
+times are stored as local DOS dates and times and appear as `mtime_unix` in
+the CAB's `archive.members` view, with UTC used for conversion.
+`msi.signatures` reports the outer package's CMS signer and signing time
+evidence. Package verification requires checking the MSI's content digest.
+
 ## Library
 
 ```rust

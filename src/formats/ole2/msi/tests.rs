@@ -68,6 +68,7 @@ enum Cell<'a> {
     I2(i16),
     I4(i32),
     Null2,
+    Stream,
 }
 
 const STR: i16 = 0x0D48;
@@ -106,6 +107,7 @@ fn build_msi(tables: &[Table<'_>], extra_streams: &[(&str, &[u8])]) -> Vec<u8> {
                     Cell::I2(v) => body.extend(((i32::from(*v) + 0x8000) as u16).to_le_bytes()),
                     Cell::I4(v) => body.extend(((*v as u32) ^ 0x8000_0000).to_le_bytes()),
                     Cell::Null2 => body.extend(0u16.to_le_bytes()),
+                    Cell::Stream => body.extend(1u16.to_le_bytes()),
                 }
             }
         }
@@ -281,6 +283,153 @@ fn open_emits_msi_values() {
         .path(std::path::Path::new("x.msi"))
         .open(&bytes);
     assert!(parsed.values().get("msi.custom_actions").is_some());
+}
+
+#[test]
+fn package_signature_publishes_signer_time_without_package_verification() {
+    let cms = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/chains/countersig-outer.der"
+    ));
+    let unsigned = run(&build_msi(&[], &[]));
+    assert!(unsigned.get("msi.signatures").is_none());
+    let signed = run(&build_msi(&[], &[("\x05DigitalSignature", cms)]));
+    let signature = &signed.get("msi.signatures").unwrap()[0];
+    assert!(signature["subject"].is_string());
+    assert!(signature["signing_time"].is_string());
+    assert_eq!(signature["signing_time_source"], "signer");
+    assert_eq!(signature.get("verified"), Some(&JsonValue::Null));
+}
+
+#[test]
+fn database_exports_standard_and_custom_tables() {
+    let value = run(&build_msi(
+        &[
+            Table {
+                name: "ServiceInstall",
+                columns: &[
+                    ("ServiceInstall", STR | COL_KEY as i16),
+                    ("Name", STR),
+                    ("StartType", I4),
+                    ("StartName", STR_NULL),
+                ],
+                rows: vec![
+                    vec![
+                        Cell::S("Auto"),
+                        Cell::S("[SERVICE_NAME]"),
+                        Cell::I4(2),
+                        Cell::Null2,
+                    ],
+                    vec![
+                        Cell::S("Manual"),
+                        Cell::S("Monitor"),
+                        Cell::I4(3),
+                        Cell::S("NT AUTHORITY\\LocalService"),
+                    ],
+                ],
+            },
+            Table {
+                name: "ServiceConfig",
+                columns: &[
+                    ("ServiceName", STR | COL_KEY as i16),
+                    ("FirstFailureActionType", STR),
+                    ("RestartServiceDelayInSeconds", I4),
+                ],
+                rows: vec![vec![
+                    Cell::S("[SERVICE_NAME]"),
+                    Cell::S("restart"),
+                    Cell::I4(0),
+                ]],
+            },
+            Table {
+                name: "MsiServiceConfigFailureActions",
+                columns: &[("Name", STR), ("Actions", STR), ("DelayActions", STR)],
+                rows: vec![vec![
+                    Cell::S("Monitor"),
+                    Cell::S("1[~]1[~]0"),
+                    Cell::S("1000[~]2500[~]0"),
+                ]],
+            },
+            Table {
+                name: "VendorTable",
+                columns: &[
+                    ("Name", STR | COL_KEY as i16),
+                    ("Index", I2 | COL_KEY as i16),
+                    ("Payload", BIN),
+                ],
+                rows: vec![vec![Cell::S("Agent"), Cell::I2(4), Cell::Stream]],
+            },
+            Table {
+                name: "EmptyTable",
+                columns: &[("Name", STR)],
+                rows: Vec::new(),
+            },
+        ],
+        &[("VendorTable.Agent.4", b"binary")],
+    ));
+    let database = value.get("msi.database").unwrap();
+    assert_eq!(database["codepage"], 1252);
+    assert_eq!(database["string_reference_width"], 2);
+    assert_eq!(database["streams"]["VendorTable.Agent.4"], 6);
+    let tables = &database["tables"];
+    assert_eq!(tables["ServiceInstall"]["row_count"], 2);
+    assert_eq!(tables["ServiceInstall"]["columns"][0]["primary_key"], true);
+    assert_eq!(
+        tables["ServiceInstall"]["rows"][0]["Name"],
+        "[SERVICE_NAME]"
+    );
+    assert_eq!(tables["ServiceInstall"]["rows"][0]["StartType"], 2);
+    assert_eq!(
+        tables["ServiceInstall"]["rows"][0].get("StartName"),
+        Some(&JsonValue::Null)
+    );
+    assert_eq!(tables["ServiceInstall"]["rows"][1]["StartType"], 3);
+    assert_eq!(
+        tables["ServiceInstall"]["rows"][1]["StartName"],
+        "NT AUTHORITY\\LocalService"
+    );
+    assert_eq!(
+        tables["ServiceConfig"]["rows"][0]["FirstFailureActionType"],
+        "restart"
+    );
+    assert_eq!(
+        tables["ServiceConfig"]["rows"][0]["RestartServiceDelayInSeconds"],
+        0
+    );
+    assert_eq!(
+        tables["MsiServiceConfigFailureActions"]["rows"][0]["Actions"],
+        "1[~]1[~]0"
+    );
+    assert_eq!(
+        tables["VendorTable"]["rows"][0]["Payload"],
+        json!({ "stream": "VendorTable.Agent.4", "size": 6 })
+    );
+    assert_eq!(tables["EmptyTable"]["row_count"], 0);
+    assert_eq!(tables["EmptyTable"]["rows"], json!([]));
+}
+
+#[test]
+fn database_retains_schema_and_total_when_rows_are_capped() {
+    let db = Database {
+        strings: &[],
+        long_refs: false,
+    };
+    let body = [0x01, 0x80, 0x02, 0x80];
+    let columns = [(1, "Number", i32::from(I2))];
+    let result = db.table_values(
+        "Custom",
+        &columns,
+        Some(&body),
+        &HashMap::new(),
+        &mut DatabaseBudget {
+            cells: 1,
+            text: MAX_DATABASE_TEXT,
+        },
+        &mut Limits::default(),
+    );
+    assert_eq!(result["row_count"], 2);
+    assert_eq!(result["rows"], json!([{ "Number": 1 }]));
+    assert_eq!(result["columns"][0]["kind"], "int16");
 }
 
 #[test]
