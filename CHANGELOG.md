@@ -3,6 +3,20 @@
 All notable changes to filefacts. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 The output schema is versioned separately by `filefacts::SCHEMA_VERSION`; a bump is noted with its new value.
 
+## Unreleased
+
+### Features
+
+- Go 1.18 and later binaries now report the calls that pass text, such as `os/exec.Command("sh", "-c", …)`, in ELF, PE and Mach-O files, garbled ones included.
+
+### Fixes
+
+- Calls in x86-64 PE files now report their arguments at the positions Windows passes them in.
+- AArch64 binaries: constants such as 1, 2, 6 and 8 are no longer missing from call and system call arguments.
+- PowerShell is identified by its statements under any file name, or none: one-liners such as `irm URL | iex` and obfuscated scripts under `.ps`, `.txt`, `.xml`, `.php` or another language's extension.
+- Static musl binaries: calls through `syscall()` and `prctl()` now resolve to the system call and its arguments.
+- ELF system call facts report file offsets, as documented, instead of virtual addresses.
+
 ## 3.6.0 (2026-12-22)
 
 ### Security

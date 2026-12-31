@@ -1215,16 +1215,23 @@ fn unmistakable_mark(sniff: &Sniff<'_>) -> Option<Detection> {
         .then(|| Detection::heuristic(sniff, marked))
 }
 
-/// `.ps` is shared by PostScript and PowerShell. A strong PowerShell content
-/// score disambiguates script payloads, while the `%!PS` magic keeps real
-/// PostScript authoritative.
+/// `.ps` is shared by PostScript and PowerShell. Every PostScript document
+/// opens with `%!`; without it, a body that reads as PowerShell, or as a
+/// command line that starts it, is what its bytes say.
 fn powershell_named_postscript(sniff: &Sniff<'_>) -> Option<Detection> {
     let data = sniff.data;
-    (sniff.ext_type() == Some(FileType::PostScript)
-        && !data.trim_ascii_start().starts_with(b"%!PS")
-        && (sniff.scored_type() == Some(FileType::PowerShell)
-            || heuristics::has_powershell_char_code_array(data)))
-    .then(|| Detection::heuristic(sniff, FileType::PowerShell))
+    if sniff.ext_type() != Some(FileType::PostScript)
+        || sniff.text().trim_ascii_start().starts_with(b"%!")
+    {
+        return None;
+    }
+    let script = sniff
+        .scored_type()
+        .filter(|ft| matches!(ft, FileType::PowerShell | FileType::Batch))
+        .or_else(|| {
+            heuristics::has_powershell_char_code_array(data).then_some(FileType::PowerShell)
+        })?;
+    Some(Detection::heuristic(sniff, script))
 }
 
 /// CMake embeds compiler probes and arbitrary quoted strings, which can
@@ -1303,6 +1310,15 @@ fn language_score(sniff: &Sniff<'_>) -> Option<Detection> {
     if matches!(file_type, FileType::JavaScript | FileType::TypeScript)
         && (sniff.ext_type() == Some(FileType::Markdown) || is_bare_readme(sniff.path))
         && markdown::opens_as_prose(sniff.data)
+    {
+        return None;
+    }
+    // `# Title` is a comment to PowerShell and a heading in a README, where a
+    // command or two may stand on lines of their own.
+    if file_type == FileType::PowerShell
+        && !sniff.evidence().conclusive(file_type)
+        && (sniff.ext_type() == Some(FileType::Markdown) || is_bare_readme(sniff.path))
+        && sniff.text().trim_ascii_start().starts_with(b"# ")
     {
         return None;
     }
@@ -1453,6 +1469,16 @@ fn extension(sniff: &Sniff<'_>) -> Option<Detection> {
         && memchr::memmem::find(data, b"%PDF").is_none()
     {
         return misnamed();
+    }
+    // An XML document opens with markup. Text that does not, and that reads as
+    // a script, is that script saved under an `.xml` name.
+    if file_type == FileType::Xml
+        && !text::strip_utf8_bom(sniff.text())
+            .trim_ascii_start()
+            .starts_with(b"<")
+        && let Some(script) = sniff.scored_type().filter(|ft| *ft != FileType::Text)
+    {
+        return Some(Detection::misnamed(script, file_type));
     }
     // JSON has a grammar: a body that cannot open a JSON value is no JSON a
     // parser reads, so under a `.json` name (a Lua or script sidecar) it is

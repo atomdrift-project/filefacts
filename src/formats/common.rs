@@ -320,6 +320,35 @@ pub(super) fn native(
     crate::functions::recover(layout, &[])
 }
 
+/// Add the calls that pass text in the Go image `layout` is of, whose function
+/// table has filled `symbols`. Its code is read for this alone, so only that
+/// of a Go that passes arguments in registers is.
+pub(super) fn go_calls(layout: Option<&binform::Binary<'_>>, symbols: &mut crate::Symbols) {
+    let Some(code) = layout
+        .map(binform::Binary::go_code)
+        .filter(|c| !c.is_empty())
+    else {
+        return;
+    };
+    let mut entries: Vec<u64> = symbols
+        .iter_kind(crate::SymbolKind::Function)
+        .filter_map(|symbol| match symbol {
+            crate::Symbol::Function { offset, .. } => offset.filter(|entry| code.contains(entry)),
+            _ => None,
+        })
+        .collect();
+    entries.sort_unstable();
+    entries.dedup();
+    let ends = entries.iter().skip(1).copied().chain([code.end]);
+    let stated: Vec<_> = entries.iter().zip(ends).map(|(&at, end)| at..end).collect();
+    if stated.is_empty() {
+        return;
+    }
+    if let Some(native) = crate::functions::recover(layout, &stated) {
+        native.functions.apply_go_calls(symbols);
+    }
+}
+
 /// Whether `symbols` already holds a function inventory: a symbol table's,
 /// Go's pclntab's, or binform's.
 pub(crate) fn has_functions(symbols: &crate::Symbols) -> bool {

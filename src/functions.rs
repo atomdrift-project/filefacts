@@ -21,7 +21,7 @@ use crate::output::Metrics;
 /// The disk-cache key's part for function recovery. Bump it whenever the
 /// binform commit in Cargo.lock, or what filefacts takes from it, changes:
 /// either changes what a cached extraction holds.
-pub(crate) const POLICY: &str = "binform=v14";
+pub(crate) const POLICY: &str = "binform=v15";
 
 /// Recovered functions, and names for the call targets that are no
 /// recovered function (an import's slot or stub).
@@ -33,8 +33,14 @@ pub(crate) struct Functions {
     /// calls, keyed by call instruction address. Syscall sites carry theirs
     /// in [`SyscallFact`]; this gives `setsockopt(fd, 282, 1, ...)` through
     /// libc the same visibility.
-    pub(crate) call_args: HashMap<u64, Vec<binform::Value>>,
+    pub(crate) call_args: CallArgs,
+    /// The calls in Go code that pass text, as (call, target) addresses in
+    /// order; `call_args` has what they pass. See [`go_calls`].
+    pub(crate) go_calls: Vec<(u64, u64)>,
 }
+
+/// What calls pass, by the address of the call.
+type CallArgs = HashMap<u64, Vec<binform::Value>>;
 
 /// Cap on call sites whose arguments are kept; binform already bounds its walk.
 const MAX_CALL_ARG_SITES: usize = 16_384;
@@ -137,12 +143,13 @@ pub(crate) fn recover(
     for (addr, name) in slots {
         targets.entry(addr).or_insert_with(|| name.to_owned());
     }
-    let (syscalls, call_args) = syscall_facts(image, &mut recovery);
+    let (syscalls, call_args, go_calls) = syscall_facts(image, &mut recovery);
     Some(Native {
         functions: Functions {
             recovery,
             targets,
             call_args,
+            go_calls,
         },
         syscalls,
         arch: image.arch(),
@@ -160,7 +167,7 @@ const SPREAD_CALLS_FROM: usize = 8192;
 fn syscall_facts(
     image: &binform::Binary<'_>,
     recovery: &mut binform::Recovery,
-) -> (Vec<SyscallFact>, HashMap<u64, Vec<binform::Value>>) {
+) -> (Vec<SyscallFact>, CallArgs, Vec<(u64, u64)>) {
     use binform::{Target, Value};
     let calls = walkable(recovery, |view| {
         if view.functions.len() < SPREAD_CALLS_FROM {
@@ -174,17 +181,22 @@ fn syscall_facts(
     // wrappers (`mov eax, 42; syscall`) or through a variadic trampoline
     // (`syscall(nr, a0, ...)`, Go `Syscall6`), where the arguments (sockaddr,
     // PROT_RWX, O_TMPFILE, BPF_PROG_LOAD, ...) live at the *caller's* `call`.
+    let go = image.go_code();
     let connect = image.syscall_number("connect");
     let sites = syscall_sites(&calls);
     let fixed_wrappers = fixed_syscall_wrappers(recovery, &calls, &sites, connect);
     let variadic_wrappers = variadic_syscall_wrappers(recovery, &calls, &sites);
     let mut facts = Vec::new();
     let mut call_args = HashMap::new();
+    let go_calls = go_calls(image, &calls, &mut call_args);
+    let mut room = MAX_CALL_ARG_SITES;
     for call in calls {
         if matches!(call.target, Target::Import(_) | Target::Addr(_))
-            && call_args.len() < MAX_CALL_ARG_SITES
+            && room > 0
+            && !go.contains(&call.addr)
             && call.args.iter().any(|a| !matches!(a, Value::Unknown))
         {
+            room = room.saturating_sub(1);
             call_args.insert(call.addr, call.args.clone());
         }
         let import = |index: usize| image.imports().get(index).map(|i| i.name.as_str());
@@ -246,8 +258,103 @@ fn syscall_facts(
             args,
         });
     }
-    (facts, call_args)
+    (facts, call_args, go_calls)
 }
+
+/// The calls in Go code that pass text, at most [`MAX_CALL_ARG_SITES`], and
+/// what each passes, into `call_args`. They are the last ones, since Go links
+/// `main` after the packages it imports. Nothing else in a Go binary's
+/// hundreds of thousands of calls is worth a fact, and a binary without Go
+/// code has none to look at.
+fn go_calls(
+    image: &binform::Binary<'_>,
+    calls: &[binform::Call],
+    call_args: &mut CallArgs,
+) -> Vec<(u64, u64)> {
+    let code = image.go_code();
+    let first = calls.partition_point(|call| call.addr < code.start);
+    let last = calls.partition_point(|call| call.addr < code.end);
+    let mut found: Vec<(u64, u64)> = calls
+        .get(first..last)
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .filter_map(|call| {
+            let binform::Target::Addr(to) = call.target else {
+                return None;
+            };
+            call_args.insert(call.addr, go_arguments(image, &call.args)?);
+            Some((call.addr, to))
+        })
+        .take(MAX_CALL_ARG_SITES)
+        .collect();
+    found.reverse();
+    found
+}
+
+/// `args` as Go passes them, `None` when none is text. A string is a pointer
+/// and a length, and keeps only its own bytes: Go packs strings together with
+/// nothing between them. A slice is a pointer, a length and a capacity; the
+/// strings of one built on the stack, as `exec.Command(name, "-c", script)`
+/// builds its arguments, follow the other arguments, each with its length.
+fn go_arguments(
+    image: &binform::Binary<'_>,
+    args: &[binform::Value],
+) -> Option<Vec<binform::Value>> {
+    use binform::Value;
+    if !args.iter().any(|arg| matches!(arg, Value::Mem { .. })) {
+        return None;
+    }
+    let mut found = Vec::new();
+    let mut elements = Vec::new();
+    let mut text = false;
+    for (i, arg) in args.iter().enumerate() {
+        let next = args.get(i.saturating_add(1));
+        found.push(match (arg, next) {
+            (Value::Mem { addr: Some(at), .. }, Some(Value::Int(len))) => {
+                let string = go_string(image, *at, *len);
+                text |= string.is_some();
+                string.unwrap_or(Value::Unknown)
+            }
+            (Value::Mem { addr: None, bytes }, Some(Value::Int(len))) => {
+                let len = usize::try_from(*len).unwrap_or(usize::MAX);
+                let word = |half: &[Option<u8>]| {
+                    let bytes: Option<Vec<u8>> = half.iter().copied().collect();
+                    Some(u64::from_le_bytes(bytes?.try_into().ok()?))
+                };
+                for string in bytes.as_chunks::<16>().0.iter().take(len) {
+                    let (at, len) = string.split_at(8);
+                    if let (Some(at), Some(len)) = (word(at), word(len))
+                        && let Some(string) = go_string(image, at, len)
+                    {
+                        elements.extend([string, Value::Int(len)]);
+                    }
+                }
+                Value::Unknown
+            }
+            (Value::Int(n), _) => Value::Int(*n),
+            _ => Value::Unknown,
+        });
+    }
+    text |= !elements.is_empty();
+    found.append(&mut elements);
+    text.then_some(found)
+}
+
+/// The printable string of `len` bytes at `at`, cut at [`MAX_GO_TEXT`].
+fn go_string(image: &binform::Binary<'_>, at: u64, len: u64) -> Option<binform::Value> {
+    let len = usize::try_from(len).ok().filter(|&len| len > 0)?;
+    let bytes = image.bytes_at(at)?.get(..len.min(MAX_GO_TEXT))?;
+    let printable = |b: &u8| matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7e);
+    bytes.iter().all(printable).then(|| binform::Value::Mem {
+        addr: Some(at),
+        bytes: bytes.iter().map(|&b| Some(b)).collect(),
+    })
+}
+
+/// Go states a string's length, so its text need not stop where the bytes
+/// behind any other pointer do. Long enough for a command line or a URL.
+const MAX_GO_TEXT: usize = 256;
 
 /// Past this many times the code, recovered function extents are clipped
 /// for the call walk; see [`walkable`].
@@ -317,10 +424,27 @@ fn any_within(sites: &[u64], entry: u64, end: u64) -> bool {
     sites.get(from).is_some_and(|&site| site < end)
 }
 
+/// The largest plain syscall wrapper: a leaf that loads registers and traps.
+const MAX_LEAF_WRAPPER_SIZE: u64 = 192;
+
+/// Whether `call` is how a static libc wrapper returns: `mov rdi, rax; call
+/// __syscall_ret` directly after the syscall at `site`, to set `errno`. It
+/// runs once the arguments are used, so it says nothing against the function
+/// being a wrapper. Other work after a syscall does not start this close.
+fn converts_errno(call: &binform::Call, site: Option<u64>) -> bool {
+    const MAX_GAP: u64 = 8;
+    matches!(call.target, binform::Target::Addr(_))
+        && site
+            .and_then(|site| call.addr.checked_sub(site))
+            .is_some_and(|gap| gap <= MAX_GAP)
+}
+
 /// Map thin fixed-syscall wrapper entries to the syscall number they issue.
 /// `connect` keeps its 512-byte budget (for glibc's cancellation path); other
 /// thin wrappers require `size <= 192` and no outgoing calls so ordinary helper
-/// functions never claim unrelated callers.
+/// functions never claim unrelated callers. One that only [`converts_errno`]
+/// may be larger: a variadic wrapper (musl's `prctl`) spills every argument
+/// register first.
 fn fixed_syscall_wrappers(
     recovery: &binform::Recovery,
     calls: &[binform::Call],
@@ -329,7 +453,7 @@ fn fixed_syscall_wrappers(
 ) -> HashMap<u64, u64> {
     use binform::Target;
     const MAX_CONNECT_WRAPPER_SIZE: u64 = 512;
-    const MAX_LEAF_WRAPPER_SIZE: u64 = 192;
+    const MAX_ERRNO_WRAPPER_SIZE: u64 = 256;
 
     let mut wrappers = HashMap::new();
     for function in &recovery.functions {
@@ -346,22 +470,28 @@ fn fixed_syscall_wrappers(
             continue;
         };
         let mut nr: Option<u64> = None;
+        let mut site = None;
         let mut ambiguous = false;
         let mut has_call = false;
+        let mut sets_errno = false;
         for call in fn_calls {
             match call.target {
-                Target::Syscall(Some(n)) => match nr {
-                    None => nr = Some(n),
-                    Some(prev) if prev == n => {}
-                    Some(_) => {
-                        ambiguous = true;
-                        break;
+                Target::Syscall(Some(n)) => {
+                    site = Some(call.addr);
+                    match nr {
+                        None => nr = Some(n),
+                        Some(prev) if prev == n => {}
+                        Some(_) => {
+                            ambiguous = true;
+                            break;
+                        }
                     }
-                },
+                }
                 Target::Syscall(None) => {
                     ambiguous = true;
                     break;
                 }
+                _ if converts_errno(call, site) => sets_errno = true,
                 Target::Addr(_) | Target::Import(_) | Target::Unknown => has_call = true,
                 _ => {}
             }
@@ -373,7 +503,12 @@ fn fixed_syscall_wrappers(
             continue;
         }
         let is_connect = connect == Some(number);
-        if is_connect || (function.size <= MAX_LEAF_WRAPPER_SIZE && !has_call) {
+        let budget = if sets_errno {
+            MAX_ERRNO_WRAPPER_SIZE
+        } else {
+            MAX_LEAF_WRAPPER_SIZE
+        };
+        if is_connect || (function.size <= budget && !has_call) {
             wrappers.insert(function.entry, number);
         }
     }
@@ -383,18 +518,20 @@ fn fixed_syscall_wrappers(
 /// Find small leaf/tail-jump variadic syscall trampolines (`syscall(nr, ...)`,
 /// Go `runtime/internal/syscall.Syscall6`): `size <= 192`, contains at least
 /// one `Target::Syscall(None)` (number comes from a parameter register), no
-/// fixed-number syscalls, and no outgoing calls.
+/// fixed-number syscalls, and no outgoing calls. musl's C `syscall()` reads
+/// its arguments back through a `va_list`, which takes some 400 bytes; that
+/// size is allowed one that only [`converts_errno`].
 fn variadic_syscall_wrappers(
     recovery: &binform::Recovery,
     calls: &[binform::Call],
     sites: &[u64],
 ) -> HashSet<u64> {
     use binform::Target;
-    const MAX_TRAMPOLINE_SIZE: u64 = 192;
+    const MAX_ERRNO_TRAMPOLINE_SIZE: u64 = 512;
 
     let mut wrappers = HashSet::new();
     for function in &recovery.functions {
-        if function.size == 0 || function.size > MAX_TRAMPOLINE_SIZE {
+        if function.size == 0 || function.size > MAX_ERRNO_TRAMPOLINE_SIZE {
             continue;
         }
         let end = function.entry.saturating_add(function.size);
@@ -406,11 +543,13 @@ fn variadic_syscall_wrappers(
         let Some(fn_calls) = calls.get(first..last) else {
             continue;
         };
-        let mut has_unknown_syscall = false;
+        let mut site = None;
+        let mut sets_errno = false;
         let mut disqualified = false;
         for call in fn_calls {
             match call.target {
-                Target::Syscall(None) => has_unknown_syscall = true,
+                Target::Syscall(None) => site = Some(call.addr),
+                _ if converts_errno(call, site) => sets_errno = true,
                 Target::Syscall(Some(_))
                 | Target::Addr(_)
                 | Target::Import(_)
@@ -421,7 +560,8 @@ fn variadic_syscall_wrappers(
                 _ => {}
             }
         }
-        if has_unknown_syscall && !disqualified {
+        let fits = sets_errno || function.size <= MAX_LEAF_WRAPPER_SIZE;
+        if site.is_some() && fits && !disqualified {
             wrappers.insert(function.entry);
         }
     }
@@ -624,6 +764,30 @@ impl Functions {
             }
         }
         added
+    }
+
+    /// Push the calls that pass text into the typed Call view of a Go binary,
+    /// whose function inventory its own table supplied.
+    pub(crate) fn apply_go_calls(&self, symbols: &mut crate::Symbols) {
+        let mut budget = MAX_RESOLVED_NAME_BYTES;
+        for &(from, to) in &self.go_calls {
+            let Some(target) = self.target(to) else {
+                continue;
+            };
+            let Some(left) = budget.checked_sub(target.len()) else {
+                break;
+            };
+            budget = left;
+            symbols.push(crate::output::Symbol::Call {
+                target: Some(target),
+                args: self
+                    .call_args
+                    .get(&from)
+                    .map(|values| call_arguments(values))
+                    .unwrap_or_default(),
+                offset: Some(from),
+            });
+        }
     }
 
     /// The direct call `r`, in the same typed Call view source formats use.

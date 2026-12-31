@@ -37,7 +37,7 @@ fn site_json_carries_fields_and_trims_trailing_unknown_args() {
             Value::Unknown,
         ],
     );
-    let json = site_json(&site);
+    let json = site_json(&site, site.addr);
     assert_eq!(json["name"], "mprotect");
     assert_eq!(json["number"], 10);
     assert_eq!(json["offset"], 0x4a);
@@ -48,14 +48,17 @@ fn site_json_carries_fields_and_trims_trailing_unknown_args() {
 
 #[test]
 fn unknown_number_is_named_unknown() {
-    assert_eq!(site_json(&fact(0, 9999, None, vec![]))["name"], "unknown");
+    assert_eq!(
+        site_json(&fact(0, 9999, None, vec![]), 0)["name"],
+        "unknown"
+    );
 }
 
 #[test]
 fn wrapper_call_carries_via() {
     let mut site = fact(0x10, 203, Some("connect"), vec![]);
     site.via = Some("syscall");
-    assert_eq!(site_json(&site)["via"], "syscall");
+    assert_eq!(site_json(&site, site.addr)["via"], "syscall");
 }
 
 #[test]
@@ -67,7 +70,7 @@ fn decodes_sockaddr_in_ip_and_port() {
         Some("connect"),
         vec![Value::Unknown, mem(KIMWOLF_SOCKADDR), Value::Int(16)],
     );
-    let decoded = &site_json(&site)["decoded"];
+    let decoded = &site_json(&site, site.addr)["decoded"];
     assert_eq!(
         decoded,
         &serde_json::json!([{ "arg": 1, "kind": "sockaddr_in", "ip": "45.139.197.87", "port": 8082 }])
@@ -81,7 +84,7 @@ fn decodes_sockaddr_in6_ip_and_port() {
     sa.extend([0u8; 15]);
     sa.push(1); // ::1
     let site = fact(0x100, 203, Some("connect"), vec![Value::Unknown, mem(&sa)]);
-    let decoded = &site_json(&site)["decoded"];
+    let decoded = &site_json(&site, site.addr)["decoded"];
     assert_eq!(
         decoded,
         &serde_json::json!([{ "arg": 1, "kind": "sockaddr_in6", "ip": "::1", "port": 443 }])
@@ -91,7 +94,7 @@ fn decodes_sockaddr_in6_ip_and_port() {
 #[test]
 fn a_pointer_with_an_unknown_family_byte_is_not_decoded() {
     let site = fact(0, 203, Some("connect"), vec![mem(&[0x02])]); // too short
-    assert!(site_json(&site).get("decoded").is_none());
+    assert!(site_json(&site, site.addr).get("decoded").is_none());
 }
 
 #[test]
@@ -109,6 +112,7 @@ fn emit_publishes_sites_with_arch_and_counts_direct() {
     let mut metrics = Metrics::default();
     emit(
         &facts,
+        Some,
         Some(binform::Arch::Arm),
         false,
         &mut values,
@@ -139,6 +143,7 @@ fn emit_dedupes_by_offset_and_sorts() {
     let mut metrics = Metrics::default();
     emit(
         &facts,
+        Some,
         Some(binform::Arch::X86_64),
         true,
         &mut values,
@@ -168,6 +173,7 @@ fn emit_publishes_decoded_destinations_as_network_endpoints() {
     let mut metrics = Metrics::default();
     emit(
         &[site],
+        Some,
         Some(binform::Arch::Arm),
         false,
         &mut values,
@@ -199,6 +205,7 @@ fn a_site_with_no_sockaddr_publishes_no_endpoints() {
     let mut metrics = Metrics::default();
     emit(
         &facts,
+        Some,
         Some(binform::Arch::Arm),
         false,
         &mut values,
@@ -214,6 +221,7 @@ fn nothing_published_without_sites() {
     let mut metrics = Metrics::default();
     emit(
         &[],
+        Some,
         Some(binform::Arch::X86_64),
         false,
         &mut values,
@@ -246,13 +254,18 @@ fn socketcall_reports_only_input_sockaddrs() {
         vec![Value::Unknown, mem(KIMWOLF_SOCKADDR)],
     );
     unresolved.via = Some("socketcall");
-    assert!(site_json(&recv).get("decoded").is_none());
-    assert!(site_json(&unresolved).get("decoded").is_none());
+    assert!(site_json(&recv, recv.addr).get("decoded").is_none());
+    assert!(
+        site_json(&unresolved, unresolved.addr)
+            .get("decoded")
+            .is_none()
+    );
 
     let mut values = Values::default();
     let mut metrics = Metrics::default();
     emit(
         &[connect, recv, unresolved],
+        Some,
         Some(binform::Arch::Arm),
         false,
         &mut values,
@@ -275,4 +288,31 @@ fn arch_labels_include_riscv_and_mips() {
     assert_eq!(arch_label(binform::Arch::Mips), Some("mips"));
     assert_eq!(arch_label(binform::Arch::MipsEl), Some("mips"));
     assert_eq!(arch_label(binform::Arch::Mips64El), Some("mips64"));
+}
+
+/// Traits anchor a finding to the site's `offset`, so an executable loaded at
+/// 0x1000000 must not report an address past the end of its file.
+#[test]
+fn emit_reports_file_offsets_for_sites_and_endpoints() {
+    let mut site = fact(
+        0x0100_4a02,
+        42,
+        Some("connect"),
+        vec![Value::Unknown, mem(KIMWOLF_SOCKADDR)],
+    );
+    site.via = Some("wrapper");
+    let mut values = Values::default();
+    let mut metrics = Metrics::default();
+    emit(
+        &[site],
+        |va| va.checked_sub(0x0100_1000),
+        Some(binform::Arch::X86_64),
+        false,
+        &mut values,
+        &mut metrics,
+    );
+    for key in ["elf.syscalls_direct", "elf.network_endpoints"] {
+        let records = values.get(key).and_then(|v| v.as_array()).unwrap();
+        assert_eq!(records[0]["offset"], 0x3a02, "{key}");
+    }
 }

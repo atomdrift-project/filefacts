@@ -1,6 +1,6 @@
-//! Line grammars for batch, VBScript, mIRC and ircII.
+//! Line grammars for batch, VBScript, PowerShell, mIRC and ircII.
 //!
-//! All four are line-oriented: a statement announces its language in the first
+//! All five are line-oriented: a statement announces its language in the first
 //! word or two of its line. The weighted token table in `heuristics` counts a
 //! token wherever it occurs, so it cannot tell a language from text that quotes
 //! it -- a VBScript that writes `@echo off` into the batch file it drops scored
@@ -11,7 +11,7 @@
 //! Every line is graded for each language: `Strong` when the line is written in
 //! a form only that language uses, `Weak` when it is merely consistent with it.
 //! A verdict needs strong lines, has to cover a fair share of the file, and has
-//! to outscore the other three by a wide margin.
+//! to outscore the others by a wide margin.
 
 use super::{
     FileType,
@@ -66,11 +66,16 @@ impl Tally {
     }
 }
 
-/// What the four grammars found in a text.
+/// What the grammars found in a text.
 #[derive(Default, Debug)]
 pub(super) struct Evidence {
     batch: Tally,
     vbs: Tally,
+    powershell: Tally,
+    /// Lines that only hand a command to `powershell`.
+    launchers: u32,
+    /// The first line can open a PowerShell script.
+    powershell_opener: bool,
     mirc: Tally,
     ircii: Tally,
     /// Non-blank lines read.
@@ -116,9 +121,16 @@ impl Evidence {
         self.tally(ft).is_some_and(|t| t.strong >= 3)
     }
 
+    /// Whether the file is PowerShell from its first line on, with lines no
+    /// other language could hold. One that opens in another language carries
+    /// its PowerShell in a string.
+    pub(super) fn is_powershell_throughout(&self) -> bool {
+        self.powershell_opener && self.verdict() == Some(FileType::PowerShell)
+    }
+
     /// The most lines any one grammar has read as its own.
     fn max_covered(&self) -> u32 {
-        [self.batch, self.vbs, self.mirc, self.ircii]
+        [self.batch, self.vbs, self.powershell, self.mirc, self.ircii]
             .iter()
             .map(|t| t.covered())
             .max()
@@ -129,6 +141,7 @@ impl Evidence {
         match ft {
             FileType::Batch => Some(self.batch),
             FileType::Vbs | FileType::Asp | FileType::Html => Some(self.vbs),
+            FileType::PowerShell => Some(self.powershell),
             FileType::Mirc => Some(self.mirc),
             FileType::IrcII => Some(self.ircii),
             _ => None,
@@ -155,9 +168,15 @@ impl Evidence {
         let langs = [
             (FileType::Batch, self.batch),
             (FileType::Vbs, self.vbs),
+            (FileType::PowerShell, self.powershell),
             (FileType::Mirc, self.mirc),
             (FileType::IrcII, self.ircii),
         ];
+        // Nothing but `powershell -enc ...` is a command line for cmd.exe; the
+        // PowerShell is its argument.
+        if self.launchers > 0 && self.launchers == self.lines {
+            return Some(FileType::Batch);
+        }
         let (ft, best) = langs.iter().copied().max_by_key(|(_, t)| t.score())?;
         // Only a language with a line of its own is a contender; syntax the
         // languages share (mIRC's and ircII's `if ($1 == x)`, batch's and
@@ -169,7 +188,23 @@ impl Evidence {
             .max()
             .unwrap_or(0);
         // A one-liner (`MsgBox "hi"`, `on *:TEXT:*:#:{`) has room for one line.
-        let strong_needed = if self.lines <= 3 { 1 } else { 2 };
+        // Notes and reports quote commands on lines of their own. A script is
+        // PowerShell from its first line, or in most of what follows.
+        if ft == FileType::PowerShell
+            && !self.powershell_opener
+            && !(best.strong >= 3 && best.covered() * 2 >= self.lines)
+        {
+            return None;
+        }
+        // One line only PowerShell can hold is enough where the rest reads as
+        // PowerShell too: its short scripts are assignments around one cmdlet.
+        let all_powershell =
+            ft == FileType::PowerShell && best.foreign == 0 && best.covered() * 2 >= self.lines;
+        let strong_needed = if self.lines <= 3 || all_powershell {
+            1
+        } else {
+            2
+        };
         if best.strong < strong_needed || runner_up * 2 >= best.score() {
             return None;
         }
@@ -265,7 +300,7 @@ pub(super) fn html_prefixed_batch(data: &[u8]) -> bool {
     ev.conclusive(FileType::Batch) && ev.verdict() == Some(FileType::Batch)
 }
 
-/// Grade the lines of `text` for all four languages: [`WINDOW`] bytes from
+/// Grade the lines of `text` for every language: [`WINDOW`] bytes from
 /// the top, and as much from the end when the top settles nothing.
 pub(super) fn evidence(text: &[u8]) -> Evidence {
     let text = skip_padding(text);
@@ -429,6 +464,16 @@ impl Evidence {
                 if vbs == Grade::None && !line.starts_with(b"<") {
                     self.vbs.foreign += 1;
                 }
+            }
+
+            let powershell = powershell_line(line);
+            self.powershell.add(powershell);
+            if head && self.lines == first_line {
+                self.powershell_opener = powershell > Grade::None;
+            }
+            self.launchers += u32::from(launches_powershell(line));
+            if powershell == Grade::None && foreign_to_powershell(line) {
+                self.powershell.foreign += 1;
             }
 
             // mIRC saves scripts as INI: `[script]`, then `n0=`, `n1=`...
@@ -731,10 +776,12 @@ fn find_word_ci(s: &[u8], word: &[u8]) -> Option<usize> {
 
 mod batch;
 mod irc;
+mod powershell;
 mod vbs;
 
 use batch::{batch_line, batch_opener, count_env_refs};
 use irc::{MIRC_SECTIONS, ircii_line, mirc_line, mirc_variable_entry};
+use powershell::{foreign_to_powershell, launches_powershell, powershell_line};
 use vbs::{VB_NET_BLOCKS, vbs_line, vbs_object_expr};
 
 #[cfg(test)]

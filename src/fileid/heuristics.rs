@@ -1613,16 +1613,28 @@ pub(super) fn contradicts_extension(ext: FileType, sniff: &Sniff<'_>) -> Option<
     }
     let body = text.trim_ascii_start();
     let scores = sniff.head_scores();
-    let powershell =
-        Lang::PowerShell.score(scores) >= THRESHOLD * 2 && opens_with_powershell_statement(body);
+    let script = sniff.evidence();
+    let reads_as_powershell = script.is_powershell_throughout();
+    let powershell = reads_as_powershell
+        || Lang::PowerShell.score(scores) >= THRESHOLD * 2 && opens_with_powershell_statement(body);
     if ext == FileType::Php && !powershell {
         return None;
     }
     // Ahead of the markup check: a batch file may open `<!-- :` to double as
     // the WSF or HTA it carries further down.
-    let script = sniff.evidence();
     if let Some(found) = script.verdict() {
         let claimed = Lang::from_file_type(ext);
+        if found == FileType::PowerShell && ext != found {
+            if !reads_as_powershell {
+                return None;
+            }
+            // Tokens of the claimed language are quoted by a PowerShell script
+            // that drops one, but many of them, or few lines against them,
+            // leave the name standing.
+            let own = claimed.map_or(0, |l| l.score(scores));
+            let quoted = own >= THRESHOLD || own > 0 && !script.conclusive(found);
+            return (!quoted).then_some(found);
+        }
         if found == ext || script.supports(ext) || claimed.is_some_and(|l| l.score(scores) > 0) {
             return None;
         }

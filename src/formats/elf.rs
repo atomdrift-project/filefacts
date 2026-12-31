@@ -321,9 +321,18 @@ pub(super) fn extract(bytes: &[u8], ctx: super::ExtractCtx<'_>) {
             let indirect = elf.dynsyms.iter().any(|sym| {
                 sym.st_shndx == 0 && elf.dynstrtab.get_at(sym.st_name) == Some("syscall")
             });
-            syscalls::emit(&native.syscalls, native.arch, indirect, values, metrics);
+            syscalls::emit(
+                &native.syscalls,
+                |va| load_segment_va_to_offset(elf, va),
+                native.arch,
+                indirect,
+                values,
+                metrics,
+            );
             dynamic::init_array_calls(&native.functions, values);
-            if !super::common::has_functions(symbols_out) {
+            if super::common::has_functions(symbols_out) {
+                native.functions.apply_go_calls(symbols_out);
+            } else {
                 native.functions.apply(symbols_out, metrics);
             }
         }

@@ -377,6 +377,7 @@ fn structure(
         pclntab.is_some() || values.lookup(value_key!("pe.go")).is_some();
     if has_go_function_metadata {
         go_functions(pe, pclntab, go_sections.rodata, symbols_out);
+        super::common::go_calls(layout, symbols_out);
     }
     super::build_toolchain::from_pe_rich(values);
     let Some(recovered) = native(layout, symbols_out) else {

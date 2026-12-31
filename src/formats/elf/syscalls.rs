@@ -29,8 +29,10 @@ const AF_INET6: u8 = 10;
 
 /// Emit the syscall inventory from binform's facts. `indirect` says the binary
 /// imports the libc `syscall()` wrapper (it may issue runtime-numbered calls).
+/// `file_offset` maps a site's address to where its bytes are in the file.
 pub(super) fn emit(
     facts: &[SyscallFact],
+    file_offset: impl Fn(u64) -> Option<u64>,
     arch: Option<binform::Arch>,
     indirect: bool,
     values: &mut Values,
@@ -54,7 +56,10 @@ pub(super) fn emit(
             .iter()
             .filter(|f| matches!(f.via, None | Some("socketcall")))
             .count();
-        let arr = unique.iter().map(|f| site_json(f)).collect();
+        // Every site was decoded from file bytes, so only a contradictory
+        // program header leaves one unmapped; it keeps its address.
+        let offset = |fact: &SyscallFact| file_offset(fact.addr).unwrap_or(fact.addr);
+        let arr = unique.iter().map(|f| site_json(f, offset(f))).collect();
         values.insert_key(value_key!("elf.syscalls_direct"), JsonValue::Array(arr));
         if let Some(label) = arch.and_then(arch_label) {
             values.insert_key(value_key!("elf.syscalls_arch"), label.into());
@@ -62,7 +67,7 @@ pub(super) fn emit(
         if direct > 0 {
             metrics.insert(metric!("elf.direct_syscall_count"), direct as f64);
         }
-        let endpoints = endpoints(&unique);
+        let endpoints = endpoints(&unique, offset);
         if !endpoints.is_empty() {
             let count = endpoints.len();
             values.insert_key(
@@ -81,7 +86,7 @@ pub(super) fn emit(
 /// (or any syscall carrying one) points at, decoded to an IP and port. This
 /// is the IOC a consumer matches on; `offset` ties it back to the call site
 /// and `via` says whether it came from a libc wrapper.
-fn endpoints(facts: &[&SyscallFact]) -> Vec<JsonValue> {
+fn endpoints(facts: &[&SyscallFact], offset: impl Fn(&SyscallFact) -> u64) -> Vec<JsonValue> {
     let mut out = Vec::new();
     for fact in facts {
         for (index, arg) in fact.args.iter().enumerate() {
@@ -90,7 +95,7 @@ fn endpoints(facts: &[&SyscallFact]) -> Vec<JsonValue> {
                 continue;
             };
             decoded.remove("arg");
-            decoded.insert("offset".into(), fact.addr.into());
+            decoded.insert("offset".into(), offset(fact).into());
             decoded.insert("syscall".into(), fact.name.unwrap_or("unknown").into());
             if let Some(via) = fact.via {
                 decoded.insert("via".into(), via.into());
@@ -126,7 +131,7 @@ fn arch_label(arch: binform::Arch) -> Option<&'static str> {
 /// a libc wrapper or `socketcall` and `"decoded"` for a `sockaddr` argument. Consumers
 /// index `args` positionally (arg 0 = the first syscall argument), read
 /// `number` against `elf.syscalls_arch`, and treat `offset` as a file offset.
-fn site_json(fact: &SyscallFact) -> JsonValue {
+fn site_json(fact: &SyscallFact, offset: u64) -> JsonValue {
     // Each argument's integer: a constant, or the fixed address a pointer
     // holds (its bytes ride in `decoded`). A stack pointer has no address,
     // so it is null.
@@ -148,7 +153,7 @@ fn site_json(fact: &SyscallFact) -> JsonValue {
     let mut record = serde_json::json!({
         "name": fact.name.unwrap_or("unknown"),
         "number": fact.number,
-        "offset": fact.addr,
+        "offset": offset,
         "args": args,
     });
     let Some(object) = record.as_object_mut() else {

@@ -75,6 +75,7 @@ fn init_array_calls_are_grouped_by_resolved_address() {
                 },
             ],
         )]),
+        go_calls: Vec::new(),
     };
     let key = value_key!("elf.init_array");
     let mut values = Values::default();

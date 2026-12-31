@@ -146,6 +146,7 @@ pub(super) fn extract(bytes: &[u8], ctx: super::ExtractCtx<'_>) {
         };
         if fat_table_fits {
             let layout = primary.and_then(|at| fat::layout_at(&layouts, at));
+            super::common::go_calls(layout, out.symbols);
             recover_natively(layout, out.symbols, out.metrics);
         }
         super::upx::detect(bytes, out.values);
