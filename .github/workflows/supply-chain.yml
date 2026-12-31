@@ -1,29 +1,143 @@
 # Supply-chain review: judges what this change does that the code before it
 # didn't — in the source, changed dependencies, and what the source builds into.
-# Added by https://install.atomdrift.org/action.sh
 #
 # Source and dependencies are audited first (before any PR code runs), then the
 # build runs with read-only permissions and its output is compared against the
-# cached base build. Need custom setup-* steps or caches? See
-# https://github.com/atomdrift-project/isomer-action/blob/v0.6.0/examples/build-comparison.yml
+# cached base build. Based on
+# https://github.com/atomdrift-project/isomer-action/blob/main/examples/build-comparison.yml
 name: supply-chain
 
 on:
   pull_request:
   push:
-    branches: [main]   # seeds the baseline artifact cache for pull requests
+    branches: [main] # seeds the baseline artifact cache for pull requests
 
 permissions:
   contents: read
-  pull-requests: write    # sticky comment      (optional)
-  security-events: write  # inline annotations  (optional)
+
+env:
+  ARTIFACTS: dist
 
 jobs:
-  isomer:
-    uses: atomdrift-project/isomer-action/.github/workflows/build-compare.yml@v0.6.0
-    with:
-      build: |
-        cargo build --release --locked
-        mkdir -p dist
-        find target/release -maxdepth 1 -type f -perm -u+x -exec cp {} dist/ \;
-      artifacts: dist
+  gate:
+    name: isomer · source
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write    # sticky comment      (optional)
+      security-events: write  # inline annotations  (optional)
+    outputs:
+      base-sha: ${{ steps.scan.outputs.base-sha }}
+      sides: ${{ steps.plan.outputs.sides }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: scan
+        uses: atomdrift-project/isomer-action@dd38040402654b11c9d46182dfd2b963ac273295 # main
+
+      - id: cached
+        if: github.event_name == 'pull_request'
+        uses: atomdrift-project/isomer-action/artifacts@dd38040402654b11c9d46182dfd2b963ac273295 # main
+        with:
+          path: .isomer/baseline
+          sha: ${{ steps.scan.outputs.base-sha }}
+          mode: probe
+
+      - id: plan
+        shell: bash
+        env:
+          HIT: ${{ steps.cached.outputs.cache-hit }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "push" ] || [ "$HIT" = "true" ]; then
+            echo 'sides=["head"]'
+          else
+            echo 'sides=["base","head"]'
+          fi >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: gate
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        side: ${{ fromJSON(needs.gate.outputs.sides) }}
+    continue-on-error: ${{ matrix.side == 'base' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.side == 'base' && needs.gate.outputs.base-sha || '' }}
+
+      - name: Install toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      - name: Build release binary
+        run: |
+          cargo build --release --locked
+          mkdir -p "$ARTIFACTS"
+          find target/release -maxdepth 1 -type f -perm -u+x -exec cp {} "$ARTIFACTS/" \;
+
+      - shell: bash
+        env:
+          SIDE: ${{ matrix.side }}
+        run: |
+          mkdir -p .isomer
+          if [ "$SIDE" = "base" ] || [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            mv "$ARTIFACTS" .isomer/baseline
+          else
+            mv "$ARTIFACTS" .isomer/head
+          fi
+
+      - if: matrix.side == 'base'
+        uses: atomdrift-project/isomer-action/artifacts@dd38040402654b11c9d46182dfd2b963ac273295 # main
+        with:
+          path: .isomer/baseline
+          sha: ${{ needs.gate.outputs.base-sha }}
+          mode: save
+
+      - if: github.event_name == 'push'
+        uses: atomdrift-project/isomer-action/artifacts@dd38040402654b11c9d46182dfd2b963ac273295 # main
+        with:
+          path: .isomer/baseline
+          sha: ${{ github.sha }}
+          mode: save
+
+      - if: matrix.side == 'head' && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: isomer-head
+          path: .isomer/head
+          retention-days: 1
+
+  compare:
+    name: isomer · source + build output
+    if: github.event_name == 'pull_request'
+    needs: [gate, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: atomdrift-project/isomer-action/artifacts@dd38040402654b11c9d46182dfd2b963ac273295 # main
+        with:
+          path: .isomer/baseline
+          sha: ${{ needs.gate.outputs.base-sha }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: isomer-head
+          path: .isomer/head
+
+      - uses: atomdrift-project/isomer-action@dd38040402654b11c9d46182dfd2b963ac273295 # main
+        with:
+          base-artifacts: .isomer/baseline
+          head-artifacts: .isomer/head
