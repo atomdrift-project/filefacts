@@ -34,6 +34,12 @@
 //! agreeing with the functab on its entry, every name in bounds, and an
 //! address span inside the executable code that covers most of it. A decoy
 //! grafted onto a payload to dodge disassembly fails the last test.
+//!
+//! An obfuscated build (garble) overwrites the magic and masks the entry each
+//! `_func` record repeats with the record's name offset times a key, one key
+//! to a binary. [`find`] reads such a table too: the header is recognized by
+//! its shape, and a key that turns every record back into the functab's entry
+//! is as good a check as the entry itself.
 
 use crate::bytes;
 use std::ops::Range;
@@ -145,11 +151,8 @@ pub(super) fn has_magic(data: &[u8]) -> bool {
 }
 
 impl Header {
-    fn read(table: &[u8]) -> Result<Self, &'static str> {
-        if table.len() < 8 {
-            return Err("shorter than a header");
-        }
-        let (version, big_endian) = magic(table).ok_or("no pclntab magic")?;
+    /// The header of `table`, laid out as `version` whatever its magic says.
+    fn read(table: &[u8], version: Version, big_endian: bool) -> Result<Self, &'static str> {
         let &[0, 0, quantum, pointer] = table.get(4..8).ok_or("shorter than a header")? else {
             return Err("nonzero header padding");
         };
@@ -211,6 +214,39 @@ impl Header {
         }
     }
 
+    /// The offset in the funcname table that the `_func` record at `record`
+    /// names. It is signed; a negative one points before the table.
+    fn name_offset(&self, table: &[u8], record: usize) -> Option<u32> {
+        let offset = self.uint(table, record.checked_add(self.field())?, 4)?;
+        u32::try_from(offset)
+            .ok()
+            .filter(|&offset| i32::try_from(offset).is_ok())
+    }
+
+    /// The key that masks the entries of an obfuscated table's records, from
+    /// the first record whose name offset has an inverse modulo 2^32. Zero,
+    /// which masks nothing, when there is none; [`read`] holds every record
+    /// to the answer.
+    fn entry_key(&self, table: &[u8]) -> u32 {
+        (0..self.functions)
+            .find_map(|index| {
+                let at = self.functab + index * 2 * self.field();
+                let entry = bytes::u32_le(table, at)?;
+                let record = usize::try_from(bytes::u32_le(table, at + 4)?)
+                    .ok()
+                    .and_then(|offset| self.records.checked_add(offset))?;
+                let name = self
+                    .name_offset(table, record)
+                    .filter(|name| name % 2 == 1)?;
+                // Newton's iteration doubles the correct low bits, from 3.
+                let inverse = (0..4).fold(name, |inverse, _| {
+                    inverse.wrapping_mul(2_u32.wrapping_sub(name.wrapping_mul(inverse)))
+                });
+                Some((entry ^ bytes::u32_le(table, record)?).wrapping_mul(inverse))
+            })
+            .unwrap_or(0)
+    }
+
     /// The address a functab or `_func` entry field holds.
     fn address(&self, raw: u64, text: u64) -> u64 {
         match self.version {
@@ -249,7 +285,20 @@ pub(super) fn inventory(table: &[u8], code: Code, text: u64) -> Option<Inventory
 }
 
 fn read(table: &[u8], code: Code, text: u64) -> Result<Inventory, &'static str> {
-    let header = Header::read(table)?;
+    let (version, big_endian) = magic(table).ok_or("no pclntab magic")?;
+    let header = Header::read(table, version, big_endian)?;
+    read_records(table, &header, 0, code, text)
+}
+
+/// The inventory of `table`, whose records mask their entries with `key`: zero
+/// in every table Go's own linker writes.
+fn read_records(
+    table: &[u8],
+    header: &Header,
+    key: u32,
+    code: Code,
+    text: u64,
+) -> Result<Inventory, &'static str> {
     let field = header.field();
     let pairs = header
         .functions
@@ -304,16 +353,18 @@ fn read(table: &[u8], code: Code, text: u64) -> Result<Inventory, &'static str> 
             .ok()
             .and_then(|offset| header.records.checked_add(offset))
             .ok_or("function record outside the table")?;
+        let name = header
+            .name_offset(table, record)
+            .ok_or("function name outside the table")?;
         // A `_func` record opens with its own entry, the functab's mirror.
-        if header.uint(table, record, field) != Some(entry_raw) {
+        let mirror = header
+            .uint(table, record, field)
+            .map(|entry| entry ^ u64::from(name.wrapping_mul(key)));
+        if mirror != Some(entry_raw) {
             return Err("function record disagrees with the functab");
         }
-        // A signed 32-bit offset; a negative one points before the table.
-        let name_offset = record
-            .checked_add(field)
-            .and_then(|at| header.uint(table, at, 4))
-            .and_then(|offset| i32::try_from(offset).ok())
-            .and_then(|offset| usize::try_from(offset).ok())
+        let name_offset = usize::try_from(name)
+            .ok()
             .and_then(|offset| header.names.checked_add(offset))
             .ok_or("function name outside the table")?;
         let name = table
@@ -373,7 +424,27 @@ pub(super) fn find(region: &[u8], code: Code, text: u64) -> Option<Vec<Symbol>> 
     starts
         .into_iter()
         .find_map(|at| read(region.get(at..)?, code, text).ok())
+        .or_else(|| find_obfuscated(region, code, text))
         .map(|inventory| inventory.functions)
+}
+
+/// The table in `region` whose magic was overwritten: a little-endian Go
+/// 1.18+ one, the layout every obfuscator that does so builds for. Its header
+/// is found by the one word with a fixed value, the funcname table's offset,
+/// which is the header's own size.
+fn find_obfuscated(region: &[u8], code: Code, text: u64) -> Option<Inventory> {
+    [8_u8, 4].into_iter().find_map(|pointer| {
+        let width = usize::from(pointer);
+        let size = (8 + 8 * width).to_le_bytes();
+        memchr::memmem::find_iter(region, size.get(..width)?)
+            .filter_map(|word| region.get(word.checked_sub(8 + 3 * width)?..))
+            .filter(|table| matches!(table.get(4..8), Some(&[0, 0, 1 | 2 | 4, p]) if p == pointer))
+            .take(MAX_CANDIDATES)
+            .find_map(|table| {
+                let header = Header::read(table, Version::Go118, false).ok()?;
+                read_records(table, &header, header.entry_key(table), code, text).ok()
+            })
+    })
 }
 
 #[cfg(test)]

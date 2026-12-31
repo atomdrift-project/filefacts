@@ -421,6 +421,48 @@ fn find_skips_stray_magics_and_finds_the_table() {
     assert!(find(&region[..60], code(), TEXT).is_none());
 }
 
+/// `table` as garble leaves it: the magic overwritten, and each record's entry
+/// masked with its name offset times `key`.
+fn garble(table: &[u8], key: u32) -> Vec<u8> {
+    let mut garbled = table.to_vec();
+    garbled[..4].copy_from_slice(&[0xfe, 0x60, 0x62, 0x44]);
+    for record in records(table) {
+        let at = |at: usize| u32::from_le_bytes(table[at..at + 4].try_into().unwrap());
+        let masked = at(record) ^ at(record + 4).wrapping_mul(key);
+        garbled[record..record + 4].copy_from_slice(&masked.to_le_bytes());
+    }
+    garbled
+}
+
+#[test]
+fn find_reads_a_table_an_obfuscator_masked() {
+    let table = build(GO120, &FUNCTIONS, END);
+    let want = read_all(&table, code());
+    // Zero is an obfuscator that overwrites the magic alone.
+    for key in [0, 1, 0xef53_0a58, u32::MAX] {
+        let mut region = vec![0x90; 40];
+        // A stray word that reads as the funcname offset, no header around it.
+        region.extend(72_u64.to_le_bytes());
+        region.extend(garble(&table, key));
+        let found = find(&region, code(), TEXT).expect("the table is found");
+        assert_eq!(entries(found), want, "key {key:#x}");
+    }
+}
+
+#[test]
+fn a_masked_table_is_held_to_one_key() {
+    let table = build(GO120, &FUNCTIONS, END);
+    for record in records(&table) {
+        let mut forged = garble(&table, 0xef53_0a58);
+        forged[record] ^= 0x10;
+        assert!(find(&forged, code(), TEXT).is_none(), "record {record:#x}");
+    }
+    let garbled = garble(&table, 0xef53_0a58);
+    for len in 0..garbled.len() {
+        assert!(find(&garbled[..len], code(), TEXT).is_none(), "{len} bytes");
+    }
+}
+
 #[test]
 fn code_spans_its_executable_ranges() {
     assert_eq!(Code::of([]), None);
