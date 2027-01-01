@@ -117,6 +117,7 @@ mod shellcode;
 pub(crate) mod source;
 mod source_meta;
 mod structured;
+pub(crate) use structured::parse_yaml;
 mod symbol_hashes;
 pub(crate) mod systemd;
 mod tar;

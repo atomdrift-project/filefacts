@@ -5,6 +5,7 @@ use std::borrow::Cow;
 
 pub(crate) mod command_hosts;
 pub(crate) mod html;
+mod yaml_blocks;
 
 /// A script explicitly declared by a container format.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +24,22 @@ pub struct EmbeddedSource<'a> {
     pub file_type: Option<FileType>,
     /// How the body relates to its host file.
     pub origin: Origin,
+}
+
+impl EmbeddedSource<'_> {
+    /// This unit as part of a stream: of document `index`, which starts at
+    /// `start`.
+    fn into_stream<'s>(mut self, index: usize, start: usize) -> EmbeddedSource<'s> {
+        if let Origin::Script { offset, .. } = &mut self.origin {
+            *offset += start;
+        }
+        EmbeddedSource {
+            pointer: format!("/{index}{}", self.pointer),
+            source: Cow::Owned(self.source.into_owned()),
+            file_type: self.file_type,
+            origin: self.origin,
+        }
+    }
 }
 
 /// How an [`EmbeddedSource`] relates to the file that declares it.
@@ -482,16 +499,54 @@ fn looks_like_buildkite(root: &serde_json::Map<String, Value>) -> bool {
         .is_some_and(|steps| steps.iter().any(runs_command))
 }
 
+/// The code a YAML file carries. `host` is the file's bytes: the values tree
+/// has no place for a stream of several documents, which are read from there
+/// one by one, each pointer then starting with its document's index.
+pub(crate) fn yaml<'a>(
+    file: Option<(&'a Values, &[u8])>,
+    basename: Option<&str>,
+) -> Vec<EmbeddedSource<'a>> {
+    let Some((values, host)) = file else {
+        return Vec::new();
+    };
+    let found = yaml_document(values.as_json(), host, basename);
+    if !found.is_empty() {
+        return found;
+    }
+    yaml_blocks::documents(host)
+        .enumerate()
+        .flat_map(|(index, (start, document))| {
+            let root = crate::formats::parse_yaml(document).unwrap_or_default();
+            yaml_document(&root, document, basename)
+                .into_iter()
+                .map(|unit| unit.into_stream(index, start))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The declared steps of a CI configuration, or else the blocks of code among
+/// a document's values.
+fn yaml_document<'a>(
+    root: &'a Value,
+    host: &[u8],
+    basename: Option<&str>,
+) -> Vec<EmbeddedSource<'a>> {
+    let steps = ci_yaml(root, basename);
+    if steps.is_empty() {
+        yaml_blocks::blocks(root, host)
+    } else {
+        steps
+    }
+}
+
 /// Declared script steps inside non-GitHub CI YAML configurations:
 /// GitLab CI (`.gitlab-ci.yml`), CircleCI (`.circleci/config.yml`),
 /// Azure Pipelines (`azure-pipelines.yml`), and Buildkite (`.buildkite/pipeline.yml`).
 /// Strictly schema-gated so generic YAML configs emit nothing; a file named
 /// `.gitlab-ci.yml` is one whatever keys it has.
-pub(crate) fn ci_yaml<'a>(
-    values: Option<&'a Values>,
-    basename: Option<&str>,
-) -> Vec<EmbeddedSource<'a>> {
-    let Some(root) = values.and_then(|v| v.as_json().as_object()) else {
+fn ci_yaml<'a>(root: &'a Value, basename: Option<&str>) -> Vec<EmbeddedSource<'a>> {
+    let Some(root) = root.as_object() else {
         return Vec::new();
     };
     let mut out = Vec::new();

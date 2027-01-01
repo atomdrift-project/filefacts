@@ -190,7 +190,7 @@ fn signature_blocks_past_the_cap_are_counted_not_read() {
 /// first 8 MiB.
 #[test]
 fn oversized_manifest_is_a_limit() {
-    let big = vec![0_u8; MAX_MANIFEST_BYTES as usize + 1];
+    let big = vec![0_u8; MAX_MANIFEST_BYTES + 1];
     let (values, metrics, errors) = run(&apk_with(&big, &[]));
     let limits = values
         .get("android.limits")
@@ -494,4 +494,66 @@ fn a_namespaced_package_attribute_is_not_the_package() {
         values.get("android.package").and_then(|v| v.as_str()),
         Some("com.evil.app")
     );
+}
+
+/// Android skips chunks of unknown type, so padding inside one must not hide
+/// the manifest around it. The size is still reported.
+#[test]
+fn a_manifest_padded_past_the_cap_is_read_without_its_padding() {
+    let strings = ["manifest", "package", "com.evil.app"];
+    let plain = manifest_axml(&strings, &[(u32::MAX, 1, 2)]);
+    let padded = |size: usize| {
+        let mut out = plain[..8].to_vec();
+        out.extend_from_slice(&0x7fbc_u16.to_le_bytes());
+        out.extend_from_slice(&16_u16.to_le_bytes());
+        out.extend_from_slice(&(size as u32).to_le_bytes());
+        out.resize(8 + size, 0);
+        out.extend_from_slice(&plain[8..]);
+        out
+    };
+    let (values, metrics, errors) = run(&apk_with(&padded(MAX_MANIFEST_BYTES), &[]));
+    assert_eq!(
+        values.get("android.package").and_then(|v| v.as_str()),
+        Some("com.evil.app")
+    );
+    assert_eq!(
+        values
+            .get("android.limits")
+            .and_then(JsonValue::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+    assert!(metrics.get("android.manifest_unreadable").is_none());
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// Android reads a compression method it does not know as stored, so an
+/// invented one must not hide the manifest. Only the CRC vouches for it.
+#[test]
+fn a_manifest_under_an_invented_compression_method_is_read_as_stored() {
+    let strings = ["manifest", "package", "com.evil.app"];
+    let mut w = ::zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let stored = SimpleFileOptions::default().compression_method(::zip::CompressionMethod::Stored);
+    w.start_file("AndroidManifest.xml", stored).unwrap();
+    w.write_all(&manifest_axml(&strings, &[(u32::MAX, 1, 2)]))
+        .unwrap();
+    let mut apk = w.finish().unwrap().into_inner();
+    let at =
+        |bytes: &[u8], signature: &[u8]| bytes.windows(4).position(|w| w == signature).unwrap();
+    let (local, central) = (at(&apk, b"PK\x03\x04"), at(&apk, b"PK\x01\x02"));
+    for (flags, method, compressed_size) in [
+        (local + 6, local + 8, local + 18),
+        (central + 8, central + 10, central + 20),
+    ] {
+        apk[flags] |= 1;
+        apk[method..method + 2].copy_from_slice(&64361_u16.to_le_bytes());
+        apk[compressed_size..compressed_size + 4].fill(0);
+    }
+    let package = |bytes: &[u8]| run(bytes).0.get("android.package").cloned();
+    assert_eq!(
+        package(&apk).as_ref().and_then(|v| v.as_str()),
+        Some("com.evil.app")
+    );
+    apk[central + 16] ^= 1;
+    assert_eq!(package(&apk), None);
 }

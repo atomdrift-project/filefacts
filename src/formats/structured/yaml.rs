@@ -61,7 +61,7 @@ enum Yaml {
 /// The input is untrusted. serde-saphyr's budget check bounds depth and the
 /// counts of events, nodes, anchors and aliases before anything is built,
 /// and errors name a line and column without quoting the input.
-pub(in crate::formats) fn parse_yaml(bytes: &[u8]) -> Result<JsonValue, YamlError> {
+pub(crate) fn parse_yaml(bytes: &[u8]) -> Result<JsonValue, YamlError> {
     let text = std::str::from_utf8(bytes).map_err(YamlError::NotUtf8)?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let report = check_yaml_budget(text, yaml_budget(text.len()), EnforcingPolicy::AllContent)
@@ -106,7 +106,7 @@ fn yaml_budget(input_len: usize) -> Budget {
 
 /// Why [`parse_yaml`] rejected a document.
 #[derive(Debug)]
-pub(in crate::formats) enum YamlError {
+pub(crate) enum YamlError {
     /// The input is not UTF-8.
     NotUtf8(std::str::Utf8Error),
     /// The scanner, or the budget check running it, rejected the input.

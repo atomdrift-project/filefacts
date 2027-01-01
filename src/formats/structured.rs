@@ -21,7 +21,7 @@ mod yaml;
 
 #[cfg(test)]
 use plist::base64_encode;
-pub(super) use yaml::parse_yaml;
+pub(crate) use yaml::parse_yaml;
 
 /// Generic JSON payloads are common, sometimes huge, and not always worth
 /// deserializing. Named manifests are capped by [`parse_manifest_json`]

@@ -460,7 +460,10 @@ impl<'a> ParsedFile<'a> {
 
     /// Declared script bodies in a supported container format. Bodies borrow
     /// the parsed values; no script is executed and no reference is fetched.
-    /// Unknown interpreters remain explicit rather than being guessed from text.
+    /// Unknown interpreters remain explicit rather than being guessed from text,
+    /// except in YAML outside the CI formats, where a block of several lines is
+    /// yielded only when its `#!` line, its schema or its content names a
+    /// language.
     /// An HTML or SVG page yields each executable inline script as an
     /// [`Origin::Script`] unit, found on first iteration.
     pub fn embedded_sources(&self) -> impl Iterator<Item = EmbeddedSource<'_>> {
@@ -468,7 +471,7 @@ impl<'a> ParsedFile<'a> {
         // and only that format pays for the extraction.
         let file_type = self.fileid.file_type();
         let actions = (file_type == FileType::GithubActions).then(|| self.values());
-        let yaml = (file_type == FileType::Yaml).then(|| self.values());
+        let yaml = (file_type == FileType::Yaml).then(|| (self.values(), self.bytes));
         let xml = (file_type == FileType::Xml).then(|| self.values());
         let rpm = (file_type == FileType::Rpm).then(|| self.values());
         let rpyc = (file_type == FileType::Rpyc).then(|| self.values());
@@ -483,7 +486,7 @@ impl<'a> ParsedFile<'a> {
         )
         .then_some((self.bytes, file_type));
         embedded_sources::github_actions(actions)
-            .chain(embedded_sources::ci_yaml(yaml, self.basename.as_deref()))
+            .chain(embedded_sources::yaml(yaml, self.basename.as_deref()))
             .chain(embedded_sources::msbuild_xml(xml))
             .chain(embedded_sources::rpm(rpm))
             .chain(embedded_sources::rpyc(rpyc))

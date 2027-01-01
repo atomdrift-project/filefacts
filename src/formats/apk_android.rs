@@ -15,7 +15,7 @@
 //! not read here; an APK signed only with those reports no signer rather than a
 //! wrong one.
 
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 
 use serde_json::{Value as JsonValue, json};
 
@@ -28,7 +28,7 @@ use crate::value_key;
 
 /// Manifest bytes to read. Real manifests are tens of KB; this bounds a
 /// decompression bomb disguised as one.
-const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) fn extract_from_archive<R: Read + Seek + Clone + Sync>(
     zip: &mut ::zip::ZipArchive<R>,
@@ -42,7 +42,33 @@ pub(super) fn extract_from_archive<R: Read + Seek + Clone + Sync>(
     limits.emit(values, value_key!("android.limits"));
 }
 
-fn manifest<R: Read + Seek>(
+/// The manifest of an APK that files it under a compression method that does
+/// not exist. Android reads a method it does not know as stored, so the app
+/// installs; the compressed size beside it is false too, often zero. The
+/// declared size and CRC must both agree with the bytes.
+fn manifest_under_false_method<R: Read + Seek + Clone>(
+    zip: &mut ::zip::ZipArchive<R>,
+) -> Option<Vec<u8>> {
+    let index = zip.index_for_name("AndroidManifest.xml")?;
+    let member = zip.by_index_raw(index).ok()?;
+    #[allow(deprecated)] // The crate has no other name for an unknown method.
+    let false_method = matches!(
+        member.compression(),
+        ::zip::CompressionMethod::Unsupported(_)
+    );
+    let (start, size, crc) = (member.data_start()?, member.size(), member.crc32());
+    drop(member);
+    if !false_method || size > MAX_MANIFEST_BYTES as u64 {
+        return None;
+    }
+    let mut reader = zip.clone().into_inner();
+    reader.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    reader.take(size).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 == size && crc32fast::hash(&bytes) == crc).then_some(bytes)
+}
+
+fn manifest<R: Read + Seek + Clone>(
     zip: &mut ::zip::ZipArchive<R>,
     values: &mut Values,
     metrics: &mut Metrics,
@@ -51,16 +77,22 @@ fn manifest<R: Read + Seek>(
 ) {
     // An APK without a manifest has nothing to report; one whose manifest
     // will not decompress is a failure worth stating.
-    // An oversized manifest is refused, not read as its first 8 MiB: a
-    // cut-off binary XML only parses into a wrong partial manifest.
+    // An oversized manifest is never read as its first 8 MiB: a cut-off
+    // binary XML only parses into a wrong partial manifest. It stays a limit,
+    // and is read without the padding chunks Android skips.
     let Some(bytes) = read_manifest_member(
         zip,
         "AndroidManifest.xml",
-        MAX_MANIFEST_BYTES,
+        MAX_MANIFEST_BYTES as u64,
         limits,
         "manifest",
         errors,
-    ) else {
+    )
+    .or_else(|| {
+        let member = zip.by_name("AndroidManifest.xml").ok()?;
+        super::axml::read_without_padding(member, MAX_MANIFEST_BYTES)
+    })
+    .or_else(|| manifest_under_false_method(zip)) else {
         return;
     };
     let elements = super::axml::parse(&bytes);

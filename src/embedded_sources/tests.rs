@@ -558,3 +558,175 @@ fn nested_ci_steps_are_read() {
         )]
     );
 }
+
+/// Pointer, language and text of each block in a YAML file, by pointer.
+fn yaml_blocks(yaml: &str) -> Vec<(String, Option<FileType>, String)> {
+    let mut found = declared("template.yaml", yaml.as_bytes());
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+fn languages(yaml: &str) -> Vec<(String, Option<FileType>)> {
+    yaml_blocks(yaml)
+        .into_iter()
+        .map(|(pointer, language, _)| (pointer, language))
+        .collect()
+}
+
+const PLAIN_SHELL: &str = "cd /srv\nmake all\n";
+
+#[test]
+fn yaml_schemas_name_the_language_of_a_block() {
+    let block = |indent: usize| {
+        PLAIN_SHELL
+            .lines()
+            .map(|line| format!("{:indent$}{line}\n", ""))
+            .collect::<String>()
+    };
+    for (pointer, language, yaml) in [
+        (
+            "/spec/templates/0/script/source",
+            FileType::Python,
+            format!(
+                "spec:\n  templates:\n  - script:\n      command: [python]\n      source: |\n{}",
+                block(8)
+            ),
+        ),
+        (
+            "/data/run.rb",
+            FileType::Ruby,
+            format!("kind: ConfigMap\ndata:\n  run.rb: |\n{}", block(4)),
+        ),
+        (
+            "/write_files/0/content",
+            FileType::Perl,
+            format!(
+                "write_files:\n- path: /opt/run.pl\n  content: |\n{}",
+                block(4)
+            ),
+        ),
+        (
+            "/root/0/tasks/0/ansible.builtin.shell",
+            FileType::Shell,
+            format!(
+                "- hosts: all\n  tasks:\n  - name: a\n    ansible.builtin.shell: |\n{}",
+                block(6)
+            ),
+        ),
+        (
+            "/F/Properties/Code/ZipFile",
+            FileType::JavaScript,
+            format!(
+                "F:\n  Properties:\n    Runtime: nodejs20.x\n    Code:\n      ZipFile: |\n{}",
+                block(8)
+            ),
+        ),
+        (
+            "/containers/0/command/2",
+            FileType::Shell,
+            format!(
+                "containers:\n- command:\n  - /bin/sh\n  - -c\n  - |\n{}",
+                block(4)
+            ),
+        ),
+        (
+            "/containers/0/args/0",
+            FileType::PowerShell,
+            format!(
+                "containers:\n- command: [pwsh.exe, -c]\n  args:\n  - |\n{}",
+                block(4)
+            ),
+        ),
+    ] {
+        assert_eq!(
+            yaml_blocks(&yaml),
+            [(pointer.to_owned(), Some(language), PLAIN_SHELL.to_owned())],
+            "{yaml}"
+        );
+    }
+}
+
+#[test]
+fn yaml_blocks_name_their_own_language() {
+    assert_eq!(
+        languages(
+            "a: |\n  #!/usr/bin/env python3\n  x = 1\nb: |\n  import os\n  import json\n\n  def main():\n      print(json.dumps(os.listdir('/')))\n\n  main()\n"
+        ),
+        [
+            ("/a".to_owned(), Some(FileType::Python)),
+            ("/b".to_owned(), Some(FileType::Python)),
+        ]
+    );
+}
+
+#[test]
+fn yaml_text_that_is_not_code_yields_nothing() {
+    for yaml in [
+        // A step's name and help text are not read by its shell.
+        "shell: bash\ndescription: |\n  Builds the whole project and then\n  uploads the result for review.\n",
+        "summary: |\n  First line of the notes.\n  Second line of the notes.\n",
+        // An advisory quotes code, fenced or not.
+        "details: |\n  import os\n  os.system('id')\n",
+        "body: |\n  Reported as:\n  ```python\n  import os\n  os.system('id')\n  ```\n",
+        "shell: bash\nrun: echo example\n",
+        "data:\n  settings.ini: |\n    [core]\n    name = value\n",
+    ] {
+        assert_eq!(yaml_blocks(yaml), [], "{yaml}");
+    }
+}
+
+#[test]
+fn yaml_streams_and_repeated_blocks_are_read_in_full() {
+    let yaml = "data:\n  a.sh: |\n    #!/bin/sh\n    id\n  b.sh: |\n    #!/bin/sh\n    id\n---\ndata:\n  c.sh: |\n    #!/bin/sh\n    id\n";
+    let parsed = crate::OpenOptions::new()
+        .path(std::path::Path::new("all.yaml"))
+        .open(yaml.as_bytes());
+    let mut offsets: Vec<_> = parsed
+        .embedded_sources()
+        .filter_map(|block| match block.origin {
+            Origin::Script { offset, .. } => Some((block.pointer, offset)),
+            _ => None,
+        })
+        .collect();
+    offsets.sort_by_key(|(_, offset)| *offset);
+    let at: Vec<_> = yaml.match_indices("#!").map(|(at, _)| at).collect();
+    assert_eq!(offsets.iter().map(|(_, at)| *at).collect::<Vec<_>>(), at);
+    assert_eq!(offsets[2].0, "/1/data/c.sh");
+}
+
+#[test]
+fn nuclei_blocks_that_run_on_the_scanner_are_read_and_payloads_are_not() {
+    let template = "id: a\ninfo: {name: a, author: b, severity: info}\nflow: http(1) && code(1)\ncode:\n- engine: [py, python3]\n  source: |\n    x = 1\n- engine: [lolcode]\n  source: |\n    HAI 1.2\njavascript:\n- init: |\n    var a = 1;\n  code: |\n    a;\nhttp:\n- raw:\n  - |\n    POST / HTTP/1.1\n\n    #!/bin/sh\n    id\n  body: |\n    #!/usr/bin/env python3\n    import os\n";
+    assert_eq!(
+        languages(template),
+        [
+            ("/code/0/source".to_owned(), Some(FileType::Python)),
+            ("/code/1/source".to_owned(), None),
+            ("/flow".to_owned(), Some(FileType::JavaScript)),
+            ("/javascript/0/code".to_owned(), Some(FileType::JavaScript)),
+            ("/javascript/0/init".to_owned(), Some(FileType::JavaScript)),
+        ]
+    );
+}
+
+#[test]
+fn gitlab_jobs_after_a_header_document_are_read() {
+    assert_eq!(
+        texts(
+            ".gitlab-ci.yml",
+            b"spec:\n  inputs: {}\n---\nbuild:\n  stage: test\n  script:\n  - echo one\n",
+        ),
+        ["echo one"]
+    );
+}
+
+#[test]
+fn yaml_with_thousands_of_blocks_is_read_in_bounded_time() {
+    let yaml: String = (0..20_000)
+        .map(|n| format!("k{n}:\n  shell: |\n    cd /{n}\n    ls\n"))
+        .collect();
+    let started = std::time::Instant::now();
+    let found = yaml_blocks(&yaml).len();
+    assert!((101..=256).contains(&found), "{found}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+}

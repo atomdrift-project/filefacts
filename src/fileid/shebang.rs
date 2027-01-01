@@ -7,7 +7,7 @@ use super::{DetectionSource, FileType};
 /// Reads the line the way the kernel does: the first word is the interpreter
 /// path, and only its basename matters. A launcher (`env`, `busybox`) defers
 /// to the first word after its own options.
-pub(super) fn detect_shebang(data: &[u8]) -> Option<(FileType, DetectionSource)> {
+pub(crate) fn detect_shebang(data: &[u8]) -> Option<(FileType, DetectionSource)> {
     // The kernel reads a shebang line through BINPRM_BUF_SIZE (256 bytes).
     let buf = data.get(..256).unwrap_or(data);
     let line = buf.split(|&b| b == b'\n').next().unwrap_or(buf);

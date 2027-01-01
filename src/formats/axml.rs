@@ -11,6 +11,8 @@
 //! defeat parsers is a fact worth reporting, not a reason to return nothing,
 //! so a bad chunk stops the walk and keeps what came before it.
 
+use std::io::{self, Read};
+
 use crate::bytes::{u16_le, u32_le};
 use crate::value_key;
 
@@ -216,6 +218,46 @@ pub(super) fn parse(bytes: &[u8]) -> Vec<Element> {
         off += size;
     }
     elements
+}
+
+/// Bytes read from an oversized document while looking for its real chunks.
+const MAX_SKIPPED_BYTES: u64 = 256 << 20;
+
+/// Copy a document without the chunks [`parse`] ignores, or `None` when what
+/// is left still passes `cap` or holds no element.
+///
+/// Android skips a chunk of unknown type by its declared size, so a few
+/// kilobytes of deflated padding inside one make a working manifest too large
+/// to hold. Skipping it the same way leaves the manifest Android reads.
+pub(super) fn read_without_padding(reader: impl Read, cap: usize) -> Option<Vec<u8>> {
+    let mut reader = reader.take(MAX_SKIPPED_BYTES);
+    let mut out = vec![0u8; 8];
+    reader.read_exact(&mut out).ok()?;
+    let mut has_element = false;
+    let mut header = [0u8; 8];
+    while reader.read_exact(&mut header).is_ok() {
+        let kind = u16_le(&header, 0)?;
+        // A size short of its own header ends the walk, as in `parse`.
+        let Some(body) = u32_le(&header, 4)?.checked_sub(8) else {
+            break;
+        };
+        let mut chunk = reader.by_ref().take(u64::from(body));
+        if matches!(kind, TYPE_STRING_POOL | TYPE_START_ELEMENT) {
+            let end = out.len() + header.len() + body as usize;
+            if end > cap {
+                return None;
+            }
+            out.extend_from_slice(&header);
+            chunk.read_to_end(&mut out).ok()?;
+            if out.len() != end {
+                return None;
+            }
+            has_element |= kind == TYPE_START_ELEMENT;
+        } else if io::copy(&mut chunk, &mut io::sink()).ok()? != u64::from(body) {
+            break;
+        }
+    }
+    has_element.then_some(out)
 }
 
 /// Publish decoded string-valued Android XML attributes. The ordinary byte

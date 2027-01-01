@@ -75,6 +75,7 @@ pub use container::{ArchiveFormat, Compression, Container, container_of};
 pub use file_type::{FileType, Group};
 pub(crate) use magic::{looks_like_obfuscated_rtf, npy_pickle_offset};
 pub use resolve::{declared_file_type, file_type, file_type_with};
+pub(crate) use shebang::detect_shebang;
 pub(crate) use torch::legacy_header as torch_protocol2_legacy_header;
 pub use xor_recover::{PayloadTransform, XorPayload, detect_encoded_payload};
 
