@@ -676,6 +676,16 @@ fn yaml_text_that_is_not_code_yields_nothing() {
 }
 
 #[test]
+fn an_atomic_test_catalog_is_not_code_unless_another_schema_shares_the_file() {
+    let catalog = "attack_technique: T1562\ndisplay_name: Impair\natomic_tests:\n- name: a\n  executor:\n    name: sh\n    command: |\n      id\n      whoami\n";
+    assert_eq!(yaml_blocks(catalog), []);
+    let mixed = format!("{catalog}runcmd:\n- |\n  #!/bin/sh\n  id\n");
+    let blocks = yaml_blocks(&mixed);
+    assert_eq!(blocks.len(), 1, "{mixed}");
+    assert_eq!(blocks[0].0, "/runcmd/0");
+}
+
+#[test]
 fn yaml_streams_and_repeated_blocks_are_read_in_full() {
     let yaml = "data:\n  a.sh: |\n    #!/bin/sh\n    id\n  b.sh: |\n    #!/bin/sh\n    id\n---\ndata:\n  c.sh: |\n    #!/bin/sh\n    id\n";
     let parsed = crate::OpenOptions::new()

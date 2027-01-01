@@ -10,6 +10,9 @@
 //! tells the blocks the scanner runs on its own host from the payloads it
 //! sends to a target, which are text in some language too.
 //!
+//! An Atomic Red Team definition lists commands that nothing in it runs, and
+//! yields none.
+//!
 //! Each block is a layer of its document ([`Origin::Script`]), so rules can
 //! join what the code does with what the document says about it.
 
@@ -61,9 +64,10 @@ pub(super) fn blocks<'a>(root: &'a Value, host: &[u8]) -> Vec<EmbeddedSource<'a>
         taken: HashSet::new(),
         out: Vec::new(),
     };
-    match root.as_object().filter(|map| is_nuclei_template(map)) {
-        Some(template) => found.nuclei(template),
-        None => found.walk(root),
+    match root.as_object() {
+        Some(map) if is_atomic_test_catalog(map) => {}
+        Some(map) if is_nuclei_template(map) => found.nuclei(map),
+        _ => found.walk(root),
     }
     found.out
 }
@@ -94,6 +98,16 @@ fn is_nuclei_template(root: &Map<String, Value>) -> bool {
                 .iter()
                 .all(|key| info.get(key).is_some())
         })
+}
+
+/// An Atomic Red Team definition: a catalog of attack commands for a test
+/// runner to pick from, not a program. Any other key at the root may belong to
+/// a schema that does run its blocks, so it rules this out.
+fn is_atomic_test_catalog(root: &Map<String, Value>) -> bool {
+    root.contains_key("atomic_tests")
+        && root
+            .keys()
+            .all(|key| ["attack_technique", "display_name", "atomic_tests"].contains(&key.as_str()))
 }
 
 struct Blocks<'a, 'h> {
