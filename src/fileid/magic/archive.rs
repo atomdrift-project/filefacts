@@ -11,6 +11,7 @@ use crate::fileid::{
     package_layout::{self, TarProbe},
     zip_probe,
 };
+use crate::tar_repair;
 
 /// How far detection will inflate a gzip tar while reading its member names.
 /// npm packages, sdists and crates name themselves anywhere under their one
@@ -19,8 +20,8 @@ use crate::fileid::{
 /// bomb.
 pub(super) const TAR_PEEK_LIMIT: u64 = 64 << 20;
 
-/// How far detection will inflate a zstd tar. Its packages (FreeBSD, Arch,
-/// Void) name themselves in their leading members.
+/// How far detection will inflate a zstd or xz tar. Their packages (FreeBSD,
+/// Arch, Void) name themselves in their leading members.
 pub(super) const TAR_HEAD_LIMIT: u64 = 1 << 20;
 
 /// What a container's decoded bytes turned out to be.
@@ -51,7 +52,7 @@ pub(super) fn tar_layout(mut reader: impl Read, deep: bool) -> Inside {
             Err(_) => return Inside::Unreadable,
         }
     }
-    let mut archive = tar::Archive::new(std::io::Cursor::new(block).chain(reader));
+    let mut archive = tar_repair::archive(std::io::Cursor::new(block).chain(reader));
     let Ok(mut entries) = archive.entries() else {
         return Inside::NotTar;
     };

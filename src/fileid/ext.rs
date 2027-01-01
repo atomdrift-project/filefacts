@@ -193,9 +193,9 @@ fn extension_claim(path: &Path, path_str: &str) -> Option<Claim> {
 const ARCHIVE_SUFFIXES: &[(&[u8], FileType)] = &[
     // Gentoo GLEP 78 binary package — must precede the `.tar` fallback.
     (b".gpkg.tar", FileType::GentooBinpkg),
-    // Arch packages: the `.pkg.tar.*` family is Arch-specific. The zstd/gzip
-    // bodies are confirmed by the `.PKGINFO` content scan; the xz body and the
-    // uncompressed `.pkg.tar` can't be read, so the extension is authoritative.
+    // Arch packages: the `.pkg.tar.*` family is Arch-specific. The
+    // compressed bodies are confirmed by the `.PKGINFO` content scan; where one
+    // cannot be read, the extension is authoritative.
     (b".pkg.tar.zst", FileType::PkgArch),
     (b".pkg.tar.xz", FileType::PkgArch),
     (b".pkg.tar.gz", FileType::PkgArch),

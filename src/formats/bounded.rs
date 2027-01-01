@@ -13,6 +13,7 @@ use flate2::read::GzDecoder;
 use serde_json::{Value as JsonValue, json};
 
 use crate::output::{Errors, Stage, ValueKey, Values};
+use crate::tar_repair;
 
 /// Members an archive walk lists before it stops. Each listed member costs
 /// a JSON object and an `ArchiveMember`, and a container's member count is
@@ -76,7 +77,7 @@ pub(super) fn zstd_decoder<R: io::BufRead>(
 /// An xz decoder over `input` that refuses streams whose dictionary exceeds
 /// [`MAX_DICTIONARY_LOG`]. Concatenated streams are read as one, as `xz`
 /// itself does.
-pub(super) fn xz_decoder<R: Read>(input: R) -> XzDecoder<R> {
+pub(crate) fn xz_decoder<R: Read>(input: R) -> XzDecoder<R> {
     XzDecoder(
         xz2::stream::Stream::new_stream_decoder(XZ_MEMORY, xz2::stream::CONCATENATED)
             .map(|stream| xz2::bufread::XzDecoder::new_stream(io::BufReader::new(input), stream))
@@ -86,7 +87,7 @@ pub(super) fn xz_decoder<R: Read>(input: R) -> XzDecoder<R> {
 
 /// What [`xz_decoder`] returns: liblzma's decoder, or the reason it could
 /// not be set up, which the first read reports. Callers read either way.
-pub(super) struct XzDecoder<R: Read>(
+pub(crate) struct XzDecoder<R: Read>(
     Result<xz2::bufread::XzDecoder<io::BufReader<R>>, Option<io::Error>>,
 );
 
@@ -334,7 +335,7 @@ fn find_targz_members_within<const N: usize>(
     max_member: u64,
     max_inflate: u64,
 ) -> Result<TarGzMembers<N>, TarGzError> {
-    let mut archive = tar::Archive::new(GzDecoder::new(bytes).take(max_inflate));
+    let mut archive = tar_repair::archive(GzDecoder::new(bytes).take(max_inflate));
     let entries = archive.entries().map_err(TarGzError::Walk)?;
     let mut found: [Option<(String, MemberPrefix)>; N] = std::array::from_fn(|_| None);
     let mut failure = None;
@@ -385,7 +386,7 @@ fn find_targz_members_within<const N: usize>(
     // The budget is spent when the `Take` has nothing left: whatever the
     // tar reader made of the cut-off stream, the search ran out, not the
     // tarball.
-    if archive.into_inner().limit() == 0 {
+    if archive.into_inner().into_inner().limit() == 0 {
         return Ok(TarGzMembers::InflateCapped);
     }
     match failure {

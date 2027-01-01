@@ -19,6 +19,7 @@ use flate2::read::GzDecoder;
 
 use crate::fileid::FileType;
 use crate::output::Values;
+use crate::tar_repair;
 use crate::value_key;
 
 /// WordPress reads plugin/theme headers from the first 8 KiB of a file; so
@@ -211,7 +212,7 @@ pub(super) fn extract(
         // inflation cap; its own length is the bound.
         FileType::TarGz => {
             probe_tar(
-                tar::Archive::new(GzDecoder::new(bytes).take(MAX_INFLATE)),
+                tar_repair::archive(GzDecoder::new(bytes).take(MAX_INFLATE)),
                 values,
             );
         }
@@ -221,7 +222,7 @@ pub(super) fn extract(
                 Ok(d)
             });
             match decoder {
-                Ok(decoder) => probe_tar(tar::Archive::new(decoder.take(MAX_INFLATE)), values),
+                Ok(decoder) => probe_tar(tar_repair::archive(decoder.take(MAX_INFLATE)), values),
                 Err(error) => tracing::debug!(
                     target: "filefacts::source_meta",
                     format = "tar.zst",
@@ -238,9 +239,9 @@ pub(super) fn extract(
                 Some(shared) => Box::new(shared.reader(alone)),
                 None => alone(),
             };
-            probe_tar(tar::Archive::new(stream.take(MAX_INFLATE)), values);
+            probe_tar(tar_repair::archive(stream.take(MAX_INFLATE)), values);
         }
-        FileType::Tar => probe_tar(tar::Archive::new(bytes), values),
+        FileType::Tar => probe_tar(tar_repair::archive(bytes), values),
         FileType::Php => {
             let head = bytes.get(..HEADER_SCAN).unwrap_or(bytes);
             wordpress_header(&String::from_utf8_lossy(head), values);

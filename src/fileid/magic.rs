@@ -24,6 +24,7 @@ use super::{
     torch,
 };
 use crate::bytes;
+use crate::formats::bounded::xz_decoder;
 
 mod archive;
 mod certificate;
@@ -1027,10 +1028,11 @@ fn first_byte_signature(p: &Probe<'_, '_>) -> Option<Found> {
             }
         }
         0xFD => {
-            // XZ: FD 37 7A 58 5A 00. No xz decoder is linked, so only the name
-            // can say whether a tar is inside.
+            // XZ: FD 37 7A 58 5A 00. Read like gzip: NetBSD's packages are xz
+            // tars named `.tgz`.
             if data.starts_with(b"\xfd7zXZ\0") {
-                let ft = classify_tar(p.sniff, Compression::Xz, Inside::Unreadable);
+                let inside = tar_layout(xz_decoder(data).take(TAR_HEAD_LIMIT), false);
+                let ft = classify_tar(p.sniff, Compression::Xz, inside);
                 Some((ft.unwrap_or(FileType::Xz), DetectionSource::Magic))
             } else {
                 None

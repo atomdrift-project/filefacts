@@ -1,7 +1,7 @@
 use super::archive::ZipNames;
 use super::markup::{attribute_value, decode_char_refs};
 use super::*;
-use crate::fileid::testutil::{gzip, tar, zstd};
+use crate::fileid::testutil::{gzip, tar, xz, zstd};
 
 fn gzip_tar(members: &[(&str, &[u8])]) -> Vec<u8> {
     gzip(&tar(members))
@@ -1292,6 +1292,38 @@ fn tar_packages_by_layout_whatever_the_name() {
     // A layout that needs a different codec is only the generic tar.
     let zstd_npm = zstd_tar(&[("package/package.json", b"{}")]);
     assert_eq!(content_type("blob", &zstd_npm), Some(FileType::TarZst));
+}
+
+#[test]
+fn xz_tar_is_read_whatever_the_name() {
+    let plain = xz(&tar(&[("+CONTENTS", b"@name foo-1.0"), ("bin/foo", b"x")]));
+    for name in ["foo-1.0.tgz", "blob", "foo.xz", "foo.tar.xz"] {
+        assert_eq!(content_type(name, &plain), Some(FileType::TarXz), "{name}");
+    }
+    let arch = xz(&tar(&[(".BUILDINFO", b""), (".PKGINFO", b"")]));
+    assert_eq!(content_type("blob", &arch), Some(FileType::PkgArch));
+    // One compressed file is no tar, whatever it is called.
+    let single = xz(b"#!/bin/sh\necho hi\n");
+    assert_eq!(content_type("blob", &single), Some(FileType::Xz));
+    assert_eq!(content_type("foo.tar.xz", &single), Some(FileType::Xz));
+    // An unreadable stream leaves the name to say.
+    let cut = plain.get(..20).unwrap();
+    assert_eq!(content_type("foo.tar.xz", cut), Some(FileType::TarXz));
+    assert_eq!(content_type("blob", cut), Some(FileType::Xz));
+}
+
+#[test]
+fn npm_directory_with_a_blank_size_is_still_npm() {
+    // Old npm clients wrote the root directory's size as NULs.
+    let mut dir = ::tar::Header::new_ustar();
+    dir.set_path("package").unwrap();
+    dir.set_entry_type(::tar::EntryType::Directory);
+    dir.as_old_mut().size = [0; 12];
+    dir.set_cksum();
+    let mut bytes = dir.as_bytes().to_vec();
+    let manifest = br#"{"name": "foo", "version": "0.0.0-stage"}"#;
+    bytes.extend(tar(&[("package/package.json", manifest)]));
+    assert_eq!(content_type("blob", &gzip(&bytes)), Some(FileType::Npm));
 }
 
 #[test]

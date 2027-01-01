@@ -856,6 +856,64 @@ fn looks_like_shell_fragment_eval(head: &[u8]) -> bool {
     })
 }
 
+/// Whether every non-blank line is a Common or Combined Log Format record:
+/// `host ident user [02/Jan/2006:15:04:05 -0700] "request" status ...`.
+///
+/// A server under attack logs the attacker's commands inside the request, so
+/// the log scores as shell. Every line has to match, not just a leading run:
+/// records pasted above a script must not turn the script into a log.
+fn looks_like_access_log(data: &[u8]) -> bool {
+    let mut records = 0_usize;
+    data.split(|&b| b == b'\n')
+        .map(<[u8]>::trim_ascii)
+        .filter(|line| !line.is_empty())
+        .all(|line| {
+            records += 1;
+            is_access_log_record(line)
+        })
+        && records >= 2
+}
+
+fn is_access_log_record(line: &[u8]) -> bool {
+    let Some(open) = memchr::memmem::find(line, b" [") else {
+        return false;
+    };
+    let (Some(head), Some(stamp)) = (line.get(..open), line.get(open + 2..)) else {
+        return false;
+    };
+    // host, ident and user: three words free of shell syntax.
+    let mut words = 0;
+    for word in head.split(|&b| b == b' ') {
+        if word.is_empty()
+            || !word
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || b".:-_@%".contains(b))
+        {
+            return false;
+        }
+        words += 1;
+    }
+    // `d` is a digit, `a` a letter, `s` a sign; anything else is literal.
+    let shape = b"dd/aaa/dddd:dd:dd:dd sdddd] \"";
+    if words != 3
+        || stamp.len() < shape.len()
+        || !shape.iter().zip(stamp).all(|(&want, &got)| match want {
+            b'd' => got.is_ascii_digit(),
+            b'a' => got.is_ascii_alphabetic(),
+            b's' => matches!(got, b'+' | b'-'),
+            _ => got == want,
+        })
+    {
+        return false;
+    }
+    // The request closes with its quote, followed by a three-digit status.
+    stamp.get(shape.len()..).is_some_and(|request| {
+        request
+            .windows(6)
+            .any(|w| matches!(w, [b'"', b' ', x, y, z, b' '] if [x, y, z].iter().all(|b| b.is_ascii_digit())))
+    })
+}
+
 /// The language the content scorer finds in [`Sniff::text`]: the bytes, or
 /// their UTF-16 decode, since Windows scripts are routinely saved as UTF-16
 /// and every scorer here reads bytes.
@@ -880,6 +938,9 @@ pub(super) fn scored_type(sniff: &Sniff<'_>) -> Option<FileType> {
     // is never one of the scored languages.
     if looks_like_structured_data(data) {
         return None;
+    }
+    if looks_like_access_log(data) {
+        return Some(FileType::Text);
     }
 
     // Take the scan window from the first byte that carries content. Padding

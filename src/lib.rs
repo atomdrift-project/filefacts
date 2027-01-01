@@ -141,6 +141,7 @@ mod panic_guard;
 mod patched_files;
 mod registry;
 mod scan;
+mod tar_repair;
 mod time;
 
 // The string-extraction and parsing engines whose types appear in this

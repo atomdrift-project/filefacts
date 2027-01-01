@@ -27,6 +27,7 @@ use crate::error::Error;
 use crate::fileid::FileType;
 use crate::metric;
 use crate::output::{ArchiveMember, ArchiveOffsets, ArchiveOwnership, EntryType, Metrics, Values};
+use crate::tar_repair;
 use crate::value_key;
 
 /// The shared aggregates a tar reports. Only regular entries are files, and
@@ -72,7 +73,7 @@ pub(super) fn extract(
     if compression == Compression::None {
         let mut limits = Limits::default();
         let result = walk_entries(
-            &mut tar::Archive::new(bytes),
+            &mut tar_repair::archive(bytes),
             file_type,
             values,
             metrics,
@@ -105,7 +106,7 @@ pub(super) fn extract(
         },
         _ => return Ok(()),
     };
-    let mut archive = tar::Archive::new(decoder.take(MAX_TARGZ_SEARCH));
+    let mut archive = tar_repair::archive(decoder.take(MAX_TARGZ_SEARCH));
     let mut limits = Limits::default();
     let result = walk_entries(
         &mut archive,
@@ -117,7 +118,7 @@ pub(super) fn extract(
     );
     // The `Take` running dry means the walk stopped at the inflate budget,
     // not at the tar's end: the listing is a prefix.
-    if archive.into_inner().limit() == 0 {
+    if archive.into_inner().into_inner().limit() == 0 {
         limits.push(
             "inflate-cap",
             format!("walked the first {MAX_TARGZ_SEARCH} inflated bytes"),

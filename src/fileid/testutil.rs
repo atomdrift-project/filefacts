@@ -25,6 +25,13 @@ pub(super) fn gzip(data: &[u8]) -> Vec<u8> {
     encoder.finish().expect("gzip finishes")
 }
 
+/// `data` xz-compressed.
+pub(super) fn xz(data: &[u8]) -> Vec<u8> {
+    let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 1);
+    encoder.write_all(data).expect("xz writes");
+    encoder.finish().expect("xz finishes")
+}
+
 /// `data` zstd-compressed.
 pub(super) fn zstd(data: &[u8]) -> Vec<u8> {
     zstd::encode_all(data, 3).expect("zstd encodes")
