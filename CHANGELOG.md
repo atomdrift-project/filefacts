@@ -3,19 +3,31 @@
 All notable changes to filefacts. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 The output schema is versioned separately by `filefacts::SCHEMA_VERSION`; a bump is noted with its new value.
 
-## Unreleased
+## 3.7.0 (2027-01-01)
 
 ### Features
 
-- Go 1.18 and later binaries now report the calls that pass text, such as `os/exec.Command("sh", "-c", …)`, in ELF, PE and Mach-O files, garbled ones included.
+- `patched_files` splits a unified diff into the files it changes, and rebuilds them whole when given the originals.
+- Windows Installer files now expose their tables, columns and rows under `msi.database`, vendor-specific tables included.
+- Go 1.18 and later binaries now report the text passed to calls like `exec.Command`, even when garbled.
+- Programs with their headers cut off are now recognized as shellcode, by the way their calls share targets.
+- Initializers in `elf.init_array` now list the functions they call and the constant text they pass.
+- Gems that two registries both claim to supply are now reported under `bundler_lock.direct_registry_conflicts`.
 
 ### Fixes
 
+- PowerShell is now identified by its statements under any filename, or none, including one-liners like `irm URL | iex`.
+- Static musl binaries no longer hide system calls made through `syscall()` or prctl, arguments included.
 - Calls in x86-64 PE files now report their arguments at the positions Windows passes them in.
-- AArch64 binaries: constants such as 1, 2, 6 and 8 are no longer missing from call and system call arguments.
-- PowerShell is identified by its statements under any file name, or none: one-liners such as `irm URL | iex` and obfuscated scripts under `.ps`, `.txt`, `.xml`, `.php` or another language's extension.
-- Static musl binaries: calls through `syscall()` and `prctl()` now resolve to the system call and its arguments.
-- ELF system call facts report file offsets, as documented, instead of virtual addresses.
+- Small AArch64 constants such as 1, 2, 6 and 8 no longer vanish from call and system call arguments.
+- ELF system call facts now report file offsets, as documented, instead of virtual addresses.
+- JavaScript data flow is now traced through immediately invoked functions, and functions assigned to a `const`.
+
+### Optimizations
+
+- Go ELF functions now come from the binary's own table, instead of being rediscovered one instruction at a time.
+- Source its grammar cannot read is now abandoned early; one mislabelled assembler listing used to waste 18 seconds.
+- xz is now decoded by liblzma 5.8, and `ParsedFile::inflating` lets a caller share one decompression.
 
 ## 3.6.0 (2026-12-22)
 
