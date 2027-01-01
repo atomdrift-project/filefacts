@@ -102,12 +102,11 @@ fn is_nuclei_template(root: &Map<String, Value>) -> bool {
 
 /// An Atomic Red Team definition: a catalog of attack commands for a test
 /// runner to pick from, not a program. Any other key at the root may belong to
-/// a schema that does run its blocks, so it rules this out.
+/// a schema that does run its blocks, so it rules this out. `file` is the
+/// record of the file's name, which no document can write.
 fn is_atomic_test_catalog(root: &Map<String, Value>) -> bool {
-    root.contains_key("atomic_tests")
-        && root
-            .keys()
-            .all(|key| ["attack_technique", "display_name", "atomic_tests"].contains(&key.as_str()))
+    const KEYS: [&str; 4] = ["atomic_tests", "attack_technique", "display_name", "file"];
+    root.contains_key("atomic_tests") && root.keys().all(|key| KEYS.contains(&key.as_str()))
 }
 
 struct Blocks<'a, 'h> {
