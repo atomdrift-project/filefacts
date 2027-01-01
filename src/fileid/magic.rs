@@ -24,7 +24,7 @@ use super::{
     torch,
 };
 use crate::bytes;
-use crate::formats::bounded::xz_decoder;
+use crate::formats::bounded::{lzma_decoder, xz_decoder};
 
 mod archive;
 mod certificate;
@@ -1056,9 +1056,14 @@ fn first_byte_signature(p: &Probe<'_, '_>) -> Option<Found> {
             {
                 // Bzip2: `BZh`, the block-size digit, then the first block's
                 // magic (BCD pi) or, for an empty stream, the end-of-stream
-                // magic (BCD sqrt(pi)). No bzip2 decoder is linked, so only the
-                // name can say whether a tar is inside.
-                let ft = classify_tar(p.sniff, Compression::Bzip2, Inside::Unreadable);
+                // magic (BCD sqrt(pi)). Only the first stream is read: each
+                // costs its decoder up to 3.6 MB of cleared memory, and a
+                // file can hold a million empty ones.
+                let inside = tar_layout(
+                    bzip2::read::BzDecoder::new(data).take(TAR_HEAD_LIMIT),
+                    false,
+                );
+                let ft = classify_tar(p.sniff, Compression::Bzip2, inside);
                 Some((ft.unwrap_or(FileType::Bz2), DetectionSource::Magic))
             } else {
                 None
@@ -1237,8 +1242,12 @@ fn lzma_alone(p: &Probe<'_, '_>) -> Option<Found> {
     let k = dict.trailing_zeros();
     let dict_ok =
         ((12..=30).contains(&k) && dict == 1 << k) || ((11..=29).contains(&k) && dict == 3 << k);
-    (dict_ok && (size == u64::MAX || size < 1 << 40))
-        .then_some((FileType::Lzma, DetectionSource::Magic))
+    if !dict_ok || (size != u64::MAX && size >= 1 << 40) {
+        return None;
+    }
+    let inside = tar_layout(lzma_decoder(p.data).take(TAR_HEAD_LIMIT), false);
+    let ft = classify_tar(p.sniff, Compression::Lzma, inside);
+    Some((ft.unwrap_or(FileType::Lzma), DetectionSource::Magic))
 }
 
 /// A standalone FAT volume boot sector has no container magic; its validated

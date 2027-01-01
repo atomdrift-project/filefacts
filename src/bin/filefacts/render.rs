@@ -353,6 +353,7 @@ fn file_type_color(ft: FileType) -> Rgb {
         | FileType::TarGz
         | FileType::TarBz2
         | FileType::TarXz
+        | FileType::TarLzma
         | FileType::TarZst => Rgb(105, 80, 50),
         FileType::JavaClass => Rgb(90, 70, 50),
         _ => Rgb(70, 75, 90),

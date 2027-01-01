@@ -9,6 +9,7 @@
       "tar.gz",
       "tar.bz2",
       "tar.xz",
+      "tar.lzma",
       "tar.zst",
       "7z",
       "rar",

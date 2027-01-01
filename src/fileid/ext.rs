@@ -209,6 +209,7 @@ const ARCHIVE_SUFFIXES: &[(&[u8], FileType)] = &[
     (b".tar.xz", FileType::TarXz),
     (b".txz", FileType::TarXz),
     (b".xbps", FileType::Xbps),
+    (b".tar.lzma", FileType::TarLzma),
     (b".tar.zst", FileType::TarZst),
     (b".tzst", FileType::TarZst),
     (b".gem", FileType::Gem),

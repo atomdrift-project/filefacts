@@ -20,8 +20,8 @@ use crate::tar_repair;
 /// bomb.
 pub(super) const TAR_PEEK_LIMIT: u64 = 64 << 20;
 
-/// How far detection will inflate a zstd or xz tar. Their packages (FreeBSD,
-/// Arch, Void) name themselves in their leading members.
+/// How far detection will inflate any other compressed tar. The packages
+/// among them (FreeBSD, Arch, Void) name themselves in their leading members.
 pub(super) const TAR_HEAD_LIMIT: u64 = 1 << 20;
 
 /// What a container's decoded bytes turned out to be.
@@ -137,7 +137,8 @@ pub(super) fn classify_tar(
         Compression::Bzip2 => FileType::TarBz2,
         Compression::Xz => FileType::TarXz,
         Compression::Zstd => FileType::TarZst,
-        Compression::None | Compression::Lzma => FileType::Tar,
+        Compression::Lzma => FileType::TarLzma,
+        Compression::None => FileType::Tar,
     })
 }
 

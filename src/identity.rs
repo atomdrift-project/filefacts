@@ -66,7 +66,12 @@ pub(crate) fn derive(file_type: FileType, bytes: &[u8], values: &Values) -> Iden
         FileType::Iso => iso(values, &mut id),
         FileType::Dmg => dmg(values, &mut id),
         FileType::PkgMacos => pkg_macos(values, &mut id),
-        FileType::Tar | FileType::TarGz | FileType::TarBz2 | FileType::TarXz | FileType::TarZst => {
+        FileType::Tar
+        | FileType::TarGz
+        | FileType::TarBz2
+        | FileType::TarXz
+        | FileType::TarLzma
+        | FileType::TarZst => {
             tar(values, &mut id);
         }
         FileType::Rpm => rpm(values, &mut id),

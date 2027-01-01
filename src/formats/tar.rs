@@ -13,9 +13,9 @@
 //! `archive.*` aggregates exist on the archive itself: callers unpack those
 //! members without resubmitting the inner tar, which left archive-scope
 //! rules blind to them. Tar headers are read and data blocks skipped;
-//! nothing is decoded beyond the stream inflation. `.tar.bz2` (no bzip2
-//! decoder) and the Alpine apk (concatenated streams, its own module) keep
-//! the `archive.format.kind` label only.
+//! nothing is decoded beyond the stream inflation. `.tar.bz2` and `.tar.lzma`
+//! (rare, and slow to inflate) and the Alpine apk (concatenated streams, its
+//! own module) keep the `archive.format.kind` label only.
 
 use std::io::Read;
 
@@ -85,8 +85,8 @@ pub(super) fn extract(
     }
     // Every tar inside a gzip, xz or zstd stream is inflated within the
     // budget (see the module doc); an Alpine apk's concatenated streams are
-    // its own module's, and bzip2 has no decoder here, so those are reported
-    // by label. That is the designed outcome for a well-formed file, so it
+    // its own module's, and bzip2 and LZMA-alone are not inflated here, so
+    // those are reported by label. That is the designed outcome for a well-formed file, so it
     // returns Ok, not an error.
     let decoder: Box<dyn Read + '_> = match (file_type, compression) {
         (FileType::ApkAlpine, _) => return Ok(()),
@@ -267,6 +267,7 @@ fn format_label(file_type: FileType) -> &'static str {
         FileType::TarGz => "tar.gz",
         FileType::TarBz2 => "tar.bz2",
         FileType::TarXz => "tar.xz",
+        FileType::TarLzma => "tar.lzma",
         FileType::TarZst => "tar.zst",
         FileType::ApkAlpine => "apk",
         FileType::Gem => "gem",

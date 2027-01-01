@@ -486,6 +486,7 @@ fn extract_format(
         | FileType::TarGz
         | FileType::TarBz2
         | FileType::TarXz
+        | FileType::TarLzma
         | FileType::TarZst
         | FileType::GentooBinpkg
         | FileType::Hex

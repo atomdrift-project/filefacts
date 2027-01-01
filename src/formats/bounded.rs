@@ -78,14 +78,30 @@ pub(super) fn zstd_decoder<R: io::BufRead>(
 /// [`MAX_DICTIONARY_LOG`]. Concatenated streams are read as one, as `xz`
 /// itself does.
 pub(crate) fn xz_decoder<R: Read>(input: R) -> XzDecoder<R> {
+    liblzma_decoder(
+        input,
+        xz2::stream::Stream::new_stream_decoder(XZ_MEMORY, xz2::stream::CONCATENATED),
+    )
+}
+
+/// [`xz_decoder`] for the older LZMA-alone (`.lzma`) stream, under the same
+/// dictionary limit.
+pub(crate) fn lzma_decoder<R: Read>(input: R) -> XzDecoder<R> {
+    liblzma_decoder(input, xz2::stream::Stream::new_lzma_decoder(XZ_MEMORY))
+}
+
+fn liblzma_decoder<R: Read>(
+    input: R,
+    stream: Result<xz2::stream::Stream, xz2::stream::Error>,
+) -> XzDecoder<R> {
     XzDecoder(
-        xz2::stream::Stream::new_stream_decoder(XZ_MEMORY, xz2::stream::CONCATENATED)
+        stream
             .map(|stream| xz2::bufread::XzDecoder::new_stream(io::BufReader::new(input), stream))
             .map_err(|error| Some(io::Error::from(error))),
     )
 }
 
-/// What [`xz_decoder`] returns: liblzma's decoder, or the reason it could
+/// What [`xz_decoder`] and [`lzma_decoder`] return: liblzma's decoder, or the reason it could
 /// not be set up, which the first read reports. Callers read either way.
 pub(crate) struct XzDecoder<R: Read>(
     Result<xz2::bufread::XzDecoder<io::BufReader<R>>, Option<io::Error>>,

@@ -84,6 +84,5 @@ Arch), detection reads member *names*:
 
 ## Known gaps
 
-- Legacy conda `.tar.bz2` packages are not typed: filefacts has no bzip2
-  decoder.
+- Legacy conda `.tar.bz2` packages are typed `tar.bz2`, not `conda`.
 - FreeBSD `.txz` packages stay `tar_xz`; only the zstd `.pkg` form is typed.

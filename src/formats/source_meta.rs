@@ -207,8 +207,8 @@ pub(super) fn extract(
 ) {
     match file_type {
         // A zip is probed from the archive walk (see [`probe_zip`]). bzip2
-        // tarballs are not inflated, filefacts carrying no bzip2 decoder, so
-        // their identity falls back to the filename. Plain tar needs no
+        // and LZMA-alone tarballs are not inflated here, so their identity
+        // falls back to the filename. Plain tar needs no
         // inflation cap; its own length is the bound.
         FileType::TarGz => {
             probe_tar(

@@ -684,6 +684,7 @@ const fn codec_of(ft: FileType) -> Option<Compression> {
         FileType::Gz => Some(Compression::Gzip),
         FileType::Bz2 => Some(Compression::Bzip2),
         FileType::Xz => Some(Compression::Xz),
+        FileType::Lzma => Some(Compression::Lzma),
         FileType::Zst => Some(Compression::Zstd),
         _ => None,
     }

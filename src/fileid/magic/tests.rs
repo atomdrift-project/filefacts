@@ -1,7 +1,7 @@
 use super::archive::ZipNames;
 use super::markup::{attribute_value, decode_char_refs};
 use super::*;
-use crate::fileid::testutil::{gzip, tar, xz, zstd};
+use crate::fileid::testutil::{bzip2, gzip, lzma, tar, xz, zstd};
 
 fn gzip_tar(members: &[(&str, &[u8])]) -> Vec<u8> {
     gzip(&tar(members))
@@ -1295,21 +1295,30 @@ fn tar_packages_by_layout_whatever_the_name() {
 }
 
 #[test]
-fn xz_tar_is_read_whatever_the_name() {
-    let plain = xz(&tar(&[("+CONTENTS", b"@name foo-1.0"), ("bin/foo", b"x")]));
-    for name in ["foo-1.0.tgz", "blob", "foo.xz", "foo.tar.xz"] {
-        assert_eq!(content_type(name, &plain), Some(FileType::TarXz), "{name}");
+fn compressed_tar_is_read_whatever_the_name() {
+    type Case = (fn(&[u8]) -> Vec<u8>, &'static str, FileType, FileType);
+    let cases: [Case; 3] = [
+        (xz, "xz", FileType::TarXz, FileType::Xz),
+        (bzip2, "bz2", FileType::TarBz2, FileType::Bz2),
+        (lzma, "lzma", FileType::TarLzma, FileType::Lzma),
+    ];
+    for (compress, ext, tarball, alone) in cases {
+        let plain = compress(&tar(&[("+CONTENTS", b"@name foo-1.0"), ("bin/foo", b"x")]));
+        let tar_name = format!("foo.tar.{ext}");
+        for name in ["foo-1.0.tgz", "blob", &format!("foo.{ext}"), &tar_name] {
+            assert_eq!(content_type(name, &plain), Some(tarball), "{name}");
+        }
+        // One compressed file is no tar, whatever it is called.
+        let single = compress(b"#!/bin/sh\necho hi\n");
+        assert_eq!(content_type("blob", &single), Some(alone));
+        assert_eq!(content_type(&tar_name, &single), Some(alone));
+        // An unreadable stream leaves the name to say.
+        let cut = plain.get(..20).unwrap();
+        assert_eq!(content_type(&tar_name, cut), Some(tarball));
+        assert_eq!(content_type("blob", cut), Some(alone));
     }
     let arch = xz(&tar(&[(".BUILDINFO", b""), (".PKGINFO", b"")]));
     assert_eq!(content_type("blob", &arch), Some(FileType::PkgArch));
-    // One compressed file is no tar, whatever it is called.
-    let single = xz(b"#!/bin/sh\necho hi\n");
-    assert_eq!(content_type("blob", &single), Some(FileType::Xz));
-    assert_eq!(content_type("foo.tar.xz", &single), Some(FileType::Xz));
-    // An unreadable stream leaves the name to say.
-    let cut = plain.get(..20).unwrap();
-    assert_eq!(content_type("foo.tar.xz", cut), Some(FileType::TarXz));
-    assert_eq!(content_type("blob", cut), Some(FileType::Xz));
 }
 
 #[test]

@@ -484,6 +484,8 @@ file_types! {
         TarBz2 => "tar.bz2", Archives, Named => Tar(Bzip2);
         /// XZ-compressed TAR (.tar.xz, .txz)
         TarXz => "tar.xz", Archives, Named => Tar(Xz);
+        /// LZMA-alone-compressed TAR (.tar.lzma)
+        TarLzma => "tar.lzma", Archives, Named => Tar(Lzma);
         /// Zstandard-compressed TAR (.tar.zst, .xbps)
         TarZst => "tar.zst", Archives, Named => Tar(Zstd);
         /// Gzip-compressed single file (.gz, not a tar)
