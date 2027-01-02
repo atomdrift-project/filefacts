@@ -10,6 +10,7 @@ use std::collections::HashSet;
 
 use serde_json::{Map, Value as JsonValue};
 
+use crate::formats::common::utf8_or_latin1;
 use crate::output::{Errors, Stage, Values};
 
 /// Local names of the root elements whose documents get a tree.
@@ -111,11 +112,7 @@ fn decode(bytes: &[u8]) -> Cow<'_, str> {
     if let Some(rest) = bytes.strip_prefix(b"\xFE\xFF") {
         return utf16(rest, u16::from_be_bytes);
     }
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    std::str::from_utf8(bytes).map_or_else(
-        |_| Cow::Owned(bytes.iter().copied().map(char::from).collect()),
-        Cow::Borrowed,
-    )
+    utf8_or_latin1(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes))
 }
 
 /// The text from the document element's start tag on: the declaration,

@@ -813,9 +813,28 @@ fn first_byte_signature(p: &Probe<'_, '_>) -> Option<Found> {
             }
         }
         // OpenType with CFF outlines: the sfnt version is the tag `OTTO`.
-        b'O' => data
-            .starts_with(b"OTTO")
-            .then_some((FileType::Font, DetectionSource::Magic)),
+        // Ogg pages open with a capture pattern and stream version 0.
+        b'O' => {
+            if data.starts_with(b"OTTO") {
+                Some((FileType::Font, DetectionSource::Magic))
+            } else if data.starts_with(b"OggS\0") {
+                Some((FileType::Ogg, DetectionSource::Magic))
+            } else {
+                None
+            }
+        }
+        // FLAC: the stream marker, then the mandatory STREAMINFO block, whose
+        // type is 0 and whose length is always 34.
+        b'f' => matches!(data, [b'f', b'L', b'a', b'C', 0x00 | 0x80, 0, 0, 34, ..])
+            .then_some((FileType::Flac, DetectionSource::Magic)),
+        // EBML, the element encoding Matroska and WebM share. The header's
+        // DocType names the format; other EBML document types are not media.
+        0x1A => (data.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])
+            && data.get(..data.len().min(64)).is_some_and(|head| {
+                memchr::memmem::find(head, b"webm").is_some()
+                    || memchr::memmem::find(head, b"matroska").is_some()
+            }))
+        .then_some((FileType::Matroska, DetectionSource::Magic)),
         // Web font wrappers: `wOFF` (WOFF 1) and `wOF2` (WOFF 2).
         b'w' => (data.starts_with(b"wOFF") || data.starts_with(b"wOF2"))
             .then_some((FileType::Font, DetectionSource::Magic)),
@@ -874,6 +893,7 @@ fn first_byte_signature(p: &Probe<'_, '_>) -> Option<Found> {
                     Some(b"WEBP") => Some(FileType::Webp),
                     Some(b"WAVE") => Some(FileType::Wav),
                     Some(b"ACON") => Some(FileType::Ani),
+                    Some(b"AVI ") => Some(FileType::Avi),
                     _ => None,
                 };
                 kind.map(|file_type| (file_type, DetectionSource::Magic))

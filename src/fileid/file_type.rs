@@ -692,8 +692,16 @@ file_types! {
         Aiff => "aiff", Audio, Container;
         /// MPEG audio with optional ID3 tags (`.mp3`).
         Mp3 => "mp3", Audio, Container;
+        /// Ogg stream (`.ogg`, `.oga`, `.opus`, `.ogv`): a run of pages.
+        Ogg => "ogg", Audio, Container;
+        /// FLAC audio (`.flac`): metadata blocks, then frames.
+        Flac => "flac", Audio, Container;
         /// ISO base media (`.mp4`, `.m4a`, `.mov`) — a flat box sequence.
         Mp4 => "mp4", Video, Container;
+        /// Matroska container (`.mkv`, `.mka`, `.webm`): nested EBML elements.
+        Matroska => "matroska", Video, Container;
+        /// RIFF video (`.avi`).
+        Avi => "avi", Video, Container;
         /// Windows icon or cursor (`.ico`, `.cur`). The favicon every web package
         /// ships and nobody opens, which is what makes it a carrier.
         Ico => "ico", Images, Container;

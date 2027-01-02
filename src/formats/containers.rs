@@ -7,8 +7,9 @@
 //! pass over a chunk, box or directory table.
 //!
 //! Covered here: RIFF (`.wav`, `.webp`, `.avi`), IFF (`.aiff`, `.aifc`),
-//! Windows icons and cursors (`.ico`, `.cur`), GIF, BMP, MP3 (ID3 + frames)
-//! and ISO base media (`.mp4`, `.m4a`, `.mov`).
+//! Windows icons and cursors (`.ico`, `.cur`), GIF, BMP, MP3 (ID3 + frames),
+//! Ogg pages, FLAC, Matroska (`.mkv`, `.webm`) and ISO base media (`.mp4`,
+//! `.m4a`, `.mov`).
 //!
 //! These are the assets a package copies verbatim and nobody opens: a
 //! favicon, a notification sound, a spritesheet. Without a walker, an
@@ -372,6 +373,141 @@ pub(crate) fn mp3(bytes: &[u8]) -> Coverage {
         cov.claim(start, end);
     }
     cov
+}
+
+/// Ogg (`.ogg`, `.opus`, `.ogv`): a run of pages, each a 27-byte header, a
+/// segment table and the segments it sizes. Every page names its own length,
+/// so the first byte that does not open a page is outside the stream.
+pub(crate) fn ogg(bytes: &[u8]) -> Coverage {
+    if !bytes.starts_with(b"OggS") {
+        return Coverage::unrecognized();
+    }
+    let mut cov = Coverage::new("ogg", 0);
+    let mut at = 0usize;
+    // Header pages carry granule position 0. They hold the comment packet:
+    // titles, tags and cover art.
+    let mut header_end = 0usize;
+    // Each page advances by at least its 27-byte header, so this is linear.
+    while let Some(page) = bytes.get(at..).filter(|rest| rest.starts_with(b"OggS")) {
+        let Some(head) = page.first_chunk::<27>() else {
+            cov.problem("page header truncated");
+            break;
+        };
+        let segments = usize::from(head[26]);
+        let Some(table) = page.get(27..27 + segments) else {
+            cov.problem("page segment table truncated");
+            break;
+        };
+        let body: usize = table.iter().map(|&len| usize::from(len)).sum();
+        let len = 27 + segments + body;
+        if len > page.len() {
+            cov.problem("page extends past end of file");
+            break;
+        }
+        if header_end == at && head[6..14] == [0; 8] {
+            header_end = at + len;
+        }
+        at += len;
+    }
+    if header_end > 0 {
+        cov.claim_freeform(0, header_end as u64);
+    }
+    if at > header_end {
+        cov.claim(header_end as u64, at as u64);
+    }
+    cov
+}
+
+/// FLAC: the `fLaC` marker, metadata blocks with a last-block flag, then audio
+/// frames to the end. Frames do not state their length, so as with MP3 the
+/// stream is claimed whole and only the metadata is walked.
+pub(crate) fn flac(bytes: &[u8]) -> Coverage {
+    if !bytes.starts_with(b"fLaC") {
+        return Coverage::unrecognized();
+    }
+    let mut cov = Coverage::new("flac", 4);
+    let mut at = 4usize;
+    // Each block advances by at least its 4-byte header.
+    while let Some(&[kind, l0, l1, l2]) = bytes.get(at..).and_then(<[u8]>::first_chunk::<4>) {
+        let end = at + 4 + (usize::from(l0) << 16 | usize::from(l1) << 8 | usize::from(l2));
+        if end > bytes.len() {
+            cov.problem("metadata block extends past end of file");
+            return cov;
+        }
+        // STREAMINFO (0), SEEKTABLE (3) and CUESHEET (5) are fixed-layout;
+        // padding, application data, comments and pictures are the author's.
+        if matches!(kind & 0x7f, 0 | 3 | 5) {
+            cov.claim(at as u64, end as u64);
+        } else {
+            cov.claim_freeform(at as u64, end as u64);
+        }
+        at = end;
+        if kind & 0x80 != 0 {
+            break;
+        }
+    }
+    // Frames open with a 14-bit sync code and a reserved zero bit.
+    if matches!(bytes.get(at..), Some([0xFF, second, ..]) if second & 0xFE == 0xF8) {
+        cov.claim(at as u64, bytes.len() as u64);
+    } else if at < bytes.len() {
+        cov.problem("no audio frame after metadata");
+    }
+    cov
+}
+
+/// Matroska and WebM: an EBML header element, then one or more `Segment`
+/// elements. Only the top level is walked, as with ISO base media.
+pub(crate) fn matroska(bytes: &[u8]) -> Coverage {
+    if !bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Coverage::unrecognized();
+    }
+    let mut cov = Coverage::new("matroska", 0);
+    let mut at = 0usize;
+    for _ in 0..MAX_REGIONS {
+        // Top-level IDs: the EBML header, Segment, Void, CRC-32.
+        let id_len = match bytes.get(at..) {
+            Some([0x1A, 0x45, 0xDF, 0xA3, ..] | [0x18, 0x53, 0x80, 0x67, ..]) => 4,
+            Some([0xEC | 0xBF, ..]) => 1,
+            _ => break,
+        };
+        let Some((size, size_len)) = bytes.get(at + id_len..).and_then(ebml_size) else {
+            cov.problem("element size truncated");
+            break;
+        };
+        // A live-muxed Segment has no known size and runs to the end.
+        let end = match size {
+            Some(size) => (at as u64 + (id_len + size_len) as u64).saturating_add(size),
+            None => bytes.len() as u64,
+        };
+        if end > bytes.len() as u64 {
+            cov.problem("element extends past end of file");
+            break;
+        }
+        if id_len == 1 {
+            cov.claim_freeform(at as u64, end);
+        } else {
+            cov.claim(at as u64, end);
+        }
+        at = crate::bytes::sat_usize(end);
+    }
+    cov
+}
+
+/// An EBML variable-length size and the bytes it occupies. The count of
+/// leading zero bits gives the width; all value bits set means "unknown".
+fn ebml_size(bytes: &[u8]) -> Option<(Option<u64>, usize)> {
+    let first = *bytes.first()?;
+    let width = first.leading_zeros() as usize + 1;
+    if width > 8 {
+        return None;
+    }
+    let value = bytes
+        .get(..width)?
+        .iter()
+        .fold(0u64, |acc, &byte| acc << 8 | u64::from(byte));
+    let mask = (1u64 << (7 * width)) - 1;
+    let value = value & mask;
+    Some(((value != mask).then_some(value), width))
 }
 
 /// ISO base media (`.mp4`, `.m4a`, `.mov`): a flat sequence of boxes, each a

@@ -57,6 +57,7 @@ mod elf;
 pub(crate) mod embedded;
 pub(crate) mod embedded_php;
 mod encoded;
+mod exif;
 mod font;
 mod gem;
 mod generic;
@@ -676,7 +677,7 @@ fn extract_format(
         // the coverage into the shared `media.*` facts. Strings are extracted
         // for all of them, which is what hands a caller the encoded payloads
         // a carrier hides.
-        FileType::Wav | FileType::Webp => {
+        FileType::Wav | FileType::Webp | FileType::Avi => {
             media_container(
                 bytes,
                 ctx.values,
@@ -692,6 +693,30 @@ fn extract_format(
         }
         FileType::Mp3 => {
             media_container(bytes, ctx.values, ctx.strings, ctx.metrics, containers::mp3);
+            Ok(())
+        }
+        FileType::Ogg => {
+            media_container(bytes, ctx.values, ctx.strings, ctx.metrics, containers::ogg);
+            Ok(())
+        }
+        FileType::Flac => {
+            media_container(
+                bytes,
+                ctx.values,
+                ctx.strings,
+                ctx.metrics,
+                containers::flac,
+            );
+            Ok(())
+        }
+        FileType::Matroska => {
+            media_container(
+                bytes,
+                ctx.values,
+                ctx.strings,
+                ctx.metrics,
+                containers::matroska,
+            );
             Ok(())
         }
         FileType::Mp4 | FileType::Avif => {

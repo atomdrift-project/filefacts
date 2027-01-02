@@ -57,7 +57,9 @@
     "audio": [
       "wav",
       "aiff",
-      "mp3"
+      "mp3",
+      "ogg",
+      "flac"
     ],
     "build": [
       "pbxproj",
@@ -211,7 +213,9 @@
       "unknown"
     ],
     "video": [
-      "mp4"
+      "mp4",
+      "matroska",
+      "avi"
     ]
   }
 }

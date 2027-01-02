@@ -384,6 +384,37 @@ hostile! {
 }
 
 hostile! {
+    /// Compressed text that inflates a thousandfold, chunk after chunk, in
+    /// front of image data that goes on past the last pixel. One budget
+    /// covers all the text, and the image data is counted, not kept.
+    #[cfg_attr(debug_assertions, ignore = "release-only: run with --release")]
+    fn png_inflation_bombs(secs = 5, rss_kib = 256 << 10) {
+        let zeros = vec![b'A'; 16 << 20];
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        z.write_all(&zeros).unwrap();
+        let text = [b"Comment\0\0".as_slice(), &z.finish().unwrap()].concat();
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        for _ in 0..64 {
+            z.write_all(&zeros).unwrap();
+        }
+        let image = z.finish().unwrap();
+        let mut chunks: Vec<([u8; 4], &[u8])> = vec![(*b"zTXt", &text); 200];
+        chunks.push((*b"IDAT", &image));
+        touch_all(&open_named("bomb.png", &png_from(&chunks)));
+    }
+}
+
+hostile! {
+    /// An appended stretch of JPEG start markers, none of which begins a
+    /// complete image. Walking on from each one is quadratic.
+    fn jpeg_appended_start_markers(secs = 5) {
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xD9];
+        jpeg.extend(b"\xff\xd8\xff\xda\x00\x02".repeat(500_000));
+        touch_all(&open_named("starts.jpg", &jpeg));
+    }
+}
+
+hostile! {
     /// A .docx with 2,000 ~840 KB XML parts and no overall scan budget.
     #[cfg_attr(debug_assertions, ignore = "release-only: run with --release")]
     fn docx_many_xml_parts(secs = 10) {
@@ -500,6 +531,24 @@ fn pdf_with_js_refs(refs: usize) -> Vec<u8> {
 /// A 1x1 greyscale PNG carrying `n` empty ancillary chunks, each with a
 /// distinct lowercase type.
 fn png_with_chunks(n: usize) -> Vec<u8> {
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(&[0, 0]).unwrap();
+    let image = z.finish().unwrap();
+    let mut chunks: Vec<([u8; 4], &[u8])> = (0..n)
+        .map(|i| {
+            let letter = |div: usize| b'a' + ((i / div) % 26) as u8;
+            (
+                [letter(1), letter(26), letter(676), letter(17_576)],
+                &[][..],
+            )
+        })
+        .collect();
+    chunks.push((*b"IDAT", &image));
+    png_from(&chunks)
+}
+
+/// A 1x1 greyscale PNG with `chunks` between its header and its end.
+fn png_from(chunks: &[([u8; 4], &[u8])]) -> Vec<u8> {
     fn chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
         let mut crc = crc32fast::Hasher::new();
         crc.update(&kind);
@@ -515,17 +564,9 @@ fn png_with_chunks(n: usize) -> Vec<u8> {
     ihdr.extend_from_slice(&1u32.to_be_bytes());
     ihdr.extend_from_slice(&[8, 0, 0, 0, 0]);
     chunk(&mut out, *b"IHDR", &ihdr);
-    for i in 0..n {
-        let letter = |div: usize| b'a' + ((i / div) % 26) as u8;
-        chunk(
-            &mut out,
-            [letter(1), letter(26), letter(676), letter(17_576)],
-            &[],
-        );
+    for &(kind, data) in chunks {
+        chunk(&mut out, kind, data);
     }
-    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-    z.write_all(&[0, 0]).unwrap();
-    chunk(&mut out, *b"IDAT", &z.finish().unwrap());
     chunk(&mut out, *b"IEND", &[]);
     out
 }

@@ -327,7 +327,7 @@ pub const RECOVERY_FINGERPRINT: &str = functions::POLICY;
 /// non-breaking and do not bump this version. The on-disk cache has its own
 /// format version, and never serves an entry written by another build of
 /// filefacts: every cache key includes a hash of filefacts' source.
-pub const SCHEMA_VERSION: &str = "11";
+pub const SCHEMA_VERSION: &str = "12";
 
 /// A file with its bytes and lazily-computed metadata views.
 ///

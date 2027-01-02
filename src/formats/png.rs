@@ -1,46 +1,79 @@
 //! PNG image extractor.
 //!
-//! Single linear pass over the PNG chunk table. IDAT bodies are joined only
-//! for a bounded zlib-consumption pass, which lets carrier analysis distinguish
-//! rendered image data from bytes hidden after the zlib stream. zTXt zlib
-//! payloads and iCCP profile contents are skipped. Trait authors get:
+//! One pass over the chunk table, a bounded inflation of the IDAT stream that
+//! tells rendered image data from bytes hidden behind it, and a decode
+//! (within a cap) for the `image.*` statistics shared with JPEG. Presence is
+//! signalled through the `png.features[]` array, never a `has_*` bool.
 //!
-//! - `png.dimensions.{width, height, bit_depth, color_type,
-//!   interlace, filter, compression}` from `IHDR`.
-//! - `png.text.<key>` for every `tEXt`/`iTXt` (uncompressed)
-//!   key=value pair. `zTXt` keys land here too; values are blank
-//!   pending a zlib pass.
-//! - `png.time` — `tIME` timestamp formatted as ISO-8601.
+//! Values:
+//!
+//! - `png.dimensions.{width, height, bit_depth, color_type, interlace,
+//!   filter, compression}` from `IHDR`.
+//! - `png.text.<keyword>` for every `tEXt`, `zTXt` and `iTXt`, inflated where
+//!   compressed. Text that is not UTF-8 is read as Latin-1. A repeated
+//!   keyword keeps its last text here and lists all of them, in order, under
+//!   `png.repeated_text.<keyword>`.
+//! - `png.exif.{make, model, software, datetime, datetime_original, artist,
+//!   copyright, description, user_comment}` from `eXIf`.
+//! - `png.last_modified`, the `tIME` timestamp as ISO-8601, when it is a
+//!   possible one.
 //! - `png.icc_profile_name` from `iCCP`.
-//! - `png.chunks[]` — every chunk type in document order (analyst
-//!   gets to see the structural signature; valid PNGs follow a
-//!   well-known sequence).
-//! - `png.unknown_chunks[]` — chunk types outside the PNG/APNG
-//!   standard set (steganography signal).
-//! - `png.features[]` — Pike-style flag array for high-value
-//!   presence signals: `apng`, `exif`, `icc`, `trailing_data`,
-//!   `post_iend_chunks`.
+//! - `png.chunks[]`, every chunk type in document order, and
+//!   `png.unknown_chunks[]`, the types outside the PNG and APNG standards.
+//! - `png.features[]`: `apng`, `cgbi` (Apple's iOS variant), `exif`, `icc`,
+//!   `icc_invalid` (not a profile, or not the size it declares),
+//!   `malformed_chunk` (a standard chunk that does not fit its definition),
+//!   `crc_mismatch`, `missing_iend`, `truncated_chunk`, `trailing_data`,
+//!   `post_iend_chunks`, `trailer_ends_with_iend`, `idat_trailing_data`,
+//!   `idat_excess_data`, `encoded_text_chunk`.
+//! - `png.limits[]`: what was not measured, and why.
+//!
+//! Metrics, sizes being chunk bodies without length, type and CRC:
+//!
+//! - `png.trailing_bytes` follow the last complete chunk, whichever it is;
+//!   `png.bytes_after_iend` follow the image itself, in chunks or not.
+//! - `png.idat_zlib_bytes` are the IDAT bytes the image's zlib stream uses
+//!   and `png.idat_unused_bytes` the rest. `png.idat_excess_bytes` are
+//!   inflated past what the image's dimensions need. All three are absent
+//!   when the stream could not be read to its end.
+//! - `png.compression_ratio` is the IDAT size over the size it inflates to
+//!   for these dimensions.
+//! - `png.text_chunk_bytes` are as stored, `png.text_inflated_bytes` what the
+//!   compressed ones inflate to.
+//! - `png.a_entropy` and `png.transparent_ratio`, the share of fully
+//!   transparent pixels, describe the alpha channel. Both are 0 without one.
+//! - Statistics of an animated PNG are those of its default image;
+//!   `png.apng_frame_count` and `png.fdat_bytes` measure the others.
 
 use crate::metric;
 use serde_json::{Value as JsonValue, json};
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, sink};
 
 use crate::bytes::sat_usize;
+use crate::formats::bounded::Limits;
 use crate::formats::carrier::{self, Coverage};
-use crate::formats::common::{XorScan, extract_binary_strings};
+use crate::formats::common::{
+    XorScan, append_decoded_strings, extract_binary_strings, utf8_or_latin1,
+};
+use crate::formats::exif::Exif;
 use crate::formats::image_stats;
 use crate::output::{Metrics, Strings, Values};
-use crate::scan::entropy;
 use crate::value_key;
 
 const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
-/// Keep the extra IDAT copy and inflation work bounded. Pixel statistics use
-/// the same decoded-size ceiling; larger images still receive all structural
-/// facts, but skip this best-effort concealment check.
+/// Keep the extra IDAT copy and inflation work bounded. Inflated bytes are
+/// counted, not kept, so this admits images far larger than the pixel pass
+/// does; past it images still receive the other structural facts.
 const MAX_IDAT_ANALYSIS_BYTES: usize = 64 * 1024 * 1024;
-const MAX_IDAT_DECODE_BYTES: u64 = image_stats::MAX_DECODE_BYTES as u64;
+const MAX_IDAT_INFLATE_BYTES: u64 = 256 * 1024 * 1024;
+/// Bytes kept of what the IDAT stream holds past the image, for its strings.
+const MAX_EXCESS_KEPT: u64 = 1024 * 1024;
+/// Bytes one file's compressed text and ICC profile may inflate to together.
+/// The largest profiles in use are a few megabytes.
+const MAX_METADATA_INFLATE: u64 = 8 * 1024 * 1024;
 
 /// Chunks walked before the walk stops. A chunk is 12 bytes at least, so a
 /// file of tiny chunks would otherwise grow the coverage claims (and
@@ -58,6 +91,88 @@ struct IdatExtent {
     body_start: usize,
     body_end: usize,
     chunk_end: usize,
+}
+
+/// The `IHDR` fields.
+#[derive(Clone, Copy)]
+struct Header {
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+    compression: u8,
+    filter: u8,
+    interlace: u8,
+}
+
+impl Header {
+    fn parse(body: &[u8]) -> Option<Self> {
+        let &[
+            w0,
+            w1,
+            w2,
+            w3,
+            h0,
+            h1,
+            h2,
+            h3,
+            bit_depth,
+            color_type,
+            compression,
+            filter,
+            interlace,
+        ] = body.first_chunk::<13>()?;
+        Some(Self {
+            width: u32::from_be_bytes([w0, w1, w2, w3]),
+            height: u32::from_be_bytes([h0, h1, h2, h3]),
+            bit_depth,
+            color_type,
+            compression,
+            filter,
+            interlace,
+        })
+    }
+
+    /// The size the IDAT stream inflates to: packed rows, each behind its
+    /// filter byte, in one pass or Adam7's seven. `None` for a color type or
+    /// interlace method the standard does not define.
+    fn inflated_len(&self) -> Option<u64> {
+        // First column, first row, column step and row step of each pass.
+        const ADAM7: [[u64; 4]; 7] = [
+            [0, 0, 8, 8],
+            [4, 0, 8, 8],
+            [0, 4, 4, 8],
+            [2, 0, 4, 4],
+            [0, 2, 2, 4],
+            [1, 0, 2, 2],
+            [0, 1, 1, 2],
+        ];
+        let samples = match self.color_type {
+            0 | 3 => 1,
+            2 => 3,
+            4 => 2,
+            6 => 4,
+            _ => return None,
+        };
+        let bits = samples * u64::from(self.bit_depth);
+        let (width, height) = (u64::from(self.width), u64::from(self.height));
+        let passes: &[[u64; 4]] = match self.interlace {
+            0 => &[[0, 0, 1, 1]],
+            1 => &ADAM7,
+            _ => return None,
+        };
+        passes.iter().try_fold(0u64, |total, &[x, y, dx, dy]| {
+            let columns = width.saturating_sub(x).div_ceil(dx);
+            let rows = height.saturating_sub(y).div_ceil(dy);
+            // A pass without pixels has no filter bytes either.
+            let row = if columns == 0 {
+                0
+            } else {
+                1 + columns.checked_mul(bits)?.div_ceil(8)
+            };
+            total.checked_add(rows.checked_mul(row)?)
+        })
+    }
 }
 
 pub(super) fn extract(
@@ -82,12 +197,26 @@ pub(super) fn extract(
 
     let mut chunks_total: usize = 0;
     let mut chunks_after_iend: usize = 0;
+    let mut crc_errors: usize = 0;
+    let mut text_chunks: usize = 0;
     let mut text_chunk_bytes: usize = 0;
+    let mut text_inflated_bytes: usize = 0;
     let mut max_text_chunk_bytes: usize = 0;
     let mut text_max_token_bytes: usize = 0;
     let mut unknown_count: usize = 0;
+    let mut unknown_bytes: usize = 0;
+    let mut exif_bytes: usize = 0;
+    let mut icc_profile_bytes: usize = 0;
+    let mut palette_entries: usize = 0;
+    let mut apng_frames: usize = 0;
+    let mut fdat_bytes: usize = 0;
+    let mut inflate_budget = MAX_METADATA_INFLATE;
+    let mut metadata_capped = false;
+    // What compression hides from the strings of the raw bytes: inflated
+    // text, a profile that is not one, and data behind the pixels.
+    let mut decoded: Vec<u8> = Vec::new();
     let mut idat_extents: Vec<IdatExtent> = Vec::new();
-    let mut iend_seen = false;
+    let mut iend_end: Option<usize> = None;
     let mut last_chunk_end: usize = 8;
 
     let mut chunks: Vec<JsonValue> = Vec::new();
@@ -95,10 +224,12 @@ pub(super) fn extract(
     // Every distinct unknown type, for the dedup: a `Vec` scan per chunk
     // made a file of distinct types quadratic.
     let mut unknown_seen: HashSet<[u8; 4]> = HashSet::new();
-    let mut limits = super::bounded::Limits::default();
-    let mut text_kv = serde_json::Map::new();
-    let mut features: Vec<&'static str> = Vec::new();
-    let mut dim_obj = serde_json::Map::new();
+    let mut limits = Limits::default();
+    let mut text_kv: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut features = Features::default();
+    let mut header: Option<Header> = None;
+    let mut cgbi = false;
+    let mut exif: Option<Exif> = None;
     let mut time_value: Option<String> = None;
     let mut icc_name: Option<String> = None;
 
@@ -113,54 +244,58 @@ pub(super) fn extract(
             break;
         }
         let [l0, l1, l2, l3, ctype_raw @ ..] = *head;
+        // A chunk type is four ASCII letters. Anything else is not a chunk,
+        // and decoders go no further.
+        if !ctype_raw.iter().all(u8::is_ascii_alphabetic) {
+            break;
+        }
         let length = u32::from_be_bytes([l0, l1, l2, l3]) as usize;
         let body_start = i + 8;
-        let Some(chunk_end) = body_start
+        // Truncated: stop walking; keep counts so far. The chunk fits, so
+        // the split into body and 4-byte CRC always succeeds.
+        let Some((chunk_end, (body, crc))) = body_start
             .checked_add(length)
             .and_then(|n| n.checked_add(4))
+            .and_then(|end| {
+                let rest = bytes.get(body_start..end)?;
+                Some((end, rest.split_at_checked(length)?))
+            })
         else {
-            break;
-        };
-        // Truncated — stop walking; keep counts so far. The chunk fits, so
-        // the split into body and 4-byte CRC always succeeds.
-        let Some((body, crc)) = bytes
-            .get(body_start..chunk_end)
-            .and_then(|rest| rest.split_at_checked(length))
-        else {
+            if iend_end.is_none() {
+                features.flag("truncated_chunk");
+            }
             break;
         };
         last_chunk_end = chunk_end;
 
         let ctype = std::str::from_utf8(&ctype_raw).unwrap_or("");
+        let crc_ok = {
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(&ctype_raw);
+            hasher.update(body);
+            hasher.finalize().to_be_bytes() == crc
+        };
+        if !crc_ok {
+            crc_errors += 1;
+            features.flag("crc_mismatch");
+        }
         chunks_total += 1;
-        if iend_seen {
+        if iend_end.is_some() {
             chunks_after_iend += 1;
         }
-        if !ctype.is_empty() && chunks.len() < MAX_LISTED_CHUNKS {
+        if chunks.len() < MAX_LISTED_CHUNKS {
             chunks.push(JsonValue::String(ctype.to_string()));
+        }
+        let standard = is_standard_chunk(ctype);
+        let well_formed = fits_definition(ctype, length);
+        if !well_formed {
+            features.flag("malformed_chunk");
         }
 
         match ctype {
-            // A short IHDR records nothing, exactly as the catch-all arm would.
-            "IHDR" => {
-                if let Some(ihdr) = body.first_chunk::<13>() {
-                    let width = u32::from_be_bytes([ihdr[0], ihdr[1], ihdr[2], ihdr[3]]);
-                    let height = u32::from_be_bytes([ihdr[4], ihdr[5], ihdr[6], ihdr[7]]);
-                    dim_obj.insert("width".into(), json!(width));
-                    dim_obj.insert("height".into(), json!(height));
-                    dim_obj.insert("bit_depth".into(), json!(ihdr[8]));
-                    dim_obj.insert(
-                        "color_type".into(),
-                        JsonValue::String(color_type_name(ihdr[9]).to_string()),
-                    );
-                    dim_obj.insert("compression".into(), json!(ihdr[10]));
-                    dim_obj.insert("filter".into(), json!(ihdr[11]));
-                    dim_obj.insert(
-                        "interlace".into(),
-                        JsonValue::String(if ihdr[12] == 1 { "adam7" } else { "none" }.to_string()),
-                    );
-                }
-            }
+            // A short IHDR records nothing, exactly as the catch-all arm
+            // would. The image is described by its first.
+            "IHDR" => header = header.or_else(|| Header::parse(body)),
             "IDAT" => {
                 idat_extents.push(IdatExtent {
                     chunk_start: i,
@@ -169,63 +304,98 @@ pub(super) fn extract(
                     chunk_end,
                 });
             }
-            "IEND" => iend_seen = true,
+            "IEND" => {
+                iend_end.get_or_insert(chunk_end);
+            }
+            "PLTE" => palette_entries = length / 3,
             "tEXt" | "zTXt" | "iTXt" => {
+                text_chunks += 1;
                 text_chunk_bytes += length;
                 max_text_chunk_bytes = max_text_chunk_bytes.max(length);
-                if let Some((key, value)) = parse_text_chunk(ctype, body) {
-                    if value.len() >= 4096 {
-                        let tok = carrier::max_printable_token_len(value.as_bytes());
-                        text_max_token_bytes = text_max_token_bytes.max(tok);
-                        if tok >= 8192 && !features.contains(&"encoded_text_chunk") {
-                            features.push("encoded_text_chunk");
+                if let Some(text) = TextChunk::parse(ctype, body) {
+                    let value = if text.compressed {
+                        let (inflated, problem) = inflate_metadata(text.data, &mut inflate_budget);
+                        text_inflated_bytes += inflated.len();
+                        decoded.extend_from_slice(&inflated);
+                        decoded.push(b'\n');
+                        match problem {
+                            Some(InflateProblem::Corrupt) => features.flag("malformed_chunk"),
+                            Some(InflateProblem::Capped) => metadata_capped = true,
+                            None => {}
                         }
+                        Cow::Owned(utf8_or_latin1(&inflated).into_owned())
+                    } else {
+                        utf8_or_latin1(text.data)
+                    };
+                    let token = carrier::max_printable_token_len(value.as_bytes());
+                    text_max_token_bytes = text_max_token_bytes.max(token);
+                    if token >= 8192 {
+                        features.flag("encoded_text_chunk");
                     }
-                    text_kv.insert(snake_case(key), JsonValue::String(value));
+                    text_kv
+                        .entry(snake_case(&text.keyword))
+                        .or_default()
+                        .push(value.into_owned());
                 }
             }
             // A short tIME records nothing, exactly as the catch-all arm would.
             "tIME" => {
-                if let Some(&[y0, y1, month, day, hour, minute, second]) = body.first_chunk::<7>() {
+                if let Some(&[y0, y1, month, day, hour, minute, second]) = body.first_chunk::<7>()
+                    && (1..=12).contains(&month)
+                    && (1..=31).contains(&day)
+                    && hour < 24
+                    && minute < 60
+                    && second <= 60
+                {
                     let year = u16::from_be_bytes([y0, y1]);
                     time_value = Some(format!(
-                        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-                        year, month, day, hour, minute, second
+                        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
                     ));
                 }
             }
+            // `name\0`, a compression method byte, then the zlib stream.
             "iCCP" => {
-                if let Some(name) = body
-                    .iter()
-                    .position(|&b| b == 0)
-                    .and_then(|end| body.get(..end))
-                    && let Ok(name) = std::str::from_utf8(name)
-                    && !name.is_empty()
-                {
-                    icc_name = Some(name.to_string());
+                features.flag("icc");
+                let end = memchr::memchr(0, body).unwrap_or(length);
+                let name = utf8_or_latin1(body.get(..end).unwrap_or_default());
+                if !name.is_empty() {
+                    icc_name = Some(name.into_owned());
                 }
-                if !features.contains(&"icc") {
-                    features.push("icc");
+                let stream = body.get(end + 2..).unwrap_or_default();
+                let (profile, problem) = inflate_metadata(stream, &mut inflate_budget);
+                icc_profile_bytes += profile.len();
+                if matches!(problem, Some(InflateProblem::Capped)) {
+                    metadata_capped = true;
+                } else if problem.is_some() || !is_icc_profile(&profile) {
+                    features.flag("icc_invalid");
+                    decoded.extend_from_slice(&profile);
+                    decoded.push(b'\n');
                 }
             }
             "eXIf" => {
-                if !features.contains(&"exif") {
-                    features.push("exif");
-                }
+                features.flag("exif");
+                exif_bytes += length;
+                exif.get_or_insert_default().read(body);
             }
             "acTL" | "fcTL" | "fdAT" => {
-                if !features.contains(&"apng") {
-                    features.push("apng");
+                features.flag("apng");
+                match ctype {
+                    "fcTL" => apng_frames += 1,
+                    // Frame data follows a four-byte sequence number.
+                    "fdAT" => fdat_bytes += length.saturating_sub(4),
+                    _ => {}
                 }
             }
-            _ if !is_standard_chunk(ctype) => {
-                if !ctype.is_empty()
-                    && unknown_chunks.len() < MAX_LISTED_UNKNOWN
-                    && unknown_seen.insert(ctype_raw)
-                {
+            _ if !standard => {
+                if ctype == "CgBI" && header.is_none() {
+                    cgbi = true;
+                    features.flag("cgbi");
+                }
+                if unknown_chunks.len() < MAX_LISTED_UNKNOWN && unknown_seen.insert(ctype_raw) {
                     unknown_chunks.push(ctype.to_string());
                 }
                 unknown_count += 1;
+                unknown_bytes += length;
             }
             _ => {}
         }
@@ -234,13 +404,17 @@ pub(super) fn extract(
         // but still searched for payload signatures. A chunk type outside the
         // PNG/APNG standard set is deliberately *not* claimed: it is not part
         // of the format's defined structure, so leaving it unclaimed makes it
-        // read as concealed space — which is what a `pWnZ` chunk holding an
-        // executable actually is. Every decoder skips it either way.
-        if matches!(ctype, "tEXt" | "zTXt" | "iTXt" | "eXIf" | "caBX") {
+        // read as concealed space, which is what a `pWnZ` chunk holding an
+        // executable actually is. The same goes for a standard chunk too large
+        // for what the standard puts in it: its name is no proof of its body.
+        if matches!(
+            ctype,
+            "tEXt" | "zTXt" | "iTXt" | "eXIf" | "caBX" | "iCCP" | "sPLT"
+        ) {
             coverage.claim_freeform(i as u64, chunk_end as u64);
         } else if ctype == "IDAT" {
             // Deferred until all IDAT bodies can be treated as one zlib stream.
-        } else if is_standard_chunk(ctype) || is_well_formed_aapt_chunk(ctype, body, crc) {
+        } else if (standard && well_formed) || (crc_ok && is_well_formed_aapt_chunk(ctype, body)) {
             coverage.claim(i as u64, chunk_end as u64);
         }
 
@@ -250,7 +424,7 @@ pub(super) fn extract(
     let listed_chunks = chunks.len();
     let trailing_bytes = bytes.len().saturating_sub(last_chunk_end);
     if trailing_bytes > 0 {
-        features.push("trailing_data");
+        features.flag("trailing_data");
     }
     // An IEND byte record in an unframed trailer is consistent with an old
     // image suffix left by a nontruncating save. It is also trivial to forge:
@@ -258,7 +432,7 @@ pub(super) fn extract(
     let trailer = bytes.get(last_chunk_end..).unwrap_or_default();
     let mut trailing_iend_count = 0usize;
     let mut trailing_iend_offsets = Vec::new();
-    if iend_seen {
+    if iend_end.is_some() {
         for offset in memchr::memmem::find_iter(trailer, b"\0\0\0\0IEND\xae\x42\x60\x82") {
             trailing_iend_count += 1;
             if trailing_iend_offsets.len() < 64 {
@@ -277,7 +451,7 @@ pub(super) fn extract(
                 JsonValue::Array(trailing_iend_offsets),
             );
             if trailer.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82") {
-                features.push("trailer_ends_with_iend");
+                features.flag("trailer_ends_with_iend");
             }
         }
     }
@@ -286,26 +460,93 @@ pub(super) fn extract(
         trailing_iend_count as f64,
     );
     if chunks_after_iend > 0 {
-        features.push("post_iend_chunks");
+        features.flag("post_iend_chunks");
     }
 
     let idat_bytes: usize = idat_extents
         .iter()
         .map(|extent| extent.body_end - extent.body_start)
         .sum();
-    let idat_zlib_bytes = claim_idat_stream(bytes, &idat_extents, &mut coverage);
-    let idat_unused_bytes = idat_zlib_bytes
-        .map(|used| idat_bytes.saturating_sub(used))
-        .unwrap_or(0);
-    if idat_unused_bytes > 64 {
-        features.push("idat_trailing_data");
+    let inflated_len = header.and_then(|h| h.inflated_len());
+    let stream = claim_idat_stream(bytes, &idat_extents, cgbi, inflated_len, &mut coverage);
+    let stream = match stream {
+        Ok(stream) => stream,
+        Err(reason) => {
+            limits.push("idat-stream", reason);
+            None
+        }
+    };
+    if let Some(stream) = &stream {
+        let unused = idat_bytes.saturating_sub(stream.consumed);
+        if unused > 64 {
+            features.flag("idat_trailing_data");
+        }
+        let excess = inflated_len.map_or(0, |need| stream.inflated.saturating_sub(need));
+        if excess > 64 {
+            features.flag("idat_excess_data");
+            coverage.problem("image data continues past the last pixel");
+            decoded.extend_from_slice(&stream.excess);
+        }
+        metrics.insert(metric!("png.idat_zlib_bytes"), stream.consumed as f64);
+        metrics.insert(metric!("png.idat_unused_bytes"), unused as f64);
+        metrics.insert(metric!("png.idat_excess_bytes"), excess as f64);
+    }
+    if let Some(need) = inflated_len.filter(|&need| need > 0 && idat_bytes > 0) {
+        let used = stream.map_or(idat_bytes, |stream| stream.consumed);
+        metrics.insert(metric!("png.compression_ratio"), used as f64 / need as f64);
+    }
+    if !decoded.is_empty() {
+        append_decoded_strings(&decoded, strings, XorScan::No);
+    }
+    if iend_end.is_none() {
+        features.flag("missing_iend");
+    }
+    if metadata_capped {
+        limits.push(
+            "metadata-inflate",
+            format!("compressed text and ICC profile read up to {MAX_METADATA_INFLATE} bytes"),
+        );
     }
 
-    if !dim_obj.is_empty() {
-        values.insert_key(value_key!("png.dimensions"), JsonValue::Object(dim_obj));
+    if let Some(header) = header {
+        metrics.insert(metric!("image.width"), f64::from(header.width));
+        metrics.insert(metric!("image.height"), f64::from(header.height));
+        metrics.insert(metric!("image.bit_depth"), f64::from(header.bit_depth));
+        values.insert_key(
+            value_key!("png.dimensions"),
+            json!({
+                "width": header.width,
+                "height": header.height,
+                "bit_depth": header.bit_depth,
+                "color_type": color_type_name(header.color_type),
+                "compression": header.compression,
+                "filter": header.filter,
+                "interlace": match header.interlace {
+                    0 => "none",
+                    1 => "adam7",
+                    _ => "unknown",
+                },
+            }),
+        );
     }
-    if !text_kv.is_empty() {
-        values.insert_key(value_key!("png.text"), JsonValue::Object(text_kv));
+    let repeated: serde_json::Map<String, JsonValue> = text_kv
+        .iter()
+        .filter(|(_, texts)| texts.len() > 1)
+        .map(|(key, texts)| (key.clone(), json!(texts)))
+        .collect();
+    if !repeated.is_empty() {
+        values.insert_key(value_key!("png.repeated_text"), JsonValue::Object(repeated));
+    }
+    let text: serde_json::Map<String, JsonValue> = text_kv
+        .into_iter()
+        .filter_map(|(key, mut texts)| Some((key, JsonValue::String(texts.pop()?))))
+        .collect();
+    if !text.is_empty() {
+        values.insert_key(value_key!("png.text"), JsonValue::Object(text));
+    }
+    let exif = exif.map(Exif::into_fields).unwrap_or_default();
+    if !exif.is_empty() {
+        values.insert_key(value_key!("png.exif"), JsonValue::Object(exif));
     }
     if let Some(t) = time_value {
         // tIME chunk per PNG spec is the "last image modification time"
@@ -325,16 +566,8 @@ pub(super) fn extract(
             JsonValue::Array(unknown_chunks.into_iter().map(JsonValue::String).collect()),
         );
     }
-    if !features.is_empty() {
-        values.insert_key(
-            value_key!("png.features"),
-            JsonValue::Array(
-                features
-                    .into_iter()
-                    .map(|s| JsonValue::String(s.into()))
-                    .collect(),
-            ),
-        );
+    if !features.0.is_empty() {
+        values.insert_key(value_key!("png.features"), JsonValue::from(features.0));
     }
 
     if listed_chunks == MAX_LISTED_CHUNKS && chunks_total > listed_chunks {
@@ -345,60 +578,130 @@ pub(super) fn extract(
     }
     limits.emit(values, value_key!("png.limits"));
 
-    metrics.insert(metric!("png.chunk_count"), chunks_total as f64);
-    metrics.insert(metric!("png.idat_chunk_count"), idat_extents.len() as f64);
-    metrics.insert(
-        metric!("png.trailing_chunk_count"),
-        chunks_after_iend as f64,
-    );
-    metrics.insert(metric!("png.trailing_bytes"), trailing_bytes as f64);
-    metrics.insert(metric!("png.text_chunk_bytes"), text_chunk_bytes as f64);
-    metrics.insert(
-        metric!("png.max_text_chunk_bytes"),
-        max_text_chunk_bytes as f64,
-    );
-    metrics.insert(
-        metric!("png.text_max_token_bytes"),
-        text_max_token_bytes as f64,
-    );
-    metrics.insert(metric!("png.unknown_chunk_count"), unknown_count as f64);
-    metrics.insert(metric!("png.idat_bytes"), idat_bytes as f64);
-    metrics.insert(
-        metric!("png.idat_zlib_bytes"),
-        idat_zlib_bytes.unwrap_or(idat_bytes) as f64,
-    );
-    metrics.insert(metric!("png.idat_unused_bytes"), idat_unused_bytes as f64);
+    let bytes_after_iend = iend_end.map_or(0, |end| bytes.len().saturating_sub(end));
+    for (key, count) in [
+        (metric!("png.apng_frame_count"), apng_frames),
+        (metric!("png.bytes_after_iend"), bytes_after_iend),
+        (metric!("png.chunk_count"), chunks_total),
+        (metric!("png.crc_error_count"), crc_errors),
+        (metric!("png.exif_bytes"), exif_bytes),
+        (metric!("png.fdat_bytes"), fdat_bytes),
+        (metric!("png.icc_profile_bytes"), icc_profile_bytes),
+        (metric!("png.idat_bytes"), idat_bytes),
+        (metric!("png.idat_chunk_count"), idat_extents.len()),
+        (metric!("png.max_text_chunk_bytes"), max_text_chunk_bytes),
+        (metric!("png.palette_entries"), palette_entries),
+        (metric!("png.text_chunk_bytes"), text_chunk_bytes),
+        (metric!("png.text_chunk_count"), text_chunks),
+        (metric!("png.text_inflated_bytes"), text_inflated_bytes),
+        (metric!("png.text_max_token_bytes"), text_max_token_bytes),
+        (metric!("png.trailing_bytes"), trailing_bytes),
+        (metric!("png.trailing_chunk_count"), chunks_after_iend),
+        (metric!("png.unknown_chunk_bytes"), unknown_bytes),
+        (metric!("png.unknown_chunk_count"), unknown_count),
+    ] {
+        metrics.insert(key, count as f64);
+    }
 
     carrier::emit(bytes, &coverage, values, metrics);
 
-    // Best-effort pixel-statistic pass. Decoder errors are swallowed —
-    // a PNG with a corrupted IDAT chunk or unsupported color depth
-    // still gets the structural metrics above.
-    extract_pixel_stats(bytes, values, metrics);
+    // Best-effort pixel-statistic pass. A PNG with a corrupted IDAT chunk or
+    // unsupported color depth still gets the structural facts above.
+    let decoded = if cgbi {
+        cgbi_as_png(bytes, &idat_extents)
+            .ok_or_else(|| "CgBI image larger than the decode cap".to_string())
+            .and_then(|png| extract_pixel_stats(&png, true, values, metrics))
+    } else {
+        extract_pixel_stats(bytes, false, values, metrics)
+    };
+    if let Err(reason) = decoded {
+        let mut limits = Limits::default();
+        limits.push("pixel-decode", reason);
+        limits.emit(values, value_key!("png.limits"));
+    }
+}
+
+/// The feature list: every flag once, in the order first raised.
+#[derive(Default)]
+struct Features(Vec<&'static str>);
+
+impl Features {
+    fn flag(&mut self, feature: &'static str) {
+        if !self.0.contains(&feature) {
+            self.0.push(feature);
+        }
+    }
+}
+
+/// Why compressed metadata is incomplete.
+enum InflateProblem {
+    /// The stream is damaged, or is not one.
+    Corrupt,
+    /// The file's inflation budget ran out.
+    Capped,
+}
+
+/// Inflate a metadata stream within what is left of `budget`, returning what
+/// decoded and what kept it from being everything.
+fn inflate_metadata(stream: &[u8], budget: &mut u64) -> (Vec<u8>, Option<InflateProblem>) {
+    let mut inflated = Vec::new();
+    // One byte past the budget tells a stream that fits it exactly from one
+    // that does not.
+    let read = flate2::bufread::ZlibDecoder::new(stream)
+        .take(*budget + 1)
+        .read_to_end(&mut inflated);
+    let problem = if inflated.len() as u64 > *budget {
+        inflated.truncate(sat_usize(*budget));
+        Some(InflateProblem::Capped)
+    } else {
+        read.err().map(|_| InflateProblem::Corrupt)
+    };
+    *budget = budget.saturating_sub(inflated.len() as u64);
+    (inflated, problem)
+}
+
+/// An ICC profile declares its own size first and carries `acsp` in its
+/// header; a stream holding more than the profile does not match.
+fn is_icc_profile(profile: &[u8]) -> bool {
+    let declared = profile.first_chunk::<4>().map(|&n| u32::from_be_bytes(n));
+    declared.map(sat_usize) == Some(profile.len()) && profile.get(36..40) == Some(b"acsp")
+}
+
+/// What one pass over the image's zlib stream found.
+struct IdatStream {
+    /// IDAT bytes the stream occupies.
+    consumed: usize,
+    /// Bytes it inflates to.
+    inflated: u64,
+    /// The first of those past the end of the image.
+    excess: Vec<u8>,
 }
 
 /// Claim the portion of concatenated IDAT data consumed by the first zlib
 /// stream. PNG decoders stop there; bytes after it are not pixels even when an
 /// attacker wraps them in additional, syntactically valid IDAT chunks.
 ///
-/// Returns the consumed IDAT byte count when the bounded decode reaches the
-/// end of a valid zlib stream. On malformed or oversized data every IDAT is
-/// conservatively claimed and `None` is returned.
+/// Returns the stream when the bounded inflation reaches its end, `None` when
+/// there is no IDAT data, and otherwise why the stream could not be read, in
+/// which case every IDAT is conservatively claimed.
 fn claim_idat_stream(
     bytes: &[u8],
     extents: &[IdatExtent],
+    raw_deflate: bool,
+    inflated_len: Option<u64>,
     coverage: &mut Coverage,
-) -> Option<usize> {
-    let Some(consumed) = idat_zlib_len(bytes, extents) else {
+) -> Result<Option<IdatStream>, String> {
+    let stream = read_idat_stream(bytes, extents, raw_deflate, inflated_len);
+    let Ok(Some(found)) = &stream else {
         for extent in extents {
             coverage.claim(extent.chunk_start as u64, extent.chunk_end as u64);
         }
-        return None;
+        return stream;
     };
     let mut logical_start = 0usize;
     for extent in extents {
         let body_len = extent.body_end - extent.body_start;
-        let used_here = consumed.saturating_sub(logical_start).min(body_len);
+        let used_here = found.consumed.saturating_sub(logical_start).min(body_len);
 
         // Chunk length/type and CRC remain valid structure even when some or
         // all of the body is ignored by the image decoder.
@@ -410,151 +713,177 @@ fn claim_idat_stream(
 
         logical_start += body_len;
     }
-    Some(consumed)
+    stream
 }
 
-/// The bytes of the concatenated IDAT bodies the first zlib stream consumes,
-/// when a bounded decode reaches its end. `None` for no IDAT data, data or a
-/// decoded image over the analysis caps, or a stream that does not decode.
-fn idat_zlib_len(bytes: &[u8], extents: &[IdatExtent]) -> Option<usize> {
-    let total = extents.iter().try_fold(0usize, |sum, extent| {
-        sum.checked_add(extent.body_end - extent.body_start)
-    })?;
-    if total == 0 || total > MAX_IDAT_ANALYSIS_BYTES {
+/// The IDAT bodies as the one stream they are, or `None` past the cap.
+fn join_idat(bytes: &[u8], extents: &[IdatExtent]) -> Option<Vec<u8>> {
+    let total: usize = extents.iter().map(|e| e.body_end - e.body_start).sum();
+    if total > MAX_IDAT_ANALYSIS_BYTES {
         return None;
     }
-    let mut input = Vec::with_capacity(total);
+    let mut joined = Vec::with_capacity(total);
     for extent in extents {
         // Extents come from chunks that fit the file, so the body is present.
-        input.extend_from_slice(bytes.get(extent.body_start..extent.body_end)?);
+        joined.extend_from_slice(bytes.get(extent.body_start..extent.body_end)?);
     }
-    let mut decoder = flate2::bufread::ZlibDecoder::new(input.as_slice());
-    let copied = std::io::copy(
-        &mut decoder.by_ref().take(MAX_IDAT_DECODE_BYTES + 1),
-        &mut sink(),
-    )
-    .ok()?;
-    if copied > MAX_IDAT_DECODE_BYTES {
-        return None;
-    }
-    let consumed = usize::try_from(decoder.total_in()).ok()?;
-    (consumed != 0 && consumed <= total).then_some(consumed)
+    Some(joined)
 }
 
-/// Decode the PNG (cap-protected) and emit pixel-statistic metrics:
-/// dimensions, per-channel entropy, edge density, histogram flatness,
-/// compression ratio, and PNG-specific alpha entropy.
+/// Inflate the concatenated IDAT bodies: a zlib stream, or bare deflate data
+/// in Apple's `CgBI` variant.
+fn read_idat_stream(
+    bytes: &[u8],
+    extents: &[IdatExtent],
+    raw_deflate: bool,
+    inflated_len: Option<u64>,
+) -> Result<Option<IdatStream>, String> {
+    let joined = join_idat(bytes, extents).ok_or("IDAT data larger than the analysis cap")?;
+    if joined.is_empty() {
+        return Ok(None);
+    }
+    let input = joined.as_slice();
+    let (consumed, inflated, excess) = if raw_deflate {
+        let mut decoder = flate2::bufread::DeflateDecoder::new(input);
+        let (inflated, excess) = drain(&mut decoder, inflated_len)?;
+        (decoder.total_in(), inflated, excess)
+    } else {
+        let mut decoder = flate2::bufread::ZlibDecoder::new(input);
+        let (inflated, excess) = drain(&mut decoder, inflated_len)?;
+        (decoder.total_in(), inflated, excess)
+    };
+    Ok(Some(IdatStream {
+        consumed: sat_usize(consumed),
+        inflated,
+        excess,
+    }))
+}
+
+/// Read `decoder` to its end, returning how much it produced and the start of
+/// what came after the first `image_len` bytes.
+fn drain(decoder: &mut impl Read, image_len: Option<u64>) -> Result<(u64, Vec<u8>), String> {
+    let error = |e: std::io::Error| format!("IDAT stream did not inflate: {e}");
+    let image_len = image_len.unwrap_or(u64::MAX).min(MAX_IDAT_INFLATE_BYTES);
+    let image = std::io::copy(&mut decoder.take(image_len), &mut sink()).map_err(error)?;
+    let mut excess = Vec::new();
+    decoder
+        .take(MAX_EXCESS_KEPT)
+        .read_to_end(&mut excess)
+        .map_err(error)?;
+    let mut inflated = image + excess.len() as u64;
+    let left = (MAX_IDAT_INFLATE_BYTES + 1).saturating_sub(inflated);
+    inflated += std::io::copy(&mut decoder.take(left), &mut sink()).map_err(error)?;
+    if inflated > MAX_IDAT_INFLATE_BYTES {
+        return Err("IDAT stream inflates past the analysis cap".to_string());
+    }
+    Ok((inflated, excess))
+}
+
+/// Apple's iOS build of an image as the PNG it was made from. Xcode marks it
+/// with a `CgBI` chunk, drops the zlib header and checksum around the IDAT
+/// data, and stores pixels as BGR(A) with the color multiplied by alpha; the
+/// caller swaps the channels back. `None` when the IDAT data is over the cap.
+fn cgbi_as_png(bytes: &[u8], extents: &[IdatExtent]) -> Option<Vec<u8>> {
+    let deflate = join_idat(bytes, extents)?;
+    let mut out = SIGNATURE.to_vec();
+    let mut chunk = |ctype: &[u8; 4], parts: &[&[u8]]| {
+        let length: usize = parts.iter().map(|part| part.len()).sum();
+        out.extend_from_slice(&crate::bytes::sat_u32(length).to_be_bytes());
+        out.extend_from_slice(ctype);
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(ctype);
+        for part in parts {
+            out.extend_from_slice(part);
+            hasher.update(part);
+        }
+        out.extend_from_slice(&hasher.finalize().to_be_bytes());
+    };
+    // `CgBI` comes first and holds four bytes; IHDR follows it.
+    let header = memchr::memmem::find(bytes.get(..64.min(bytes.len()))?, b"IHDR")?;
+    chunk(b"IHDR", &[bytes.get(header + 4..header + 17)?]);
+    // The decoder does not verify the checksum, but expects its four bytes.
+    chunk(b"IDAT", &[&[0x78, 0x01], &deflate, &[0; 4]]);
+    chunk(b"IEND", &[]);
+    Some(out)
+}
+
+/// Decode the PNG (cap-protected) and emit the `image.*` pixel statistics,
+/// the alpha statistics and the hidden-payload probes, or say why there are
+/// none. `bgr` says that color samples are stored blue first.
 /// Whole-file `file.entropy` is not repeated here: the generic pass emits it
 /// for every file before this extractor runs.
-fn extract_pixel_stats(bytes: &[u8], values: &mut Values, metrics: &mut Metrics) {
-    use png::Decoder;
-
-    let mut skipped = |reason: &str| {
-        tracing::debug!(target: "filefacts::png", stage = "pixel-stats", reason, "pixel statistics skipped");
-        let mut limits = super::bounded::Limits::default();
-        limits.push("pixel-decode", reason);
-        limits.emit(values, value_key!("png.limits"));
-    };
-    let mut decoder = Decoder::new(std::io::Cursor::new(bytes));
+fn extract_pixel_stats(
+    bytes: &[u8],
+    bgr: bool,
+    values: &mut Values,
+    metrics: &mut Metrics,
+) -> Result<(), String> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND);
-    let mut reader = match decoder.read_info() {
-        Ok(reader) => reader,
-        Err(e) => return skipped(&format!("header did not decode: {e}")),
-    };
+    // Both are read by the chunk walk, and neither bears on the pixels.
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("header did not decode: {e}"))?;
     let info = reader.info();
-    let width = info.width;
-    let height = info.height;
-    let bit_depth = info.bit_depth as usize;
-    let channels: u32 = match reader.output_color_type().0 {
-        png::ColorType::Grayscale | png::ColorType::Indexed => 1,
-        png::ColorType::GrayscaleAlpha => 2,
-        png::ColorType::Rgb => 3,
-        png::ColorType::Rgba => 4,
-    };
+    let (width, height) = (sat_usize(info.width), sat_usize(info.height));
+    let sixteen_bit = info.bit_depth == png::BitDepth::Sixteen;
+    let channels = reader.output_color_type().0.samples();
+    metrics.insert(metric!("image.channels"), channels as f64);
 
-    metrics.insert(metric!("image.width"), f64::from(width));
-    metrics.insert(metric!("image.height"), f64::from(height));
-    metrics.insert(metric!("image.channels"), f64::from(channels));
-
-    let Some(buf_size) = reader
+    let size = reader
         .output_buffer_size()
         .filter(|&size| size <= image_stats::MAX_DECODE_BYTES)
-    else {
-        return skipped("decoded image larger than the decode cap");
-    };
-    let mut pixels = vec![0u8; buf_size];
-    let output_info = match reader.next_frame(&mut pixels) {
-        Ok(info) => info,
-        Err(e) => return skipped(&format!("frame did not decode: {e}")),
-    };
-    let Some(pixels) = pixels.get(..output_info.buffer_size()) else {
-        return skipped("frame larger than its buffer");
-    };
-
-    let (width, height, channels) = (sat_usize(width), sat_usize(height), sat_usize(channels));
-    let raw_size = width
-        .saturating_mul(height)
-        .saturating_mul(channels)
-        .saturating_mul((bit_depth / 8).max(1));
-    let compression_ratio = if raw_size > 0 {
-        bytes.len() as f64 / raw_size as f64
-    } else {
-        1.0
-    };
+        .ok_or("decoded image larger than the decode cap")?;
+    let mut pixels = vec![0u8; size];
+    let frame = reader
+        .next_frame(&mut pixels)
+        .map_err(|e| format!("frame did not decode: {e}"))?;
+    pixels.truncate(frame.buffer_size());
+    if bgr && !sixteen_bit && channels >= 3 {
+        for pixel in pixels.chunks_exact_mut(channels) {
+            if let [b, _, r, ..] = pixel {
+                std::mem::swap(b, r);
+            }
+        }
+    }
 
     // PNG stores 16-bit samples big endian. Probe both byte lanes; image
     // statistics describe normalized 8-bit samples rather than alternating
     // high/low bytes or palette indices.
-    let normalized;
-    let pixels = if bit_depth == 16 {
-        let low: Vec<u8> = pixels
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|[_, low]| *low)
-            .collect();
-        normalized = pixels
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|[high, _]| *high)
-            .collect::<Vec<_>>();
-        super::png_stego::extract(&low, width, height, channels, "u16-low", values, metrics);
-        super::png_stego::extract(
-            &normalized,
-            width,
-            height,
-            channels,
-            "u16-high",
-            values,
-            metrics,
-        );
-        normalized.as_slice()
-    } else {
-        super::png_stego::extract(pixels, width, height, channels, "u8", values, metrics);
-        pixels
+    let mut probe = |pixels: &[u8], lane: &str| {
+        super::png_stego::extract(pixels, width, height, channels, lane, values, metrics);
     };
-    let pixel_entropy = entropy::shannon(pixels);
-    metrics.insert(metric!("image.pixel_entropy"), pixel_entropy);
-    metrics.insert(metric!("image.histogram_flatness"), pixel_entropy / 8.0);
-    let density = image_stats::edge_density(pixels, width, height, channels);
-    metrics.insert(metric!("image.edge_density"), f64::from(density));
-
-    if channels >= 3 {
-        let (r, g, b, a) = image_stats::channel_entropy(pixels, channels);
-        metrics.insert(metric!("image.r_entropy"), r);
-        metrics.insert(metric!("image.g_entropy"), g);
-        metrics.insert(metric!("image.b_entropy"), b);
-        metrics.insert(metric!("png.a_entropy"), a);
+    if sixteen_bit {
+        let lane = |index: usize| -> Vec<u8> {
+            pixels
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter_map(|pair| pair.get(index).copied())
+                .collect()
+        };
+        let (high, low) = (lane(0), lane(1));
+        probe(&low, "u16-low");
+        probe(&high, "u16-high");
+        pixels = high;
     } else {
-        // A single-channel image reports its pixel entropy as
-        // `r_entropy`, so a rule keyed on the red channel still applies.
-        metrics.insert(metric!("image.r_entropy"), pixel_entropy);
-        metrics.insert(metric!("image.g_entropy"), 0.0);
-        metrics.insert(metric!("image.b_entropy"), 0.0);
-        metrics.insert(metric!("png.a_entropy"), 0.0);
+        probe(&pixels, "u8");
     }
-    metrics.insert(metric!("png.compression_ratio"), compression_ratio);
+
+    let alpha = image_stats::emit(&pixels, width, height, channels, metrics);
+    metrics.insert(
+        metric!("png.a_entropy"),
+        image_stats::histogram_entropy(&alpha),
+    );
+    let [transparent, ..] = alpha;
+    let total: u64 = alpha.iter().sum();
+    metrics.insert(
+        metric!("png.transparent_ratio"),
+        transparent as f64 / total.max(1) as f64,
+    );
+    Ok(())
 }
 
 /// PNG-spec color-type byte → analyst-readable name. The canonical
@@ -603,6 +932,8 @@ fn is_standard_chunk(t: &str) -> bool {
             | "cICP"
             | "mDCv"
             | "cLLi"
+            | "mDCV"
+            | "cLLI"
             // C2PA Content Credentials, appendix A.2.2: a PNG manifest
             // store lives in caBX. Recognizing its carrier does not verify
             // the manifest or trust its claims; scan it as freeform above.
@@ -610,17 +941,42 @@ fn is_standard_chunk(t: &str) -> bool {
     )
 }
 
+/// Whether a chunk of a type the standard gives a fixed or limited size is
+/// one the standard allows. True for every other type.
+fn fits_definition(ctype: &str, len: usize) -> bool {
+    match ctype {
+        "IHDR" => len == 13,
+        "IEND" => len == 0,
+        "PLTE" => (3..=768).contains(&len) && len.is_multiple_of(3),
+        "tRNS" => len <= 256,
+        "cHRM" => len == 32,
+        "gAMA" => len == 4,
+        "sBIT" => (1..=4).contains(&len),
+        "sRGB" => len == 1,
+        "bKGD" => matches!(len, 1 | 2 | 6),
+        "hIST" => len <= 512 && len.is_multiple_of(2),
+        "pHYs" => len == 9,
+        "tIME" => len == 7,
+        "acTL" => len == 8,
+        "fcTL" => len == 26,
+        "cICP" => len == 4,
+        "mDCv" | "mDCV" => len == 24,
+        "cLLi" | "cLLI" => len == 8,
+        _ => true,
+    }
+}
+
 /// Android's aapt writes three private chunks into every compiled nine-patch
 /// (`*.9.png` inside an APK): `npTc` (the stretch/padding divs), `npOl`
 /// (optical outline) and `npLb` (layout bounds). They stay in
 /// `png.unknown_chunks` because they are outside the PNG standard, but a
-/// chunk whose body is exactly the fixed aapt layout, with a valid CRC, is
-/// structure rather than concealed space. The length check is what keeps
+/// chunk whose body is exactly the fixed aapt layout is structure rather than
+/// concealed space, once the caller has checked its CRC. The length check is what keeps
 /// this from being a name-only exemption: a payload renamed `npTc` does not
 /// fit `32 + 4 * (xDivs + yDivs + colors)`, and `npOl`/`npLb` are fixed-size
 /// records (six and four 32-bit fields).
-fn is_well_formed_aapt_chunk(ctype: &str, body: &[u8], crc: &[u8]) -> bool {
-    let shape_ok = match ctype {
+fn is_well_formed_aapt_chunk(ctype: &str, body: &[u8]) -> bool {
+    match ctype {
         "npTc" => body
             .first_chunk::<4>()
             .is_some_and(|&[_, x_divs, y_divs, colors]| {
@@ -632,51 +988,44 @@ fn is_well_formed_aapt_chunk(ctype: &str, body: &[u8], crc: &[u8]) -> bool {
         "npOl" => body.len() == 24,
         "npLb" => body.len() == 16,
         _ => false,
-    };
-    if !shape_ok {
-        return false;
     }
-    let Ok(crc) = <[u8; 4]>::try_from(crc) else {
-        return false;
-    };
-    let mut hasher = crc32fast::Hasher::new();
-    hasher.update(ctype.as_bytes());
-    hasher.update(body);
-    hasher.finalize() == u32::from_be_bytes(crc)
 }
 
-/// Parse the keyword + value out of any PNG text chunk variant.
-/// All three (`tEXt`, `zTXt`, `iTXt`) start with a NUL-terminated
-/// keyword; what follows differs. We surface the keyword always,
-/// the text value only when it's uncompressed UTF-8.
-fn parse_text_chunk<'a>(ctype: &str, body: &'a [u8]) -> Option<(&'a str, String)> {
-    let kw_end = body.iter().position(|&b| b == 0)?;
-    let key = std::str::from_utf8(body.get(..kw_end)?).ok()?;
-    let value = match ctype {
-        "tEXt" => std::str::from_utf8(body.get(kw_end + 1..)?)
-            .ok()?
-            .to_string(),
-        "zTXt" => String::new(), // zlib payload — decoded lazily later
-        "iTXt" => {
-            // `keyword\0 cflag(1) cmethod(1) language\0 translated_kw\0 text`.
-            let cflag = *body.get(kw_end + 1)?;
-            let after_meta = kw_end + 3;
-            let rel_lang = body.get(after_meta..)?.iter().position(|&b| b == 0)?;
-            let lang_end = after_meta + rel_lang;
-            let trans_start = lang_end + 1;
-            let rel_trans = body.get(trans_start..)?.iter().position(|&b| b == 0)?;
-            let trans_end = trans_start + rel_trans;
-            if cflag == 0 {
-                std::str::from_utf8(body.get(trans_end + 1..)?)
-                    .ok()?
-                    .to_string()
-            } else {
-                String::new()
+/// A text chunk taken apart: its keyword, and its text as stored.
+struct TextChunk<'a> {
+    keyword: Cow<'a, str>,
+    data: &'a [u8],
+    /// `data` is a zlib stream.
+    compressed: bool,
+}
+
+impl<'a> TextChunk<'a> {
+    /// Split a `tEXt` (`keyword\0 text`), `zTXt` (`keyword\0 method(1)
+    /// stream`) or `iTXt` (`keyword\0 compressed(1) method(1) language\0
+    /// translated_keyword\0 text`) body.
+    fn parse(ctype: &str, body: &'a [u8]) -> Option<Self> {
+        let until_nul = |bytes: &'a [u8]| {
+            let end = memchr::memchr(0, bytes)?;
+            Some((bytes.get(..end)?, bytes.get(end + 1..)?))
+        };
+        let (keyword, rest) = until_nul(body)?;
+        let (data, compressed) = match ctype {
+            "tEXt" => (rest, false),
+            "zTXt" => (rest.get(1..)?, true),
+            "iTXt" => {
+                let (&[compressed, _method], rest) = rest.split_first_chunk::<2>()?;
+                let (_language, rest) = until_nul(rest)?;
+                let (_translated, text) = until_nul(rest)?;
+                (text, compressed != 0)
             }
-        }
-        _ => return None,
-    };
-    Some((key, value))
+            _ => return None,
+        };
+        Some(Self {
+            keyword: utf8_or_latin1(keyword),
+            data,
+            compressed,
+        })
+    }
 }
 
 /// Convert a PNG text keyword (free-form, may contain spaces or

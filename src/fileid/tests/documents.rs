@@ -209,6 +209,23 @@ fn riff_form_type_selects_wave_webp_and_animated_cursor() {
     webp.extend_from_slice(&16u32.to_le_bytes());
     webp.extend_from_slice(b"WEBP");
     assert_detect("pic.webp", &webp, FileType::Webp);
+    let mut video = b"RIFF".to_vec();
+    video.extend_from_slice(&16u32.to_le_bytes());
+    video.extend_from_slice(b"AVI ");
+    assert_detect("clip.avi", &video, FileType::Avi);
+    let ogg = b"OggS\0\x02\0\0\0\0\0\0\0\0";
+    assert_detect("theme.ogg", ogg, FileType::Ogg);
+    assert_detect("voice.opus", ogg, FileType::Ogg);
+    let flac = b"fLaC\0\0\0\x22\x10\0\x10\0";
+    assert_detect("theme.flac", flac, FileType::Flac);
+    let segment = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff";
+    assert_detect("clip.webm", segment, FileType::Matroska);
+    // EBML carries other document types; only the media ones are claimed.
+    let other = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84note\x18\x53\x80\x67\xff";
+    assert_ne!(
+        detect(Path::new("artifact.bin"), other).unwrap().file_type,
+        FileType::Matroska
+    );
     let mut cursor = b"RIFF".to_vec();
     cursor.extend_from_slice(&16u32.to_le_bytes());
     cursor.extend_from_slice(b"ACON");

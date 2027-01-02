@@ -20,6 +20,8 @@
 //! - `media.cache_metadata` — the browser whose cache record follows the image
 //! - `media.trailing_bytes` / `media.gap_bytes` / `media.stowaway_bytes` /
 //!   `media.stowaway_entropy`
+//! - `media.trailing_padding_bytes` — the trailer's length when it is a single
+//!   byte value repeated, as servers and writers pad, and 0 otherwise
 //!
 //! One namespace means one set of rules covers every carrier, and a format
 //! added later inherits the detections rather than needing its own copies.
@@ -328,6 +330,11 @@ pub(crate) fn emit(bytes: &[u8], coverage: &Coverage, values: &mut Values, metri
         .declared_len
         .map_or(covered_to, |d| covered_to.max(d));
     let mut trailing_bytes = file_len.saturating_sub(logical_end);
+    let trailing_padding_bytes = usize::try_from(logical_end)
+        .ok()
+        .and_then(|start| bytes.get(start..))
+        .filter(|trailer| coverage.container.is_some() && is_padding(trailer))
+        .map_or(0, <[u8]>::len);
     if coverage.container.is_some() && trailing_bytes > CONCEALMENT_FLOOR {
         trailing_bytes -= ALIGNMENT_SLACK;
         let (Ok(a), Ok(b)) = (usize::try_from(logical_end), usize::try_from(file_len)) else {
@@ -388,6 +395,10 @@ pub(crate) fn emit(bytes: &[u8], coverage: &Coverage, values: &mut Values, metri
     }
     metrics.insert(metric!("media.trailing_bytes"), trailing_bytes as f64);
     metrics.insert(
+        metric!("media.trailing_padding_bytes"),
+        trailing_padding_bytes as f64,
+    );
+    metrics.insert(
         metric!("media.trailing_max_token_bytes"),
         trailing_max_token_bytes as f64,
     );
@@ -400,9 +411,17 @@ pub(crate) fn emit(bytes: &[u8], coverage: &Coverage, values: &mut Values, metri
     metrics.insert(metric!("media.stowaway_entropy"), stowaway_entropy);
 }
 
+/// Whether a region is one byte value repeated. Writers and servers pad files
+/// with zeros, 0xFF or spaces; such a run has a length and nothing else.
+fn is_padding(region: &[u8]) -> bool {
+    region
+        .split_first()
+        .is_some_and(|(first, rest)| rest.iter().all(|b| b == first))
+}
+
 /// Identify what a run of bytes is, for regions a container does not account
 /// for. Returns the most specific label that fits, or `None` for bytes with no
-/// recognisable structure.
+/// recognisable structure, padding included.
 pub(crate) fn classify_region(region: &[u8]) -> Option<&'static str> {
     classify_region_within(region, &mut gzip_probe_budget(region.len()))
 }
@@ -419,7 +438,7 @@ pub(crate) fn classify_region(region: &[u8]) -> Option<&'static str> {
 /// `MZ` alone is two bytes and appears constantly in binary noise, so the DOS
 /// header must also resolve to a real `PE\0\0`, exactly as a loader does.
 pub(crate) fn classify_region_within(region: &[u8], gzip_budget: &mut u64) -> Option<&'static str> {
-    if region.len() < 4 {
+    if region.len() < 4 || is_padding(region) {
         return None;
     }
     if find_pe(region) {

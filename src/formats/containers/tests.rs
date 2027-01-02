@@ -391,3 +391,108 @@ fn rf64_sizes_come_from_ds64() {
     assert!(cov.problems.is_empty(), "{:?}", cov.problems);
     assert_eq!(cov.declared_len, Some(out.len() as u64));
 }
+
+fn ogg_page(granule: u64, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::from(*b"OggS\0\0");
+    out.extend_from_slice(&granule.to_le_bytes());
+    out.extend_from_slice(&[0; 12]);
+    let mut table = vec![255u8; body.len() / 255];
+    table.push((body.len() % 255) as u8);
+    out.push(table.len() as u8);
+    out.extend_from_slice(&table);
+    out.extend_from_slice(body);
+    out
+}
+
+fn build_ogg() -> Vec<u8> {
+    let mut out = ogg_page(0, b"\x01vorbis");
+    out.extend(ogg_page(0, b"\x03vorbis TITLE=Theme"));
+    out.extend(ogg_page(960, &[0x80; 600]));
+    out
+}
+
+fn build_flac() -> Vec<u8> {
+    let mut out = Vec::from(*b"fLaC\0\0\0\x22");
+    out.extend_from_slice(&[0; 34]);
+    out.extend_from_slice(&[0x84, 0, 0, 5]);
+    out.extend_from_slice(b"TITLE");
+    out.extend_from_slice(&[0xFF, 0xF8]);
+    out.extend_from_slice(&[0x55; 300]);
+    out
+}
+
+fn build_webm() -> Vec<u8> {
+    let mut out = vec![0x1A, 0x45, 0xDF, 0xA3, 0x87, 0x42, 0x82, 0x84];
+    out.extend_from_slice(b"webm");
+    out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x41, 0x2C]);
+    out.extend_from_slice(&[0x80; 300]);
+    out
+}
+
+fn build_avi() -> Vec<u8> {
+    let mut out = build_wav(&[]);
+    out[8..12].copy_from_slice(b"AVI ");
+    out
+}
+
+type Walker = fn(&[u8]) -> Coverage;
+
+#[test]
+fn stream_containers_account_for_their_own_bytes() {
+    let cases: [(&str, Vec<u8>, Walker); 4] = [
+        ("ogg", build_ogg(), ogg),
+        ("flac", build_flac(), flac),
+        ("matroska", build_webm(), matroska),
+        ("avi", build_avi(), riff),
+    ];
+    for (name, bytes, walk) in cases {
+        let (v, _) = facts(&walk(&bytes), &bytes);
+        assert_eq!(
+            v.get("media.container").and_then(|x| x.as_str()),
+            Some(name)
+        );
+        assert_eq!(
+            v.get("media.valid").and_then(|x| x.as_bool()),
+            Some(true),
+            "{name}"
+        );
+        assert!(stow(&v).is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn executable_after_the_last_element_is_a_stowaway() {
+    let cases: [(&str, Vec<u8>, Walker); 3] = [
+        ("ogg", build_ogg(), ogg),
+        ("matroska", build_webm(), matroska),
+        ("avi", build_avi(), riff),
+    ];
+    for (name, mut bytes, walk) in cases {
+        bytes.extend(fake_pe(600));
+        let (v, _) = facts(&walk(&bytes), &bytes);
+        assert_eq!(stow(&v), ["pe"], "{name}");
+    }
+}
+
+#[test]
+fn truncated_stream_containers_do_not_panic() {
+    let cases: [(Vec<u8>, Walker); 3] = [
+        (build_ogg(), ogg),
+        (build_flac(), flac),
+        (build_webm(), matroska),
+    ];
+    for (bytes, walk) in cases {
+        for end in 0..bytes.len() {
+            let _ = facts(&walk(&bytes[..end]), &bytes[..end]);
+        }
+    }
+}
+
+#[test]
+fn live_webm_segment_runs_to_end_of_file() {
+    let mut bytes = build_webm();
+    // Replace the two-byte size with the one-byte "unknown" marker.
+    bytes.splice(16..18, [0xFF]);
+    let (v, _) = facts(&matroska(&bytes), &bytes);
+    assert_eq!(v.get("media.valid").and_then(|x| x.as_bool()), Some(true));
+}

@@ -1,4 +1,5 @@
 use super::*;
+use crate::scan::entropy;
 
 fn build_png(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -569,4 +570,348 @@ fn oversized_encoded_text_chunk_is_flagged_without_affecting_wrapped_text() {
             .and_then(JsonValue::as_array)
             .is_some_and(|a| a.contains(&json!("encoded_text_chunk")))
     );
+}
+
+fn zlib(data: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, data).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn ihdr(width: u32, height: u32, bit_depth: u8, color_type: u8, interlace: u8) -> Vec<u8> {
+    let mut body = width.to_be_bytes().to_vec();
+    body.extend(height.to_be_bytes());
+    body.extend([bit_depth, color_type, 0, 0, interlace]);
+    body
+}
+
+/// A 4x2 RGBA picture: two rows behind their filter bytes.
+fn rgba_rows() -> Vec<u8> {
+    let mut rows = vec![0];
+    rows.extend([200, 100, 50, 255].repeat(4));
+    rows.push(0);
+    rows.extend([10, 20, 30, 0].repeat(4));
+    rows
+}
+
+fn features(values: &Values) -> Vec<&str> {
+    values
+        .get("png.features")
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default()
+}
+
+fn text<'a>(values: &'a Values, key: &str) -> Option<&'a str> {
+    values.get("png.text")?.get(key)?.as_str()
+}
+
+/// Compressed text reads like any other, in the values, the strings and the
+/// token metric alike.
+#[test]
+fn compressed_text_is_inflated() {
+    let payload = format!("powershell -enc {}", "QUJD".repeat(3000));
+    let mut ztxt = b"Comment\0\0".to_vec();
+    ztxt.extend(zlib(payload.as_bytes()));
+    let mut itxt = b"Notes\0\x01\0en\0\0".to_vec();
+    itxt.extend(zlib("h\u{e9}llo".as_bytes()));
+    let png = build_png(&[(b"zTXt", &ztxt), (b"iTXt", &itxt), (b"IEND", &[])]);
+    let (mut v, mut s, mut m) = (Values::new(), Strings::default(), Metrics::new());
+    extract(&png, &mut v, &mut s, &mut m);
+    assert_eq!(text(&v, "comment"), Some(payload.as_str()));
+    assert_eq!(text(&v, "notes"), Some("h\u{e9}llo"));
+    assert_eq!(m.get("png.text_chunk_count"), Some(2.0));
+    assert_eq!(
+        m.get("png.text_inflated_bytes"),
+        Some(payload.len() as f64 + 6.0)
+    );
+    assert_eq!(m.get("png.text_max_token_bytes"), Some(12_000.0));
+    assert!(features(&v).contains(&"encoded_text_chunk"));
+    assert!(s.text.iter().any(|row| row.value.contains("powershell")));
+}
+
+#[test]
+fn damaged_compressed_text_keeps_what_decoded() {
+    let whole: Vec<u8> = (0..4000u32)
+        .flat_map(|n| format!("{n} ").into_bytes())
+        .collect();
+    let mut body = b"Comment\0\0".to_vec();
+    let stream = zlib(&whole);
+    body.extend(&stream[..stream.len() / 2]);
+    let (v, _) = run(&build_png(&[(b"zTXt", &body), (b"IEND", &[])]));
+    assert!(text(&v, "comment").unwrap().starts_with("0 1 2 3 "));
+    assert!(features(&v).contains(&"malformed_chunk"));
+}
+
+/// The standard's Latin-1 text is not UTF-8, and a repeated keyword must not
+/// hide the text it repeats.
+#[test]
+fn latin1_and_repeated_text_survive() {
+    let png = build_png(&[
+        (b"tEXt", b"Author\0Ren\xe9"),
+        (b"tEXt", b"Comment\0first"),
+        (b"tEXt", b"Comment\0second"),
+        (b"IEND", &[]),
+    ]);
+    let (v, _) = run(&png);
+    assert_eq!(text(&v, "author"), Some("Ren\u{e9}"));
+    assert_eq!(text(&v, "comment"), Some("second"));
+    assert_eq!(
+        v.get("png.repeated_text"),
+        Some(&json!({"comment": ["first", "second"]}))
+    );
+}
+
+/// Zeros after the image are not a hundred chunks of an unknown type.
+#[test]
+fn bytes_that_are_not_a_chunk_type_end_the_walk() {
+    let mut png = build_png(&[(b"IEND", &[])]);
+    png.extend([0u8; 1200]);
+    let (v, m) = run(&png);
+    assert_eq!(m.get("png.chunk_count"), Some(1.0));
+    assert_eq!(m.get("png.unknown_chunk_count"), Some(0.0));
+    assert_eq!(m.get("png.trailing_bytes"), Some(1200.0));
+    assert_eq!(m.get("png.bytes_after_iend"), Some(1200.0));
+    assert!(v.get("media.stowaway").is_none());
+}
+
+#[test]
+fn bytes_after_iend_count_framed_and_unframed_data() {
+    let png = build_png(&[(b"IEND", &[]), (b"tEXt", b"k\0v")]);
+    let (v, m) = run(&png);
+    assert_eq!(m.get("png.bytes_after_iend"), Some(15.0));
+    assert_eq!(m.get("png.trailing_bytes"), Some(0.0));
+    assert!(!features(&v).contains(&"missing_iend"));
+}
+
+#[test]
+fn a_cut_off_image_says_so() {
+    let mut png = build_png(&[
+        (b"IHDR", &ihdr(4, 2, 8, 6, 0)),
+        (b"IDAT", &zlib(&rgba_rows())),
+    ]);
+    png.truncate(png.len() - 6);
+    let (v, _) = run(&png);
+    let names = features(&v);
+    assert!(names.contains(&"truncated_chunk") && names.contains(&"missing_iend"));
+}
+
+#[test]
+fn checksum_errors_are_counted() {
+    let mut png = build_png(&[(b"tEXt", b"k\0v"), (b"IEND", &[])]);
+    let (v, m) = run(&png);
+    assert_eq!(m.get("png.crc_error_count"), Some(0.0));
+    assert!(features(&v).is_empty());
+    png[16] ^= 1;
+    let (v, m) = run(&png);
+    assert_eq!(m.get("png.crc_error_count"), Some(1.0));
+    assert_eq!(features(&v), ["crc_mismatch"]);
+}
+
+/// A chunk name the standard knows does not vouch for a body it never holds.
+#[test]
+fn an_oversized_standard_chunk_is_a_hole() {
+    let payload = b"cmd /c whoami & ".repeat(64);
+    let (v, m) = run(&build_png(&[(b"gAMA", &payload), (b"IEND", &[])]));
+    assert!(features(&v).contains(&"malformed_chunk"));
+    assert!(m.get("media.gap_bytes").unwrap() >= 1024.0);
+    let (v, m) = run(&build_png(&[
+        (b"gAMA", &[0, 0, 0xb1, 0x8f]),
+        (b"IEND", &[]),
+    ]));
+    assert!(features(&v).is_empty());
+    assert_eq!(m.get("media.gap_bytes"), Some(0.0));
+}
+
+/// Data inside the zlib stream but past the last pixel is invisible to
+/// viewers and to a check for bytes after the stream.
+#[test]
+fn data_behind_the_pixels_is_found() {
+    let mut rows = rgba_rows();
+    rows.extend(b"Invoke-Expression $payload ".repeat(10));
+    let png = build_png(&[
+        (b"IHDR", &ihdr(4, 2, 8, 6, 0)),
+        (b"IDAT", &zlib(&rows)),
+        (b"IEND", &[]),
+    ]);
+    let (mut v, mut s, mut m) = (Values::new(), Strings::default(), Metrics::new());
+    extract(&png, &mut v, &mut s, &mut m);
+    assert_eq!(m.get("png.idat_excess_bytes"), Some(270.0));
+    assert_eq!(m.get("png.idat_unused_bytes"), Some(0.0));
+    assert!(features(&v).contains(&"idat_excess_data"));
+    assert_eq!(v.get("media.valid"), Some(&json!(false)));
+    assert!(
+        s.text
+            .iter()
+            .any(|row| row.value.contains("Invoke-Expression"))
+    );
+}
+
+/// A stream that cannot be read to its end was not checked for hidden bytes.
+#[test]
+fn an_unreadable_stream_is_not_reported_clean() {
+    let png = build_png(&[
+        (b"IHDR", &ihdr(4, 2, 8, 6, 0)),
+        (b"IDAT", b"not a zlib stream"),
+        (b"IEND", &[]),
+    ]);
+    let (v, m) = run(&png);
+    assert!(m.get("png.idat_unused_bytes").is_none());
+    assert!(m.get("png.idat_zlib_bytes").is_none());
+    assert!(m.get("png.idat_excess_bytes").is_none());
+    assert_eq!(m.get("image.width"), Some(4.0));
+    let limits = v.get("png.limits").unwrap().to_string();
+    assert!(limits.contains("idat-stream") && limits.contains("pixel-decode"));
+}
+
+/// Sizes worked out by hand from the standard's pass table.
+#[test]
+fn inflated_length_follows_depth_and_interlacing() {
+    let len = |w, h, depth, color, interlace| {
+        Header::parse(&ihdr(w, h, depth, color, interlace))
+            .unwrap()
+            .inflated_len()
+    };
+    assert_eq!(len(4, 2, 8, 6, 0), Some(2 * 17));
+    assert_eq!(len(10, 3, 1, 3, 0), Some(3 * 3));
+    assert_eq!(len(3, 1, 16, 2, 0), Some(19));
+    // 8x8 gray: passes of 1x1, 1x1, 2x1, 2x2, 4x2, 4x4 and 8x4 pixels.
+    assert_eq!(len(8, 8, 8, 0, 1), Some(2 + 2 + 3 + 6 + 10 + 20 + 36));
+    // One pixel: every pass but the first is empty.
+    assert_eq!(len(1, 1, 8, 0, 1), Some(2));
+    assert_eq!(len(1, 1, 8, 5, 0), None);
+    assert_eq!(len(1, 1, 8, 0, 2), None);
+    assert_eq!(len(u32::MAX, u32::MAX, 255, 6, 0), None);
+}
+
+/// The ratio is that of the pixels: neither metadata nor a trailer moves it.
+#[test]
+fn compression_ratio_ignores_everything_but_the_pixels() {
+    let idat = zlib(&rgba_rows());
+    let header = ihdr(4, 2, 8, 6, 0);
+    let bare = build_png(&[(b"IHDR", &header), (b"IDAT", &idat), (b"IEND", &[])]);
+    let mut padded = build_png(&[
+        (b"IHDR", &header),
+        (b"tEXt", &[b"k\0".as_slice(), &[b'x'; 5000]].concat()),
+        (b"IDAT", &idat),
+        (b"IEND", &[]),
+    ]);
+    padded.extend([7u8; 5000]);
+    for png in [bare, padded] {
+        let (_, m) = run(&png);
+        assert_eq!(
+            m.get("png.compression_ratio"),
+            Some(idat.len() as f64 / 34.0)
+        );
+    }
+}
+
+#[test]
+fn alpha_is_measured_apart_from_color() {
+    let png = build_png(&[
+        (b"IHDR", &ihdr(4, 2, 8, 6, 0)),
+        (b"IDAT", &zlib(&rgba_rows())),
+        (b"IEND", &[]),
+    ]);
+    let (_, m) = run(&png);
+    assert_eq!(m.get("png.a_entropy"), Some(1.0));
+    assert_eq!(m.get("png.transparent_ratio"), Some(0.5));
+    assert_eq!(m.get("image.color_count"), Some(2.0));
+    assert_eq!(m.get("image.r_entropy"), Some(1.0));
+    assert_eq!(m.get("image.bit_depth"), Some(8.0));
+}
+
+/// Apple's variant of a picture measures as the picture.
+#[test]
+fn cgbi_reads_as_the_image_it_was_made_from() {
+    let rows = rgba_rows();
+    let plain = build_png(&[
+        (b"IHDR", &ihdr(4, 2, 8, 6, 0)),
+        (b"IDAT", &zlib(&rows)),
+        (b"IEND", &[]),
+    ]);
+    let mut swapped = rows;
+    for row in swapped.as_chunks_mut::<17>().0 {
+        for pixel in row[1..].as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+    }
+    let stream = zlib(&swapped);
+    let apple = build_png(&[
+        (b"CgBI", &[0x50, 0, 0x20, 2]),
+        (b"IHDR", &ihdr(4, 2, 8, 6, 0)),
+        (b"IDAT", &stream[2..stream.len() - 4]),
+        (b"IEND", &[]),
+    ]);
+    let ((_, expected), (v, m)) = (run(&plain), run(&apple));
+    assert!(features(&v).contains(&"cgbi"));
+    assert_eq!(m.get("png.idat_unused_bytes"), Some(0.0));
+    for key in [
+        "image.r_entropy",
+        "image.b_entropy",
+        "image.delta_entropy",
+        "image.color_count",
+        "image.channels",
+        "png.transparent_ratio",
+    ] {
+        assert!(m.get(key).is_some());
+        assert_eq!(m.get(key), expected.get(key), "{key}");
+    }
+}
+
+#[test]
+fn icc_profile_is_checked_against_its_header() {
+    let mut profile = vec![0u8; 200];
+    profile[..4].copy_from_slice(&200u32.to_be_bytes());
+    profile[36..40].copy_from_slice(b"acsp");
+    let chunk = |profile: &[u8]| [b"Display\0\0".as_slice(), &zlib(profile)].concat();
+    let (v, m) = run(&build_png(&[(b"iCCP", &chunk(&profile)), (b"IEND", &[])]));
+    assert_eq!(features(&v), ["icc"]);
+    assert_eq!(m.get("png.icc_profile_bytes"), Some(200.0));
+    assert_eq!(v.get("png.icc_profile_name"), Some(&json!("Display")));
+    profile.extend(b"more than a profile");
+    let (v, _) = run(&build_png(&[(b"iCCP", &chunk(&profile)), (b"IEND", &[])]));
+    assert_eq!(features(&v), ["icc", "icc_invalid"]);
+}
+
+#[test]
+fn animation_palette_and_exif_are_measured() {
+    let png = build_png(&[
+        (b"PLTE", &[0; 30]),
+        (b"acTL", &[0; 8]),
+        (b"fcTL", &[0; 26]),
+        (b"fcTL", &[0; 26]),
+        (b"fdAT", &[0; 104]),
+        (
+            b"eXIf",
+            b"II\x2a\0\x08\0\0\0\x01\0\x31\x01\x02\0\x04\0\0\0GNU\0\0\0\0\0",
+        ),
+        (b"sTeG", &[1; 40]),
+        (b"IEND", &[]),
+    ]);
+    let (v, m) = run(&png);
+    assert_eq!(m.get("png.palette_entries"), Some(10.0));
+    assert_eq!(m.get("png.apng_frame_count"), Some(2.0));
+    assert_eq!(m.get("png.fdat_bytes"), Some(100.0));
+    assert_eq!(m.get("png.exif_bytes"), Some(26.0));
+    assert_eq!(m.get("png.unknown_chunk_bytes"), Some(40.0));
+    assert_eq!(v.get("png.exif"), Some(&json!({"software": "GNU"})));
+}
+
+#[test]
+fn an_impossible_timestamp_is_not_reported() {
+    for (body, expected) in [
+        (
+            [0x07, 0xe8, 2, 29, 23, 59, 60],
+            Some("2024-02-29T23:59:60Z"),
+        ),
+        ([0x07, 0xe8, 13, 1, 0, 0, 0], None),
+        ([0, 0, 0, 0, 0, 0, 0], None),
+    ] {
+        let (v, _) = run(&build_png(&[(b"tIME", &body), (b"IEND", &[])]));
+        assert_eq!(
+            v.get("png.last_modified").and_then(|x| x.as_str()),
+            expected
+        );
+    }
 }

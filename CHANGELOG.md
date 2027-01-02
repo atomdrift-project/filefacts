@@ -3,6 +3,33 @@
 All notable changes to filefacts. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 The output schema is versioned separately by `filefacts::SCHEMA_VERSION`; a bump is noted with its new value.
 
+## Unreleased
+
+### Features
+
+- PNG compressed text and ICC profiles are now read, so scripts hidden in `zTXt` or `iTXt` become searchable text.
+- PNG now reports data hidden behind the pixels (`png.idat_excess_bytes`), bad checksums, and everything after `IEND`.
+- PNGs built for iOS (`CgBI`) now get the same pixel statistics as any other PNG.
+- JPEG now reports its frame, quality, scans, bits per pixel, and the size of each kind of metadata separately.
+- JPEG images appended to another are now counted and measured, and phone multi-picture files are marked `mpf`.
+- EXIF now includes descriptions, user comments and thumbnail sizes, and is read from PNG as well.
+- `image.delta_entropy`, `image.color_count` and `image.bit_depth` help tell pictures from data stored as pixels.
+- Padding after an image, such as spaces added by a server, is now measured by `media.trailing_padding_bytes`.
+
+### Fixes
+
+- Breaking: bump `SCHEMA_VERSION` to 12, because several `image.*` and `png.*` metrics below changed meaning.
+- `image.pixel_entropy` no longer counts alpha, and a gray image now measures the same however it was saved.
+- `image.histogram_flatness` now measures the histogram; it used to be `image.pixel_entropy` divided by eight.
+- `image.edge_density` now sees edges in every color channel, not only red, and CMYK JPEGs are measured as RGB.
+- `png.compression_ratio` now compares pixel data alone, at its true bit depth, ignoring metadata and trailers.
+- `png.idat_unused_bytes` is now absent, not 0, when the image data could not be checked.
+- Zero padding after `IEND` is no longer counted as a hundred unknown chunks, nor repeated bytes called text.
+- Bytes wedged between JPEG segments, and oversized standard PNG chunks, are now reported as concealed.
+- Text that is not UTF-8, and all but the last of several comments, no longer vanishes from PNG and JPEG.
+- Photos of up to 64 MiB decoded, and JPEGs missing their end marker, now get pixel statistics.
+- JPEG now says in `jpeg.limits` why pixel statistics are missing.
+
 ## 3.7.0 (2027-01-01)
 
 ### Features

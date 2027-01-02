@@ -1,5 +1,6 @@
 //! Helpers shared across format extractors.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use serde_json::Value as JsonValue;
@@ -221,6 +222,16 @@ pub(super) fn extract_text_strings_in(
         }));
     }
     push_stng_strings(rows, strings);
+}
+
+/// `bytes` as text: UTF-8, or Latin-1 when it is not. Every byte is some
+/// Latin-1 character, so one stray accent or a legacy code page does not hide
+/// the text around it.
+pub(super) fn utf8_or_latin1(bytes: &[u8]) -> Cow<'_, str> {
+    std::str::from_utf8(bytes).map_or_else(
+        |_| Cow::Owned(bytes.iter().copied().map(char::from).collect()),
+        Cow::Borrowed,
+    )
 }
 
 /// Convenience wrapper for emitting a string-typed value into `values` at a
