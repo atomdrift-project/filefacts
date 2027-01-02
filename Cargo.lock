@@ -2373,7 +2373,7 @@ dependencies = [
 [[package]]
 name = "xz2"
 version = "0.1.7"
-source = "git+https://github.com/atomdrift-project/filefacts.git#dc5e2ef8564817abd78467deaf93f4f5430fdc35"
+source = "git+https://github.com/atomdrift-project/filefacts.git#b6c8f86d40767347bbda240e791df44f9961b6ec"
 dependencies = [
  "liblzma",
 ]
