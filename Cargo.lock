@@ -1639,7 +1639,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "stng"
 version = "3.3.0"
-source = "git+https://github.com/atomdrift-project/stng.git#4870023ffcbac71c9de033ab38c35b0b7e3fc359"
+source = "git+https://github.com/atomdrift-project/stng.git#f8f2a5885d539d5d700f392e6c45a2490fbf9ef2"
 dependencies = [
  "aho-corasick",
  "base64",
@@ -1731,18 +1731,18 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.31"
+version = "2.0.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57fbff919f794f6ba95147b59dae8081ef492bc1074df2c8b37ce353e448a76c"
+checksum = "9e8694ddce8283bcba300341399ee0ec1700ca7765170f9b03f85e5ec829a35c"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.31"
+version = "2.0.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "297f3dfdf5dc109245ee931890ac18b1c6f7402c64f9d30f011c9130f85afe1e"
+checksum = "dfb610aeb9fc84e5366be6490386efb0ea1525a3a194ddb143c6b2bfe6478a79"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2373,7 +2373,7 @@ dependencies = [
 [[package]]
 name = "xz2"
 version = "0.1.7"
-source = "git+https://github.com/atomdrift-project/filefacts.git#9ff1d887ed2391371907f85768dfb1a44fc33c47"
+source = "git+https://github.com/atomdrift-project/filefacts.git#c05b398a31e6baced8b58f54affb726242d3d717"
 dependencies = [
  "liblzma",
 ]
