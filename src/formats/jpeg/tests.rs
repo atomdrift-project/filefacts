@@ -293,7 +293,7 @@ fn exif_size_metric_tracks_app1_payload() {
     let jpeg = build_jpeg(&[(0xE1, body)]);
     let (_, m) = run(&jpeg);
     // payload = "Exif\0\0" (6) + 20 zeros = 26.
-    assert_eq!(m.get("jpeg.exif_size"), Some(26.0));
+    assert_eq!(m.get("jpeg.app1_bytes"), Some(26.0));
 }
 
 /// `file.entropy` comes from the generic pass that runs ahead of every
@@ -319,14 +319,29 @@ fn file_entropy_comes_from_the_generic_pass() {
 #[test]
 fn detects_photoshop_irb_with_iptc() {
     let mut body = b"Photoshop 3.0\0".to_vec();
-    body.extend_from_slice(b"8BIM");
-    body.extend_from_slice(&[0; 8]);
+    // Resource 0x0404, unnamed, holding one IIM dataset: a 2:05 title.
+    body.extend_from_slice(b"8BIM\x04\x04\0\0\0\0\0\x0a");
+    body.extend_from_slice(b"\x1c\x02\x05\0\x05Title");
     let jpeg = build_jpeg(&[(0xED, body)]);
     let (v, _) = run(&jpeg);
     let feats = v.get("jpeg.features").and_then(|x| x.as_array()).unwrap();
     let names: Vec<&str> = feats.iter().filter_map(|x| x.as_str()).collect();
     assert!(names.contains(&"photoshop_irb"));
     assert!(names.contains(&"iptc"));
+}
+
+/// Photoshop writes resource blocks into images that hold no IPTC record: a
+/// resolution (0x03ED) and a caption digest (0x0425) are not one.
+#[test]
+fn photoshop_resources_alone_are_not_iptc() {
+    let mut body = b"Photoshop 3.0\0".to_vec();
+    body.extend_from_slice(b"8BIM\x03\xed\0\0\0\0\0\x10\0\x48\0\0\0\x01\0\x01");
+    body.extend_from_slice(b"\0\x48\0\0\0\x01\0\x01");
+    body.extend_from_slice(b"8BIM\x04\x25\0\0\0\0\0\x10");
+    body.extend_from_slice(&[0xd4; 16]);
+    let (v, m) = run(&build_jpeg(&[(0xED, body)]));
+    assert_eq!(features(&v), ["photoshop_irb"]);
+    assert_eq!(m.get("jpeg.iptc_bytes"), Some(0.0));
 }
 
 #[test]
@@ -344,7 +359,9 @@ fn oversized_encoded_metadata_segment_is_flagged_without_affecting_wrapped_text(
         let (v, m) = run(&jpeg);
         assert_eq!(m.get("jpeg.trailing_bytes"), Some(0.0));
         assert!(
-            m.get("media.freeform_max_token_bytes").unwrap_or(0.0) >= 20_480.0,
+            m.get("media.metadata_longest_text_run_bytes")
+                .unwrap_or(0.0)
+                >= 20_480.0,
             "marker {marker:#x}: expected freeform_max_token_bytes >= 20480"
         );
         let feats = v.get("jpeg.features").and_then(|x| x.as_array()).unwrap();
@@ -364,7 +381,11 @@ fn oversized_encoded_metadata_segment_is_flagged_without_affecting_wrapped_text(
         .collect();
     let jpeg_prose = build_jpeg(&[(0xFE, prose)]);
     let (v, m) = run(&jpeg_prose);
-    assert!(m.get("media.freeform_max_token_bytes").unwrap_or(9999.0) < 100.0);
+    assert!(
+        m.get("media.metadata_longest_text_run_bytes")
+            .unwrap_or(9999.0)
+            < 100.0
+    );
     let feats: Vec<&str> = v
         .get("jpeg.features")
         .and_then(|x| x.as_array())
@@ -513,7 +534,7 @@ fn bytes_between_segments_are_a_hole() {
     jpeg.extend(&build_jpeg(&[(0xFE, b"hello".to_vec())])[2..]);
     let (v, m) = run(&jpeg);
     assert!(m.get("media.gap_bytes").unwrap() >= 500.0);
-    assert_eq!(v.get("media.stowaway"), Some(&json!(["text"])));
+    assert_eq!(v.get("media.hidden_content_kinds"), Some(&json!(["text"])));
     assert_eq!(v.get("media.valid"), Some(&json!(false)));
     // Any number of 0xFF may pad the space before a marker.
     let mut filled = vec![0xFF, 0xD8];
@@ -576,7 +597,7 @@ fn metadata_sizes_are_kept_apart() {
     ]));
     assert_eq!(m.get("jpeg.exif_bytes"), Some(26.0));
     assert_eq!(m.get("jpeg.xmp_bytes"), Some(200.0));
-    assert_eq!(m.get("jpeg.exif_size"), Some(226.0));
+    assert_eq!(m.get("jpeg.app1_bytes"), Some(226.0));
     assert_eq!(m.get("jpeg.icc_bytes"), Some(128.0));
     assert_eq!(m.get("jpeg.iptc_bytes"), Some(5.0));
     assert_eq!(m.get("jpeg.restart_interval"), Some(16.0));
@@ -611,4 +632,36 @@ fn cmyk_converts_to_what_is_printed() {
         cmyk_to_rgb(&ink.map(|v| 255 - v), false),
         cmyk_to_rgb(&ink, true)
     );
+}
+
+/// The start of a C2PA manifest store: its superbox and description box.
+fn c2pa_store() -> Vec<u8> {
+    let mut store = b"\0\0\0\x26jumb\0\0\0\x1ejumdc2pa".to_vec();
+    store.extend([0, 0x11, 0, 0x10, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71]);
+    store.extend(b"\x03c2pa\0");
+    store
+}
+
+/// A store too long for one segment goes on in the next, under the same box
+/// number. Other boxes are not part of it.
+#[test]
+fn a_manifest_store_is_measured_across_its_segments() {
+    let part = |number: u8, sequence: u8, jumbf: &[u8]| {
+        let head = [b'J', b'P', 0, number, 0, 0, 0, sequence];
+        (0xEB, [&head, jumbf].concat())
+    };
+    let store = c2pa_store();
+    let (first, second) = (
+        part(1, 1, &store),
+        part(1, 2, &[&store[..8], b"rest"].concat()),
+    );
+    let expected = (first.1.len() + second.1.len()) as f64;
+    let other = part(2, 1, b"\0\0\0\x0cjumbabcd");
+    let (v, m) = run(&build_jpeg(&[first, other.clone(), second]));
+    assert_eq!(v.get("jpeg.features"), Some(&json!(["c2pa"])));
+    assert_eq!(m.get("jpeg.c2pa_bytes"), Some(expected));
+
+    let (v, m) = run(&build_jpeg(&[other, (0xEB, b"JP".to_vec())]));
+    assert!(v.get("jpeg.features").is_none());
+    assert_eq!(m.get("jpeg.c2pa_bytes"), Some(0.0));
 }

@@ -52,10 +52,8 @@ fn benchmark_pixel_payload_probes() {
             black_box((&values, &metrics));
         }
         eprintln!(
-            "{name}: {:.3} ms/image, probes={:?}, steps={:?}",
-            start.elapsed().as_secs_f64() * 200.0,
-            metrics.get("png.pixel_payload_probe_count"),
-            metrics.get("png.pixel_payload_probe_steps")
+            "{name}: {:.3} ms/image",
+            start.elapsed().as_secs_f64() * 200.0
         );
         if let Ok(directory) = std::env::var("PNG_PROBE_SNAPSHOTS") {
             std::fs::create_dir_all(&directory).unwrap();
@@ -130,6 +128,7 @@ fn packed_samples_preserve_bitstreams_and_work_bounds() {
                                                 reference_bitstream(view, packing, &mut expected),
                                                 "{width}x{height} channels={channels} mask={mask} cap={cap}"
                                             );
+                                            assert!(actual.steps <= MAX_STEPS + 1);
                                             assert_eq!(
                                                 (actual.steps, actual.limited),
                                                 (expected.steps, expected.limited)
@@ -369,9 +368,19 @@ fn bounds_and_malformed_dimensions_are_observable() {
     assert!(values.get("png.limits").is_some());
     let pixels = vec![0; 1024 * 1024 * 3];
     extract(&pixels, 1024, 1024, 3, "u8", &mut values, &mut metrics);
-    assert!(metrics.get("png.pixel_payload_probe_steps").unwrap() <= (MAX_STEPS + 1) as f64);
-    assert_eq!(metrics.get("png.pixel_payload_limited"), Some(1.0));
+    let limits = values.get("png.limits").unwrap().to_string();
+    assert!(limits.contains("payload search stopped"), "{limits}");
     assert!(kinds(&values).is_empty());
+}
+
+/// Sampling a prefix is how the search works. Only a cap that kept it from
+/// one is a limit.
+#[test]
+fn a_finished_search_is_not_limited() {
+    let pixels = vec![0; 500 * 500 * 4];
+    let (mut values, mut metrics) = (Values::new(), Metrics::new());
+    extract(&pixels, 500, 500, 4, "u8", &mut values, &mut metrics);
+    assert!(values.get("png.limits").is_none());
 }
 
 #[test]
@@ -545,7 +554,6 @@ fn reference_bitstream(view: PixelView<'_>, packing: Packing<'_>, probe: &mut Pr
                     byte = 0;
                     used = 0;
                     if out.len() == packing.cap {
-                        probe.limited |= index + 1 < total;
                         return out;
                     }
                 }

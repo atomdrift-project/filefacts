@@ -8,12 +8,15 @@ The output schema is versioned separately by `filefacts::SCHEMA_VERSION`; a bump
 ### Features
 
 - PNG compressed text and ICC profiles are now read, so scripts hidden in `zTXt` or `iTXt` become searchable text.
-- PNG now reports data hidden behind the pixels (`png.idat_excess_bytes`), bad checksums, and everything after `IEND`.
+- PNG now reports data hidden behind the pixels (`png.idat_inflated_excess_bytes`), bad checksums, and everything after `IEND`.
 - PNGs built for iOS (`CgBI`) now get the same pixel statistics as any other PNG.
 - JPEG now reports its frame, quality, scans, bits per pixel, and the size of each kind of metadata separately.
 - JPEG images appended to another are now counted and measured, and phone multi-picture files are marked `mpf`.
-- EXIF now includes descriptions, user comments and thumbnail sizes, and is read from PNG as well.
-- `image.delta_entropy`, `image.color_count` and `image.bit_depth` help tell pictures from data stored as pixels.
+- EXIF now includes descriptions, user comments and thumbnail sizes, and is read from PNG, even stored as hex text.
+- PNG image data that is not a zlib stream, or stops short, is now flagged `idat_invalid` or `idat_incomplete`.
+- C2PA provenance in PNG and JPEG is now flagged `c2pa` and measured; a PNG `caBX` chunk without it is malformed.
+- PNG now reports the color space of HDR images in `png.cicp`.
+- `image.neighbor_difference_entropy`, `image.color_count` and `image.bit_depth` help tell pictures from data stored as pixels.
 - Padding after an image, such as spaces added by a server, is now measured by `media.trailing_padding_bytes`.
 
 ### Fixes
@@ -29,6 +32,15 @@ The output schema is versioned separately by `filefacts::SCHEMA_VERSION`; a bump
 - Text that is not UTF-8, and all but the last of several comments, no longer vanishes from PNG and JPEG.
 - Photos of up to 64 MiB decoded, and JPEGs missing their end marker, now get pixel statistics.
 - JPEG now says in `jpeg.limits` why pixel statistics are missing.
+- Breaking: remove `png.pixel_payload_limited` and `png.pixel_payload_probe_*`, which measured the search, not the image.
+- Breaking: rename `jpeg.exif_size` to `jpeg.app1_bytes`; it counts every APP1 segment, XMP included.
+- Breaking: rename `image.{r,g,b}_entropy` to `image.{red,green,blue}_entropy` and `png.a_entropy` to `png.alpha_entropy`.
+- Breaking: rename `{media,font}.stowaway_{bytes,entropy}` to `{media,font}.hidden_{bytes,entropy}`.
+- Breaking: rename the lists `{media,font}.stowaway` to `{media,font}.hidden_content_kinds`.
+- Breaking: rename the `stowaway` font feature to `hidden_data`.
+- Breaking: rename `*max_token_bytes` to `png.longest_text_run_bytes` and `media.{trailing,metadata}_longest_text_run_bytes`.
+- `png.limits` now mentions the pixel payload search only when a cap cut it short, not for nearly every PNG.
+- The `iptc` feature now needs an actual IPTC record; any Photoshop resource block used to raise it.
 
 ## 3.7.0 (2027-01-01)
 

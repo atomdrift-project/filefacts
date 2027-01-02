@@ -72,8 +72,6 @@ static POWERSHELL: LazyLock<Regex> = LazyLock::new(|| {
 #[derive(Default)]
 struct Probe {
     steps: usize,
-    count: usize,
-    bytes: usize,
     limited: bool,
     found: Vec<Value>,
     seen: BTreeSet<(String, String)>,
@@ -81,8 +79,6 @@ struct Probe {
 
 impl Probe {
     fn inspect(&mut self, bytes: &[u8], layout: &str) {
-        self.count += 1;
-        self.bytes += bytes.len();
         if self.found.len() >= MAX_PAYLOADS {
             self.limited = true;
             return;
@@ -538,11 +534,7 @@ fn bitstream(samples: &[u8], total: usize, packing: Packing<'_>, probe: &mut Pro
 /// fewest.
 fn charge(samples: &[u8], total: usize, packing: Packing<'_>, probe: &mut Probe) -> usize {
     let Packing {
-        offsets,
-        prime,
-        mask,
-        cap,
-        ..
+        offsets, mask, cap, ..
     } = packing;
     let bit_count = mask.count_ones();
     let per_pixel = offsets.len().max(1);
@@ -554,11 +546,9 @@ fn charge(samples: &[u8], total: usize, packing: Packing<'_>, probe: &mut Probe)
     let allowed = MAX_STEPS.saturating_sub(probe.steps);
     let read = wanted.min(present).min(allowed);
     if read == wanted {
-        // Full: more of the image lies past the last pixel read, or does not.
-        let last = wanted.saturating_sub(1);
-        let index = prime.map_or(Some(last), |primes| primes.get(last).copied());
+        // Full. A prefix is all the probe reads, so the pixels past it are
+        // not ones a limit kept it from.
         probe.steps += read;
-        probe.limited |= index.is_some_and(|index| index + 1 < total);
     } else if allowed < present {
         // The step that would read the next pixel is the one over budget.
         probe.steps += read + 1;
@@ -846,30 +836,11 @@ pub(super) fn extract(
             .and_then(Value::as_array)
             .map_or(0.0, |v| v.len() as f64),
     );
-    metrics.insert(
-        metric!("png.pixel_payload_probe_count"),
-        metrics.get("png.pixel_payload_probe_count").unwrap_or(0.0) + probe.count as f64,
-    );
-    metrics.insert(
-        metric!("png.pixel_payload_probe_bytes"),
-        metrics.get("png.pixel_payload_probe_bytes").unwrap_or(0.0) + probe.bytes as f64,
-    );
-    metrics.insert(
-        metric!("png.pixel_payload_probe_steps"),
-        metrics.get("png.pixel_payload_probe_steps").unwrap_or(0.0) + probe.steps as f64,
-    );
-    metrics.insert(
-        metric!("png.pixel_payload_limited"),
-        metrics
-            .get("png.pixel_payload_limited")
-            .unwrap_or(0.0)
-            .max(f64::from(u8::from(probe.limited))),
-    );
     if probe.limited {
         let mut limits = Limits::default();
         limits.push(
             "pixel-payloads",
-            "bounded pixel prefixes, traversal, or recovered-payload limit reached",
+            "payload search stopped at its step, pixel or payload cap",
         );
         limits.emit(values, value_key!("png.limits"));
     }

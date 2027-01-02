@@ -10,7 +10,7 @@ fn facts(cov: &Coverage, bytes: &[u8]) -> (Values, Metrics) {
 }
 
 fn stow(v: &Values) -> Vec<String> {
-    v.get("media.stowaway")
+    v.get("media.hidden_content_kinds")
         .and_then(|x| x.as_array())
         .map(|a| {
             a.iter()
@@ -210,7 +210,7 @@ fn gif_metadata_payloads_are_inspected_without_claiming_concealment() {
         let (v, m) = facts(&gif(&image), &image);
         assert_eq!(v.get("media.valid").and_then(|v| v.as_bool()), Some(true));
         assert_eq!(m.get("media.trailing_bytes"), Some(0.0));
-        assert_eq!(m.get("media.stowaway_bytes"), Some(0.0));
+        assert_eq!(m.get("media.hidden_bytes"), Some(0.0));
         if payload.starts_with(b"MZ") {
             assert_eq!(stow(&v), vec!["pe"]);
         } else {
@@ -285,7 +285,7 @@ fn mp3_id3_is_freeform_and_appended_payload_is_caught() {
         Some("mp3")
     );
     // The 128-byte ASCII ID3 body is author content, not concealed space.
-    assert_eq!(m.get("media.stowaway_bytes"), Some(0.0));
+    assert_eq!(m.get("media.hidden_bytes"), Some(0.0));
     assert!(stow(&v).is_empty());
 }
 

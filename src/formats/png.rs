@@ -14,18 +14,24 @@
 //!   keyword keeps its last text here and lists all of them, in order, under
 //!   `png.repeated_text.<keyword>`.
 //! - `png.exif.{make, model, software, datetime, datetime_original, artist,
-//!   copyright, description, user_comment}` from `eXIf`.
+//!   copyright, description, user_comment}` from `eXIf`, or from the
+//!   hexadecimal "Raw profile type" text that image servers write instead.
 //! - `png.last_modified`, the `tIME` timestamp as ISO-8601, when it is a
 //!   possible one.
 //! - `png.icc_profile_name` from `iCCP`.
+//! - `png.cicp.{color_primaries, transfer_function, matrix_coefficients,
+//!   full_range}` from `cICP`, the code points of ITU-T H.273. HDR images
+//!   name their color space this way.
 //! - `png.chunks[]`, every chunk type in document order, and
 //!   `png.unknown_chunks[]`, the types outside the PNG and APNG standards.
-//! - `png.features[]`: `apng`, `cgbi` (Apple's iOS variant), `exif`, `icc`,
+//! - `png.features[]`: `apng`, `c2pa` (a manifest store saying where the
+//!   image came from, not verified), `cgbi` (Apple's iOS variant), `exif`, `icc`,
 //!   `icc_invalid` (not a profile, or not the size it declares),
 //!   `malformed_chunk` (a standard chunk that does not fit its definition),
 //!   `crc_mismatch`, `missing_iend`, `truncated_chunk`, `trailing_data`,
 //!   `post_iend_chunks`, `trailer_ends_with_iend`, `idat_trailing_data`,
-//!   `idat_excess_data`, `encoded_text_chunk`.
+//!   `idat_excess_data`, `idat_incomplete` (too little data for the
+//!   image), `idat_invalid` (not a zlib stream), `encoded_text_chunk`.
 //! - `png.limits[]`: what was not measured, and why.
 //!
 //! Metrics, sizes being chunk bodies without length, type and CRC:
@@ -33,14 +39,18 @@
 //! - `png.trailing_bytes` follow the last complete chunk, whichever it is;
 //!   `png.bytes_after_iend` follow the image itself, in chunks or not.
 //! - `png.idat_zlib_bytes` are the IDAT bytes the image's zlib stream uses
-//!   and `png.idat_unused_bytes` the rest. `png.idat_excess_bytes` are
+//!   and `png.idat_unused_bytes` the rest. `png.idat_inflated_excess_bytes` are
 //!   inflated past what the image's dimensions need. All three are absent
 //!   when the stream could not be read to its end.
 //! - `png.compression_ratio` is the IDAT size over the size it inflates to
 //!   for these dimensions.
+//! - `png.longest_text_run_bytes` is the longest stretch without whitespace
+//!   in any text. Prose breaks every few bytes; encoded data does not.
 //! - `png.text_chunk_bytes` are as stored, `png.text_inflated_bytes` what the
 //!   compressed ones inflate to.
-//! - `png.a_entropy` and `png.transparent_ratio`, the share of fully
+//! - `png.pixel_payload_count` is how many scripts, programs and the like were
+//!   found hidden in the pixel values; `png.pixel_payloads[]` lists them.
+//! - `png.alpha_entropy` and `png.transparent_ratio`, the share of fully
 //!   transparent pixels, describe the alpha channel. Both are 0 without one.
 //! - Statistics of an animated PNG are those of its default image;
 //!   `png.apng_frame_count` and `png.fdat_bytes` measure the others.
@@ -55,7 +65,8 @@ use crate::bytes::sat_usize;
 use crate::formats::bounded::Limits;
 use crate::formats::carrier::{self, Coverage};
 use crate::formats::common::{
-    XorScan, append_decoded_strings, extract_binary_strings, utf8_or_latin1,
+    XorScan, append_decoded_strings, extract_binary_strings, hex_nibble, is_c2pa_store,
+    utf8_or_latin1,
 };
 use crate::formats::exif::Exif;
 use crate::formats::image_stats;
@@ -206,6 +217,7 @@ pub(super) fn extract(
     let mut unknown_count: usize = 0;
     let mut unknown_bytes: usize = 0;
     let mut exif_bytes: usize = 0;
+    let mut c2pa_bytes: usize = 0;
     let mut icc_profile_bytes: usize = 0;
     let mut palette_entries: usize = 0;
     let mut apng_frames: usize = 0;
@@ -232,6 +244,7 @@ pub(super) fn extract(
     let mut exif: Option<Exif> = None;
     let mut time_value: Option<String> = None;
     let mut icc_name: Option<String> = None;
+    let mut cicp: Option<[u8; 4]> = None;
 
     let mut i = 8usize;
     while let Some(head) = bytes.get(i..).and_then(<[u8]>::first_chunk::<8>) {
@@ -332,6 +345,18 @@ pub(super) fn extract(
                     if token >= 8192 {
                         features.flag("encoded_text_chunk");
                     }
+                    if text.keyword.starts_with("Raw profile type ")
+                        && let Some(profile) = raw_profile(&value)
+                    {
+                        let tiff = profile.strip_prefix(b"Exif\0\0").unwrap_or(&profile);
+                        if tiff.starts_with(b"II\x2a\0") || tiff.starts_with(b"MM\0\x2a") {
+                            features.flag("exif");
+                            exif_bytes += profile.len();
+                            exif.get_or_insert_default().read(tiff);
+                        }
+                        decoded.extend_from_slice(&profile);
+                        decoded.push(b'\n');
+                    }
                     text_kv
                         .entry(snake_case(&text.keyword))
                         .or_default()
@@ -377,6 +402,12 @@ pub(super) fn extract(
                 exif_bytes += length;
                 exif.get_or_insert_default().read(body);
             }
+            "caBX" if is_c2pa_store(body) => {
+                features.flag("c2pa");
+                c2pa_bytes += length;
+            }
+            "caBX" => features.flag("malformed_chunk"),
+            "cICP" if well_formed => cicp = cicp.or_else(|| body.first_chunk().copied()),
             "acTL" | "fcTL" | "fdAT" => {
                 features.flag("apng");
                 match ctype {
@@ -471,8 +502,16 @@ pub(super) fn extract(
     let stream = claim_idat_stream(bytes, &idat_extents, cgbi, inflated_len, &mut coverage);
     let stream = match stream {
         Ok(stream) => stream,
-        Err(reason) => {
+        Err(StreamError::Capped(reason)) => {
             limits.push("idat-stream", reason);
+            None
+        }
+        Err(StreamError::Invalid(error)) => {
+            limits.push(
+                "idat-stream",
+                format!("IDAT stream did not inflate: {error}"),
+            );
+            features.flag("idat_invalid");
             None
         }
     };
@@ -487,9 +526,12 @@ pub(super) fn extract(
             coverage.problem("image data continues past the last pixel");
             decoded.extend_from_slice(&stream.excess);
         }
+        if inflated_len.is_some_and(|need| stream.inflated < need) {
+            features.flag("idat_incomplete");
+        }
         metrics.insert(metric!("png.idat_zlib_bytes"), stream.consumed as f64);
         metrics.insert(metric!("png.idat_unused_bytes"), unused as f64);
-        metrics.insert(metric!("png.idat_excess_bytes"), excess as f64);
+        metrics.insert(metric!("png.idat_inflated_excess_bytes"), excess as f64);
     }
     if let Some(need) = inflated_len.filter(|&need| need > 0 && idat_bytes > 0) {
         let used = stream.map_or(idat_bytes, |stream| stream.consumed);
@@ -557,6 +599,17 @@ pub(super) fn extract(
     if let Some(n) = icc_name {
         values.insert_key(value_key!("png.icc_profile_name"), JsonValue::String(n));
     }
+    if let Some([primaries, transfer, matrix, full_range]) = cicp {
+        values.insert_key(
+            value_key!("png.cicp"),
+            json!({
+                "color_primaries": primaries,
+                "transfer_function": transfer,
+                "matrix_coefficients": matrix,
+                "full_range": full_range,
+            }),
+        );
+    }
     if !chunks.is_empty() {
         values.insert_key(value_key!("png.chunks"), JsonValue::Array(chunks));
     }
@@ -582,6 +635,7 @@ pub(super) fn extract(
     for (key, count) in [
         (metric!("png.apng_frame_count"), apng_frames),
         (metric!("png.bytes_after_iend"), bytes_after_iend),
+        (metric!("png.c2pa_bytes"), c2pa_bytes),
         (metric!("png.chunk_count"), chunks_total),
         (metric!("png.crc_error_count"), crc_errors),
         (metric!("png.exif_bytes"), exif_bytes),
@@ -594,7 +648,7 @@ pub(super) fn extract(
         (metric!("png.text_chunk_bytes"), text_chunk_bytes),
         (metric!("png.text_chunk_count"), text_chunks),
         (metric!("png.text_inflated_bytes"), text_inflated_bytes),
-        (metric!("png.text_max_token_bytes"), text_max_token_bytes),
+        (metric!("png.longest_text_run_bytes"), text_max_token_bytes),
         (metric!("png.trailing_bytes"), trailing_bytes),
         (metric!("png.trailing_chunk_count"), chunks_after_iend),
         (metric!("png.unknown_chunk_bytes"), unknown_bytes),
@@ -667,6 +721,14 @@ fn is_icc_profile(profile: &[u8]) -> bool {
     declared.map(sat_usize) == Some(profile.len()) && profile.get(36..40) == Some(b"acsp")
 }
 
+/// Why the image's zlib stream was not read to its end.
+enum StreamError {
+    /// It is larger than the analysis bounds.
+    Capped(&'static str),
+    /// It is not a zlib stream, or is damaged. Decoders reject the image.
+    Invalid(std::io::Error),
+}
+
 /// What one pass over the image's zlib stream found.
 struct IdatStream {
     /// IDAT bytes the stream occupies.
@@ -690,7 +752,7 @@ fn claim_idat_stream(
     raw_deflate: bool,
     inflated_len: Option<u64>,
     coverage: &mut Coverage,
-) -> Result<Option<IdatStream>, String> {
+) -> Result<Option<IdatStream>, StreamError> {
     let stream = read_idat_stream(bytes, extents, raw_deflate, inflated_len);
     let Ok(Some(found)) = &stream else {
         for extent in extents {
@@ -737,8 +799,10 @@ fn read_idat_stream(
     extents: &[IdatExtent],
     raw_deflate: bool,
     inflated_len: Option<u64>,
-) -> Result<Option<IdatStream>, String> {
-    let joined = join_idat(bytes, extents).ok_or("IDAT data larger than the analysis cap")?;
+) -> Result<Option<IdatStream>, StreamError> {
+    let joined = join_idat(bytes, extents).ok_or(StreamError::Capped(
+        "IDAT data larger than the analysis cap",
+    ))?;
     if joined.is_empty() {
         return Ok(None);
     }
@@ -761,20 +825,23 @@ fn read_idat_stream(
 
 /// Read `decoder` to its end, returning how much it produced and the start of
 /// what came after the first `image_len` bytes.
-fn drain(decoder: &mut impl Read, image_len: Option<u64>) -> Result<(u64, Vec<u8>), String> {
-    let error = |e: std::io::Error| format!("IDAT stream did not inflate: {e}");
+fn drain(decoder: &mut impl Read, image_len: Option<u64>) -> Result<(u64, Vec<u8>), StreamError> {
     let image_len = image_len.unwrap_or(u64::MAX).min(MAX_IDAT_INFLATE_BYTES);
-    let image = std::io::copy(&mut decoder.take(image_len), &mut sink()).map_err(error)?;
+    let image =
+        std::io::copy(&mut decoder.take(image_len), &mut sink()).map_err(StreamError::Invalid)?;
     let mut excess = Vec::new();
     decoder
         .take(MAX_EXCESS_KEPT)
         .read_to_end(&mut excess)
-        .map_err(error)?;
+        .map_err(StreamError::Invalid)?;
     let mut inflated = image + excess.len() as u64;
     let left = (MAX_IDAT_INFLATE_BYTES + 1).saturating_sub(inflated);
-    inflated += std::io::copy(&mut decoder.take(left), &mut sink()).map_err(error)?;
+    inflated +=
+        std::io::copy(&mut decoder.take(left), &mut sink()).map_err(StreamError::Invalid)?;
     if inflated > MAX_IDAT_INFLATE_BYTES {
-        return Err("IDAT stream inflates past the analysis cap".to_string());
+        return Err(StreamError::Capped(
+            "IDAT stream inflates past the analysis cap",
+        ));
     }
     Ok((inflated, excess))
 }
@@ -874,7 +941,7 @@ fn extract_pixel_stats(
 
     let alpha = image_stats::emit(&pixels, width, height, channels, metrics);
     metrics.insert(
-        metric!("png.a_entropy"),
+        metric!("png.alpha_entropy"),
         image_stats::histogram_entropy(&alpha),
     );
     let [transparent, ..] = alpha;
@@ -989,6 +1056,23 @@ fn is_well_formed_aapt_chunk(ctype: &str, body: &[u8]) -> bool {
         "npLb" => body.len() == 16,
         _ => false,
     }
+}
+
+/// The bytes of a "Raw profile type" text: the way ImageMagick and libwebp put
+/// a metadata block where only text fits. A line naming the profile, a line
+/// with its length, then the bytes in hexadecimal, wrapped. `None` for text
+/// of any other shape.
+fn raw_profile(text: &str) -> Option<Vec<u8>> {
+    let mut lines = text.trim_start().splitn(3, '\n');
+    let (_name, length, hex) = (lines.next()?, lines.next()?, lines.next()?);
+    length.trim().parse::<usize>().ok()?;
+    let nibbles: Vec<u8> = hex
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .map(hex_nibble)
+        .collect::<Option<_>>()?;
+    let pairs = nibbles.as_chunks::<2>().0;
+    Some(pairs.iter().map(|[high, low]| high << 4 | low).collect())
 }
 
 /// A text chunk taken apart: its keyword, and its text as stored.

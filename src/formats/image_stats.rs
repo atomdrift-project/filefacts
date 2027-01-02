@@ -19,12 +19,12 @@ pub(super) const MAX_DECODE_BYTES: usize = 64 * 1024 * 1024;
 /// (gray, alpha), three (RGB) or four (RGBA) 8-bit channels.
 ///
 /// - `image.pixel_entropy`: Shannon entropy of every color sample, in bits.
-/// - `image.{r,g,b}_entropy`: the same per channel; all three are the gray
+/// - `image.{red,green,blue}_entropy`: the same per channel; all three are the gray
 ///   channel's in a grayscale image.
 /// - `image.histogram_flatness`: how evenly samples spread over the 256
 ///   values, from 0 for a single value to 1 for a uniform histogram.
-/// - `image.delta_entropy`: entropy of the difference between each sample and
-///   its left neighbor. Pictures are locally smooth, so it stays well below
+/// - `image.neighbor_difference_entropy`: entropy of the difference between
+///   each sample and its left neighbor. Pictures are locally smooth, so it stays well below
 ///   `pixel_entropy`; data stored as pixels has no such structure.
 /// - `image.edge_density`: see [`edge_density`].
 /// - `image.color_count`: distinct colors.
@@ -50,11 +50,11 @@ pub(super) fn emit(
         metric!("image.histogram_flatness"),
         histogram_flatness(&all),
     );
-    metrics.insert(metric!("image.r_entropy"), histogram_entropy(red));
-    metrics.insert(metric!("image.g_entropy"), histogram_entropy(green));
-    metrics.insert(metric!("image.b_entropy"), histogram_entropy(blue));
+    metrics.insert(metric!("image.red_entropy"), histogram_entropy(red));
+    metrics.insert(metric!("image.green_entropy"), histogram_entropy(green));
+    metrics.insert(metric!("image.blue_entropy"), histogram_entropy(blue));
     metrics.insert(
-        metric!("image.delta_entropy"),
+        metric!("image.neighbor_difference_entropy"),
         delta_entropy(pixels, width, channels),
     );
     metrics.insert(

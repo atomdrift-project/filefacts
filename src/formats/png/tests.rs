@@ -83,8 +83,8 @@ fn c2pa_chunk_is_claimed_metadata_not_an_interior_hole() {
     assert_eq!(m.get("png.unknown_chunk_count"), Some(0.0));
     assert!(v.get("png.unknown_chunks").is_none());
     assert_eq!(m.get("media.gap_bytes"), Some(0.0));
-    assert_eq!(m.get("media.stowaway_bytes"), Some(0.0));
-    assert!(v.get("media.stowaway").is_none());
+    assert_eq!(m.get("media.hidden_bytes"), Some(0.0));
+    assert!(v.get("media.hidden_content_kinds").is_none());
     assert!(
         v.get("png.chunks")
             .unwrap()
@@ -104,7 +104,7 @@ fn c2pa_chunk_does_not_hide_an_embedded_executable() {
     let (v, m) = run(&png);
     assert_eq!(m.get("media.gap_bytes"), Some(0.0));
     assert!(
-        v.get("media.stowaway")
+        v.get("media.hidden_content_kinds")
             .unwrap()
             .as_array()
             .unwrap()
@@ -148,7 +148,7 @@ fn aapt_ninepatch_chunks_are_claimed_structure() {
     assert!(v.get("png.unknown_chunks").is_some());
     // ...but not as unaccounted-for bytes.
     assert_eq!(m.get("media.gap_bytes"), Some(0.0));
-    assert_eq!(m.get("media.stowaway_bytes"), Some(0.0));
+    assert_eq!(m.get("media.hidden_bytes"), Some(0.0));
 }
 
 #[test]
@@ -305,9 +305,12 @@ fn idat_payload_after_zlib_stream_is_stowaway() {
     );
     assert_eq!(m.get("png.idat_zlib_bytes"), Some(compressed.len() as f64));
     assert_eq!(m.get("png.idat_unused_bytes"), Some(hidden.len() as f64));
-    assert_eq!(m.get("media.stowaway_bytes"), Some(hidden.len() as f64));
+    assert_eq!(m.get("media.hidden_bytes"), Some(hidden.len() as f64));
     assert_eq!(m.get("media.gap_bytes"), Some(hidden.len() as f64));
-    assert_eq!(v.get("media.stowaway"), Some(&json!(["high_entropy"])));
+    assert_eq!(
+        v.get("media.hidden_content_kinds"),
+        Some(&json!(["high_entropy"]))
+    );
     assert_eq!(v.get("media.valid"), Some(&json!(false)));
 }
 
@@ -369,13 +372,13 @@ fn pixel_stats_constant_rgb_image() {
     let hf = m.get("image.histogram_flatness").unwrap();
     assert!(hf.abs() < 1e-6);
     // Channel-entropy fields are populated.
-    assert!(m.get("image.r_entropy").is_some());
-    assert!(m.get("image.g_entropy").is_some());
-    assert!(m.get("image.b_entropy").is_some());
+    assert!(m.get("image.red_entropy").is_some());
+    assert!(m.get("image.green_entropy").is_some());
+    assert!(m.get("image.blue_entropy").is_some());
     // Compression ratio defined (real PNG > raw size for tiny imgs).
     assert!(m.get("png.compression_ratio").unwrap() > 0.0);
-    // No alpha channel — a_entropy stays 0.
-    assert_eq!(m.get("png.a_entropy"), Some(0.0));
+    // No alpha channel — alpha_entropy stays 0.
+    assert_eq!(m.get("png.alpha_entropy"), Some(0.0));
 }
 
 #[test]
@@ -401,9 +404,9 @@ fn pixel_stats_natural_image_has_nonzero_entropy() {
     let (_, m) = run(&out);
     let pe = m.get("image.pixel_entropy").unwrap();
     assert!(pe > 1.0, "expected significant entropy, got {pe}");
-    let r = m.get("image.r_entropy").unwrap();
-    let g = m.get("image.g_entropy").unwrap();
-    let b = m.get("image.b_entropy").unwrap();
+    let r = m.get("image.red_entropy").unwrap();
+    let g = m.get("image.green_entropy").unwrap();
+    let b = m.get("image.blue_entropy").unwrap();
     assert!(r > 0.0 && g > 0.0 && b > 0.0);
 }
 
@@ -496,7 +499,7 @@ fn iend_suffix_never_hides_an_appended_executable() {
     );
     assert!(
         values
-            .get("media.stowaway")
+            .get("media.hidden_content_kinds")
             .unwrap()
             .as_array()
             .unwrap()
@@ -545,7 +548,7 @@ fn oversized_encoded_text_chunk_is_flagged_without_affecting_wrapped_text() {
     let (values, metrics) = run(&png);
     assert_eq!(metrics.get("png.trailing_bytes"), Some(0.0));
     assert!(metrics.get("png.max_text_chunk_bytes").unwrap() >= 10240.0);
-    assert!(metrics.get("png.text_max_token_bytes").unwrap() >= 10240.0);
+    assert!(metrics.get("png.longest_text_run_bytes").unwrap() >= 10240.0);
     assert!(
         values
             .get("png.features")
@@ -564,7 +567,7 @@ fn oversized_encoded_text_chunk_is_flagged_without_affecting_wrapped_text() {
     );
     let benign = build_png(&[(b"tEXt", &prose), (b"IEND", &[])]);
     let (v2, m2) = run(&benign);
-    assert!(m2.get("png.text_max_token_bytes").unwrap() < 64.0);
+    assert!(m2.get("png.longest_text_run_bytes").unwrap() < 64.0);
     assert!(
         !v2.get("png.features")
             .and_then(JsonValue::as_array)
@@ -625,7 +628,7 @@ fn compressed_text_is_inflated() {
         m.get("png.text_inflated_bytes"),
         Some(payload.len() as f64 + 6.0)
     );
-    assert_eq!(m.get("png.text_max_token_bytes"), Some(12_000.0));
+    assert_eq!(m.get("png.longest_text_run_bytes"), Some(12_000.0));
     assert!(features(&v).contains(&"encoded_text_chunk"));
     assert!(s.text.iter().any(|row| row.value.contains("powershell")));
 }
@@ -672,7 +675,7 @@ fn bytes_that_are_not_a_chunk_type_end_the_walk() {
     assert_eq!(m.get("png.unknown_chunk_count"), Some(0.0));
     assert_eq!(m.get("png.trailing_bytes"), Some(1200.0));
     assert_eq!(m.get("png.bytes_after_iend"), Some(1200.0));
-    assert!(v.get("media.stowaway").is_none());
+    assert!(v.get("media.hidden_content_kinds").is_none());
 }
 
 #[test]
@@ -736,7 +739,7 @@ fn data_behind_the_pixels_is_found() {
     ]);
     let (mut v, mut s, mut m) = (Values::new(), Strings::default(), Metrics::new());
     extract(&png, &mut v, &mut s, &mut m);
-    assert_eq!(m.get("png.idat_excess_bytes"), Some(270.0));
+    assert_eq!(m.get("png.idat_inflated_excess_bytes"), Some(270.0));
     assert_eq!(m.get("png.idat_unused_bytes"), Some(0.0));
     assert!(features(&v).contains(&"idat_excess_data"));
     assert_eq!(v.get("media.valid"), Some(&json!(false)));
@@ -758,8 +761,9 @@ fn an_unreadable_stream_is_not_reported_clean() {
     let (v, m) = run(&png);
     assert!(m.get("png.idat_unused_bytes").is_none());
     assert!(m.get("png.idat_zlib_bytes").is_none());
-    assert!(m.get("png.idat_excess_bytes").is_none());
+    assert!(m.get("png.idat_inflated_excess_bytes").is_none());
     assert_eq!(m.get("image.width"), Some(4.0));
+    assert!(features(&v).contains(&"idat_invalid"));
     let limits = v.get("png.limits").unwrap().to_string();
     assert!(limits.contains("idat-stream") && limits.contains("pixel-decode"));
 }
@@ -814,10 +818,10 @@ fn alpha_is_measured_apart_from_color() {
         (b"IEND", &[]),
     ]);
     let (_, m) = run(&png);
-    assert_eq!(m.get("png.a_entropy"), Some(1.0));
+    assert_eq!(m.get("png.alpha_entropy"), Some(1.0));
     assert_eq!(m.get("png.transparent_ratio"), Some(0.5));
     assert_eq!(m.get("image.color_count"), Some(2.0));
-    assert_eq!(m.get("image.r_entropy"), Some(1.0));
+    assert_eq!(m.get("image.red_entropy"), Some(1.0));
     assert_eq!(m.get("image.bit_depth"), Some(8.0));
 }
 
@@ -847,9 +851,9 @@ fn cgbi_reads_as_the_image_it_was_made_from() {
     assert!(features(&v).contains(&"cgbi"));
     assert_eq!(m.get("png.idat_unused_bytes"), Some(0.0));
     for key in [
-        "image.r_entropy",
-        "image.b_entropy",
-        "image.delta_entropy",
+        "image.red_entropy",
+        "image.blue_entropy",
+        "image.neighbor_difference_entropy",
         "image.color_count",
         "image.channels",
         "png.transparent_ratio",
@@ -914,4 +918,103 @@ fn an_impossible_timestamp_is_not_reported() {
             expected
         );
     }
+}
+
+/// Too few rows is a different fault from no zlib stream at all.
+#[test]
+fn an_image_short_of_data_says_so() {
+    let rows = rgba_rows();
+    for (rows, incomplete) in [(&rows[..17], true), (&rows[..], false)] {
+        let (v, m) = run(&build_png(&[
+            (b"IHDR", &ihdr(4, 2, 8, 6, 0)),
+            (b"IDAT", &zlib(rows)),
+            (b"IEND", &[]),
+        ]));
+        assert_eq!(features(&v).contains(&"idat_incomplete"), incomplete);
+        assert!(!features(&v).contains(&"idat_invalid"));
+        assert_eq!(m.get("png.idat_unused_bytes"), Some(0.0));
+    }
+}
+
+/// EXIF written as hexadecimal text, as Google's image servers do.
+#[test]
+fn exif_in_a_raw_profile_is_read() {
+    let tiff = "49492a00080000000100310102000700\n00001a00000000000000476f6f676c650000\n";
+    let text = format!("\ngeneric profile\n      34\n{tiff}");
+    let body = [
+        b"Raw profile type APP1\0\0".as_slice(),
+        &zlib(text.as_bytes()),
+    ]
+    .concat();
+    let (v, m) = run(&build_png(&[(b"zTXt", &body), (b"IEND", &[])]));
+    assert_eq!(v.get("png.exif"), Some(&json!({"software": "Google"})));
+    assert_eq!(m.get("png.exif_bytes"), Some(34.0));
+    assert_eq!(features(&v), ["exif"]);
+}
+
+/// Any profile's bytes are searchable text, and text of another shape is
+/// left alone.
+#[test]
+fn raw_profiles_decode_or_are_left_alone() {
+    let hex: String = b"Invoke-Expression $payload"
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let body = format!("Raw profile type xmp\0\nxmp\n      26\n{hex}\n");
+    let png = build_png(&[(b"tEXt", body.as_bytes()), (b"IEND", &[])]);
+    let (mut v, mut s, mut m) = (Values::new(), Strings::default(), Metrics::new());
+    extract(&png, &mut v, &mut s, &mut m);
+    assert!(
+        s.text
+            .iter()
+            .any(|row| row.value.contains("Invoke-Expression"))
+    );
+    assert!(features(&v).is_empty());
+    for text in ["", "xmp", "xmp\n12", "xmp\nlong\n00ff", "xmp\n2\nnot hex"] {
+        assert_eq!(raw_profile(text), None, "{text:?}");
+    }
+    assert_eq!(raw_profile("\nxmp\n 2\n00\nff"), Some(vec![0, 255]));
+}
+
+/// The start of a C2PA manifest store: its superbox and description box.
+fn c2pa_store() -> Vec<u8> {
+    let mut store = b"\0\0\0\x26jumb\0\0\0\x1ejumdc2pa".to_vec();
+    store.extend([0, 0x11, 0, 0x10, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71]);
+    store.extend(b"\x03c2pa\0");
+    store
+}
+
+#[test]
+fn a_manifest_store_is_told_from_other_data_in_its_chunk() {
+    let store = c2pa_store();
+    let (v, m) = run(&build_png(&[(b"caBX", &store), (b"IEND", &[])]));
+    assert_eq!(features(&v), ["c2pa"]);
+    assert_eq!(m.get("png.c2pa_bytes"), Some(store.len() as f64));
+    for other in [&b""[..], b"provenance", &store[..31]] {
+        let (v, m) = run(&build_png(&[(b"caBX", other), (b"IEND", &[])]));
+        assert_eq!(features(&v), ["malformed_chunk"]);
+        assert_eq!(m.get("png.c2pa_bytes"), Some(0.0));
+    }
+}
+
+/// Display P3 with the PQ curve, as an HDR screenshot has it.
+#[test]
+fn cicp_names_the_color_space() {
+    let (v, _) = run(&build_png(&[
+        (b"cICP", &[12, 16, 0, 1]),
+        (b"cICP", &[1, 13, 0, 1]),
+        (b"IEND", &[]),
+    ]));
+    assert_eq!(
+        v.get("png.cicp"),
+        Some(&json!({
+            "color_primaries": 12,
+            "transfer_function": 16,
+            "matrix_coefficients": 0,
+            "full_range": 1,
+        }))
+    );
+    let (v, _) = run(&build_png(&[(b"cICP", &[12, 16, 0, 1, 9]), (b"IEND", &[])]));
+    assert!(v.get("png.cicp").is_none());
+    assert_eq!(features(&v), ["malformed_chunk"]);
 }

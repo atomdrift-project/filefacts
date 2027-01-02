@@ -29,8 +29,9 @@
 //! - `font.features[]` — presence flags: `trailing_data`,
 //!   `interior_gaps`, `overlapping_tables`, `table_out_of_bounds`,
 //!   `truncated`, `size_mismatch`, `unknown_tables`, `signed` (DSIG),
-//!   `variable` (fvar), `bitmap` (colour/bitmap strikes), `text_content`.
-//! - `font.stowaway[]` — what the bytes the table directory does not account
+//!   `variable` (fvar), `bitmap` (colour/bitmap strikes), `text_content`,
+//!   `hidden_data` (`font.hidden_content_kinds` names some).
+//! - `font.hidden_content_kinds[]` — what the bytes the table directory does not account
 //!   for turn out to be: `pe`, `elf`, `macho`, `zip`, `gzip`, `xz`, `bzip2`,
 //!   `sevenz`, `rar`, `cab`, `zstd`, `shebang`, `base64`, `text`,
 //!   `high_entropy`. This is the difference between "a font with slack" and
@@ -139,17 +140,17 @@ struct Report {
     /// What the bytes a font does not account for turn out to be — see
     /// [`classify_region`]. Empty when every byte is claimed by a registered
     /// table, which is the normal case.
-    stowaway: Vec<&'static str>,
+    hidden_kinds: Vec<&'static str>,
     /// Total size of the regions no table accounts for: interior gaps,
     /// trailing data, and tables under an unregistered tag. The `name`/`post`
     /// string tables are searched for payload signatures too but are *not*
     /// counted here — they are legitimately claimed content, and counting
     /// them would report kilobytes of "stowaway" on every ordinary font. WOFF
     /// metadata and private blocks are treated the same way.
-    stowaway_bytes: u64,
+    hidden_bytes: u64,
     /// Shannon entropy over those same regions. Near 8.0 means compressed or
     /// encrypted content, which no font format leaves lying between tables.
-    stowaway_entropy: f64,
+    hidden_entropy: f64,
     /// For a file with no font signature: what its bytes actually are.
     content_kind: Option<&'static str>,
     /// Declared total size minus actual size. Non-zero means the header and
@@ -172,8 +173,8 @@ impl Report {
     }
 
     fn stow(&mut self, kind: &'static str) {
-        if !self.stowaway.contains(&kind) {
-            self.stowaway.push(kind);
+        if !self.hidden_kinds.contains(&kind) {
+            self.hidden_kinds.push(kind);
         }
     }
 
@@ -292,11 +293,11 @@ pub(super) fn extract(
             JsonValue::String(kind.to_string()),
         );
     }
-    if !report.stowaway.is_empty() {
-        report.flag("stowaway");
+    if !report.hidden_kinds.is_empty() {
+        report.flag("hidden_data");
         values.insert_key(
-            value_key!("font.stowaway"),
-            JsonValue::from(report.stowaway.as_slice()),
+            value_key!("font.hidden_content_kinds"),
+            JsonValue::from(report.hidden_kinds.as_slice()),
         );
     }
     if !report.problems.is_empty() {
@@ -331,8 +332,8 @@ pub(super) fn extract(
         metric!("font.declared_size_delta"),
         report.declared_size_delta as f64,
     );
-    metrics.insert(metric!("font.stowaway_bytes"), report.stowaway_bytes as f64);
-    metrics.insert(metric!("font.stowaway_entropy"), report.stowaway_entropy);
+    metrics.insert(metric!("font.hidden_bytes"), report.hidden_bytes as f64);
+    metrics.insert(metric!("font.hidden_entropy"), report.hidden_entropy);
     metrics.insert(metric!("font.printable_ratio"), printable);
     metrics.insert(
         metric!("font.leading_whitespace_bytes"),
@@ -909,7 +910,7 @@ enum RegionKind {
     /// (`name`, `post`), where the format puts readable text on purpose, or a
     /// WOFF metadata/private block, which the header declares and which holds
     /// compressed XML or vendor data. The bytes are legitimate content — they
-    /// must not inflate `font.stowaway_bytes`. Only a payload signature is
+    /// must not inflate `font.hidden_bytes`. Only a payload signature is
     /// worth reporting.
     Claimed,
 }
@@ -929,7 +930,7 @@ fn note_region(bytes: &[u8], start: u64, end: u64, report: &mut Report, kind: Re
     }
     let len = region.len() as u64;
     if kind == RegionKind::Unclaimed {
-        report.stowaway_bytes = report.stowaway_bytes.saturating_add(len);
+        report.hidden_bytes = report.hidden_bytes.saturating_add(len);
     }
     let Some(left) = report.scan_budget.checked_sub(len) else {
         report.problem("overlapping regions past the scan budget not examined");
@@ -937,7 +938,7 @@ fn note_region(bytes: &[u8], start: u64, end: u64, report: &mut Report, kind: Re
     };
     report.scan_budget = left;
     if kind == RegionKind::Unclaimed {
-        report.stowaway_entropy = report.stowaway_entropy.max(entropy::shannon(region));
+        report.hidden_entropy = report.hidden_entropy.max(entropy::shannon(region));
     }
     if let Some(found) = classify_region_within(region, &mut report.gzip_budget)
         && (kind == RegionKind::Unclaimed || !matches!(found, "text" | "base64" | "high_entropy"))

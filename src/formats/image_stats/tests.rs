@@ -56,10 +56,10 @@ fn statistics_do_not_depend_on_the_channel_layout() {
         for key in [
             "image.pixel_entropy",
             "image.histogram_flatness",
-            "image.r_entropy",
-            "image.g_entropy",
-            "image.b_entropy",
-            "image.delta_entropy",
+            "image.red_entropy",
+            "image.green_entropy",
+            "image.blue_entropy",
+            "image.neighbor_difference_entropy",
             "image.edge_density",
             "image.color_count",
         ] {

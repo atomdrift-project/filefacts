@@ -498,6 +498,14 @@ pub(super) fn plist_to_json(value: plist::Value, depth: u8) -> JsonValue {
     }
 }
 
+/// Whether a JUMBF box opens a C2PA manifest store, the signed record of where
+/// an image came from: a `jumb` superbox whose description box comes first
+/// and names the C2PA type. The signature itself is not checked.
+pub(super) fn is_c2pa_store(jumbf: &[u8]) -> bool {
+    jumbf.get(4..8) == Some(b"jumb")
+        && jumbf.get(12..32) == Some(b"jumdc2pa\x00\x11\x00\x10\x80\x00\x00\xaa\x00\x38\x9b\x71")
+}
+
 /// Classify the first few bytes of an embedded payload by magic.
 /// Returns a short kind label suitable for traits to match against
 /// (`"pe"`, `"elf"`, `"macho"`, `"ole2"`, `"zip"`, `"cab"`) or `None` when

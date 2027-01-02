@@ -271,7 +271,7 @@ fn woff2_catches_payload_even_when_declared_length_is_updated() {
     assert!(features(&v).contains(&"trailing_data".to_string()));
     assert!(m.get("font.trailing_bytes").unwrap() > 20.0);
     assert_eq!(
-        v.get("font.stowaway"),
+        v.get("font.hidden_content_kinds"),
         Some(&serde_json::json!(["shebang"]))
     );
 }
@@ -474,7 +474,7 @@ fn dsig_and_fvar_set_feature_flags() {
 }
 
 fn stowaway(v: &Values) -> Vec<String> {
-    v.get("font.stowaway")
+    v.get("font.hidden_content_kinds")
         .and_then(|x| x.as_array())
         .map(|a| {
             a.iter()
@@ -502,7 +502,7 @@ fn appended_executable_is_named_in_stowaway() {
     font.extend_from_slice(&fake_pe(2048));
     let (v, m) = run(&font);
     assert_eq!(stowaway(&v), vec!["pe"]);
-    assert!(m.get("font.stowaway_bytes").unwrap() > 2000.0);
+    assert!(m.get("font.hidden_bytes").unwrap() > 2000.0);
 }
 
 /// Payload parked in a gap between two tables: no table points at it, so
@@ -626,7 +626,7 @@ fn opaque_high_entropy_content_is_distinguished_from_text() {
 }
 
 /// A `name` table is legitimately claimed content, so its size must not
-/// land in `font.stowaway_bytes` — counting it reported several kilobytes
+/// land in `font.hidden_bytes` — counting it reported several kilobytes
 /// of "unaccounted-for" bytes on every ordinary font.
 #[test]
 fn name_table_bytes_are_not_counted_as_stowaway() {
@@ -636,8 +636,8 @@ fn name_table_bytes_are_not_counted_as_stowaway() {
         &[(b"head", &[0u8; 54]), (b"name", prose)],
     );
     let (_, m) = run(&font);
-    assert_eq!(m.get("font.stowaway_bytes"), Some(0.0));
-    assert_eq!(m.get("font.stowaway_entropy"), Some(0.0));
+    assert_eq!(m.get("font.hidden_bytes"), Some(0.0));
+    assert_eq!(m.get("font.hidden_entropy"), Some(0.0));
 }
 
 #[test]
@@ -648,8 +648,8 @@ fn a_clean_font_reports_no_stowaway() {
     );
     let (v, m) = run(&font);
     assert!(stowaway(&v).is_empty());
-    assert_eq!(m.get("font.stowaway_bytes"), Some(0.0));
-    assert_eq!(m.get("font.stowaway_entropy"), Some(0.0));
+    assert_eq!(m.get("font.hidden_bytes"), Some(0.0));
+    assert_eq!(m.get("font.hidden_entropy"), Some(0.0));
 }
 
 /// Deterministic pseudo-random bytes: high entropy, no signature.
@@ -724,23 +724,23 @@ fn woff_metadata_block_is_covered_not_stowaway() {
     assert_eq!(format_of(&v), "woff");
     assert_eq!(v.get("font.valid").and_then(JsonValue::as_bool), Some(true));
     assert!(stowaway(&v).is_empty(), "{:?}", stowaway(&v));
-    assert!(!features(&v).contains(&"stowaway".to_string()));
-    assert_eq!(m.get("font.stowaway_bytes"), Some(0.0));
-    assert_eq!(m.get("font.stowaway_entropy"), Some(0.0));
+    assert!(!features(&v).contains(&"hidden_data".to_string()));
+    assert_eq!(m.get("font.hidden_bytes"), Some(0.0));
+    assert_eq!(m.get("font.hidden_entropy"), Some(0.0));
     assert_eq!(m.get("font.gap_bytes"), Some(0.0));
     assert_eq!(m.get("font.trailing_bytes"), Some(0.0));
 }
 
 /// Covered is not unexamined. The private block is free-form vendor data,
 /// so an executable parked there is still named, as one in `name` is,
-/// while its bytes stay out of `font.stowaway_bytes`.
+/// while its bytes stay out of `font.hidden_bytes`.
 #[test]
 fn woff_private_block_is_covered_but_still_scanned() {
     let woff = build_woff(&[(b"head", &[0u8; 54])], &noise(64), &fake_pe(1024));
     let (v, m) = run(&woff);
     assert_eq!(v.get("font.valid").and_then(JsonValue::as_bool), Some(true));
     assert_eq!(stowaway(&v), vec!["pe"]);
-    assert_eq!(m.get("font.stowaway_bytes"), Some(0.0));
+    assert_eq!(m.get("font.hidden_bytes"), Some(0.0));
 }
 
 /// A block declared past the end of the file is not covered ground.
@@ -788,7 +788,7 @@ fn overlapping_tables_share_one_scan_budget() {
     font.resize(len, 0);
     let (v, m) = run(&font);
     assert_eq!(stowaway(&v), vec!["pe"]);
-    assert!(m.get("font.stowaway_bytes").unwrap() > (len * 2) as f64);
+    assert!(m.get("font.hidden_bytes").unwrap() > (len * 2) as f64);
     let problems = v.get("font.problems").and_then(|x| x.as_array()).unwrap();
     assert!(
         problems
@@ -857,5 +857,5 @@ fn small_gzip_tables_share_one_probe_budget() {
     assert_eq!(report.gzip_budget, 0);
     // Probed alone, every table spends the 64 KiB output cap.
     assert!(512 * (64 << 10) > 8 * gzip_probe_budget(bytes.len()));
-    assert!(report.stowaway.contains(&"gzip"));
+    assert!(report.hidden_kinds.contains(&"gzip"));
 }

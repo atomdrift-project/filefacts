@@ -14,12 +14,19 @@
 //!
 //! - `media.container` — `png`, `wav`, `gif`, `sfnt`, … which format claimed it
 //! - `media.valid` — the structure parsed and fits inside the file
-//! - `media.stowaway[]` — what the unaccounted-for bytes turn out to be
+//! - `media.hidden_content_kinds[]` — what the unaccounted-for bytes turn out to be
 //! - `media.content_kind` — for a file with no valid container at all, what
 //!   its bytes actually are
 //! - `media.cache_metadata` — the browser whose cache record follows the image
-//! - `media.trailing_bytes` / `media.gap_bytes` / `media.stowaway_bytes` /
-//!   `media.stowaway_entropy`
+//! - `media.trailing_bytes` — what follows the container's end, less the
+//!   slack alignment may take; 0 when that is too little to hide anything
+//! - `media.gap_bytes` — holes between the container's regions
+//! - `media.hidden_bytes` — gaps and trailer together, which no viewer shows,
+//!   padding included; `media.hidden_entropy` is that of the most random one
+//! - `media.trailing_longest_text_run_bytes` /
+//!   `media.metadata_longest_text_run_bytes` — the longest stretch without
+//!   whitespace after the end, and in metadata. Encoded data runs on; prose
+//!   does not
 //! - `media.trailing_padding_bytes` — the trailer's length when it is a single
 //!   byte value repeated, as servers and writers pad, and 0 otherwise
 //!
@@ -229,9 +236,9 @@ fn firefox_cache_content(bytes: &[u8]) -> Option<&[u8]> {
 pub(crate) fn emit(bytes: &[u8], coverage: &Coverage, values: &mut Values, metrics: &mut Metrics) {
     super::embedded_php::extract(bytes, values);
     let file_len = bytes.len() as u64;
-    let mut stowaway: Vec<&'static str> = Vec::new();
-    let mut stowaway_bytes: u64 = 0;
-    let mut stowaway_entropy: f64 = 0.0;
+    let mut hidden_kinds: Vec<&'static str> = Vec::new();
+    let mut hidden_bytes: u64 = 0;
+    let mut hidden_entropy: f64 = 0.0;
     let mut trailing_content_kind = None;
     let mut trailing_max_token_bytes: usize = 0;
     let mut freeform_max_token_bytes: usize = 0;
@@ -246,15 +253,15 @@ pub(crate) fn emit(bytes: &[u8], coverage: &Coverage, values: &mut Values, metri
             return None;
         }
         if counted {
-            stowaway_bytes = stowaway_bytes.saturating_add(region.len() as u64);
-            stowaway_entropy = stowaway_entropy.max(entropy::shannon(region));
+            hidden_bytes = hidden_bytes.saturating_add(region.len() as u64);
+            hidden_entropy = hidden_entropy.max(entropy::shannon(region));
         }
         let kind = classify_region_within(region, &mut gzip_budget);
         if let Some(kind) = kind {
             let expected_text =
                 !allow_text && matches!(kind, "text" | "base64" | "encoded_text" | "high_entropy");
-            if !expected_text && !stowaway.contains(&kind) {
-                stowaway.push(kind);
+            if !expected_text && !hidden_kinds.contains(&kind) {
+                hidden_kinds.push(kind);
             }
         }
         kind
@@ -381,10 +388,10 @@ pub(crate) fn emit(bytes: &[u8], coverage: &Coverage, values: &mut Values, metri
         );
     }
     values.insert_key(value_key!("media.valid"), JsonValue::Bool(valid));
-    if !stowaway.is_empty() {
+    if !hidden_kinds.is_empty() {
         values.insert_key(
-            value_key!("media.stowaway"),
-            JsonValue::Array(stowaway.iter().map(|&s| JsonValue::from(s)).collect()),
+            value_key!("media.hidden_content_kinds"),
+            JsonValue::Array(hidden_kinds.iter().map(|&s| JsonValue::from(s)).collect()),
         );
     }
     if !problems.is_empty() {
@@ -399,16 +406,16 @@ pub(crate) fn emit(bytes: &[u8], coverage: &Coverage, values: &mut Values, metri
         trailing_padding_bytes as f64,
     );
     metrics.insert(
-        metric!("media.trailing_max_token_bytes"),
+        metric!("media.trailing_longest_text_run_bytes"),
         trailing_max_token_bytes as f64,
     );
     metrics.insert(
-        metric!("media.freeform_max_token_bytes"),
+        metric!("media.metadata_longest_text_run_bytes"),
         freeform_max_token_bytes as f64,
     );
     metrics.insert(metric!("media.gap_bytes"), gap_bytes as f64);
-    metrics.insert(metric!("media.stowaway_bytes"), stowaway_bytes as f64);
-    metrics.insert(metric!("media.stowaway_entropy"), stowaway_entropy);
+    metrics.insert(metric!("media.hidden_bytes"), hidden_bytes as f64);
+    metrics.insert(metric!("media.hidden_entropy"), hidden_entropy);
 }
 
 /// Whether a region is one byte value repeated. Writers and servers pad files

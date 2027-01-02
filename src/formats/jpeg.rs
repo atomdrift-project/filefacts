@@ -15,6 +15,7 @@
 //!   as Latin-1.
 //! - `jpeg.adobe.color_transform`, the APP14 color-transform byte.
 //! - `jpeg.features[]`: `exif`, `gps`, `icc`, `iptc`, `photoshop_irb`, `xmp`,
+//!   `c2pa` (a manifest store saying where the image came from, not verified),
 //!   `mpf` (a multi-picture index, as phones write before the pictures they
 //!   append), `jfif_thumbnail`, `concatenated_jpegs`, `missing_eoi`,
 //!   `custom_quantization`, `short_comment_length`,
@@ -26,9 +27,9 @@
 //! - `jpeg.{segment_count, app_segment_count, com_count, dqt_count,
 //!   dht_count, scan_count}` count segments, and `jpeg.soi_count` start-of-image
 //!   markers, one for each complete image after the first included.
-//! - `jpeg.app_bytes` totals the APPn segments, `jpeg.exif_size` the APP1
+//! - `jpeg.app_bytes` totals the APPn segments, `jpeg.app1_bytes` the APP1
 //!   ones whatever they hold; `jpeg.{exif_bytes, xmp_bytes, icc_bytes,
-//!   iptc_bytes}` total each kind of metadata by itself.
+//!   iptc_bytes, c2pa_bytes}` total each kind of metadata by itself.
 //! - `jpeg.{maker_note_bytes, thumbnail_bytes}` are declared inside the EXIF
 //!   block.
 //! - `jpeg.scan_bytes` is the entropy-coded image data, and
@@ -48,7 +49,9 @@ use serde_json::{Value as JsonValue, json};
 use std::io::{Cursor, Read};
 
 use crate::formats::bounded::Limits;
-use crate::formats::common::{XorScan, extract_binary_strings, put_str, utf8_or_latin1};
+use crate::formats::common::{
+    XorScan, extract_binary_strings, is_c2pa_store, put_str, utf8_or_latin1,
+};
 use crate::formats::exif::Exif;
 use crate::formats::image_stats;
 use crate::output::{Metrics, Strings, Values};
@@ -291,6 +294,9 @@ struct JpegState {
     xmp_bytes: u64,
     icc_bytes: u64,
     iptc_bytes: u64,
+    c2pa_bytes: u64,
+    /// The box instance number the C2PA store's segments share.
+    c2pa_box: Option<[u8; 2]>,
     restart_interval: u16,
     frame: Option<Frame>,
     quality: Option<u8>,
@@ -554,13 +560,28 @@ impl JpegState {
                     }
                 }
             }
+            // JUMBF boxes: `JP`, the number of the box this is a part of, the
+            // part's own number in four bytes, then the box, whose header
+            // every part repeats.
+            0xEB => {
+                if let Some((&[b'J', b'P', n0, n1, ..], jumbf)) = body.split_first_chunk::<8>() {
+                    if is_c2pa_store(jumbf) {
+                        self.flag("c2pa");
+                        self.c2pa_box = Some([n0, n1]);
+                    }
+                    if self.c2pa_box == Some([n0, n1]) {
+                        self.c2pa_bytes += len;
+                    }
+                }
+            }
             0xED => {
                 if let Some(block) = body.strip_prefix(b"Photoshop 3.0\0") {
                     self.flag("photoshop_irb");
-                    if block.starts_with(b"8BIM") {
+                    let iptc = iptc_len(block);
+                    if iptc > 0 {
                         self.flag("iptc");
                     }
-                    self.iptc_bytes += iptc_len(block);
+                    self.iptc_bytes += iptc;
                 }
             }
             // A short APP14 records nothing, exactly as the catch-all arm would.
@@ -650,11 +671,12 @@ impl JpegState {
         for (key, size) in [
             (metric!("jpeg.app_bytes"), self.app_bytes),
             (metric!("jpeg.comment_bytes"), self.comment_bytes),
-            (metric!("jpeg.exif_size"), self.app1_bytes),
+            (metric!("jpeg.app1_bytes"), self.app1_bytes),
             (metric!("jpeg.exif_bytes"), self.exif_bytes),
             (metric!("jpeg.xmp_bytes"), self.xmp_bytes),
             (metric!("jpeg.icc_bytes"), self.icc_bytes),
             (metric!("jpeg.iptc_bytes"), self.iptc_bytes),
+            (metric!("jpeg.c2pa_bytes"), self.c2pa_bytes),
             (metric!("jpeg.maker_note_bytes"), maker_note_bytes),
             (metric!("jpeg.thumbnail_bytes"), thumbnail_bytes),
             (metric!("jpeg.scan_bytes"), self.scan_bytes),

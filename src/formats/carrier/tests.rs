@@ -8,7 +8,7 @@ fn run(coverage: &Coverage, bytes: &[u8]) -> (Values, Metrics) {
 }
 
 fn stow(v: &Values) -> Vec<String> {
-    v.get("media.stowaway")
+    v.get("media.hidden_content_kinds")
         .and_then(|x| x.as_array())
         .map(|a| {
             a.iter()
@@ -38,7 +38,7 @@ fn fully_claimed_container_is_valid_and_quiet() {
     assert!(stow(&v).is_empty());
     assert_eq!(m.get("media.trailing_bytes"), Some(0.0));
     assert_eq!(m.get("media.gap_bytes"), Some(0.0));
-    assert_eq!(m.get("media.stowaway_bytes"), Some(0.0));
+    assert_eq!(m.get("media.hidden_bytes"), Some(0.0));
 }
 
 #[test]
@@ -80,7 +80,7 @@ fn freeform_region_allows_text_but_not_executables() {
     c.claim(200, 512);
     let (v, m) = run(&c, &bytes);
     assert!(stow(&v).is_empty());
-    assert_eq!(m.get("media.stowaway_bytes"), Some(0.0));
+    assert_eq!(m.get("media.hidden_bytes"), Some(0.0));
 
     let mut bytes = vec![0u8; 64];
     bytes.extend_from_slice(&fake_pe(64));
@@ -112,7 +112,7 @@ fn substituted_encoded_trailer_reports_encoded_text_and_token_len() {
             .and_then(|x| x.as_str()),
         Some("encoded_text")
     );
-    assert!(m.get("media.trailing_max_token_bytes").unwrap() >= 8192.0);
+    assert!(m.get("media.trailing_longest_text_run_bytes").unwrap() >= 8192.0);
 }
 
 #[test]
@@ -188,7 +188,7 @@ fn invalid_gzip_header_in_claimed_metadata_is_not_an_archive() {
     coverage.claim_freeform(64, 512);
     let (values, metrics) = run(&coverage, &bytes);
     assert!(!stow(&values).contains(&"gzip".to_string()));
-    assert_eq!(metrics.get("media.stowaway_bytes"), Some(0.0));
+    assert_eq!(metrics.get("media.hidden_bytes"), Some(0.0));
 }
 
 #[test]
@@ -370,9 +370,11 @@ fn freeform_metadata_tracks_max_printable_token_for_webp_and_gif() {
     let (_, m) = run(&cov, &webp);
     assert_eq!(m.get("media.trailing_bytes"), Some(0.0));
     assert!(
-        m.get("media.freeform_max_token_bytes").unwrap_or(0.0) >= 20_480.0,
+        m.get("media.metadata_longest_text_run_bytes")
+            .unwrap_or(0.0)
+            >= 20_480.0,
         "expected WebP EXIF freeform token >= 20480, got {:?}",
-        m.get("media.freeform_max_token_bytes")
+        m.get("media.metadata_longest_text_run_bytes")
     );
 
     // GIF with a 20 KiB unbroken payload split across 255-byte comment sub-blocks.
@@ -388,9 +390,11 @@ fn freeform_metadata_tracks_max_printable_token_for_webp_and_gif() {
     let (_, m) = run(&cov, &gif);
     assert_eq!(m.get("media.trailing_bytes"), Some(0.0));
     assert!(
-        m.get("media.freeform_max_token_bytes").unwrap_or(0.0) >= 20_480.0,
+        m.get("media.metadata_longest_text_run_bytes")
+            .unwrap_or(0.0)
+            >= 20_480.0,
         "expected GIF comment freeform token >= 20480, got {:?}",
-        m.get("media.freeform_max_token_bytes")
+        m.get("media.metadata_longest_text_run_bytes")
     );
 
     // Wrapped prose in a WebP XMP chunk stays small.
@@ -409,9 +413,11 @@ fn freeform_metadata_tracks_max_printable_token_for_webp_and_gif() {
     let cov = crate::formats::containers::riff(&webp_prose);
     let (_, m) = run(&cov, &webp_prose);
     assert!(
-        m.get("media.freeform_max_token_bytes").unwrap_or(9999.0) < 100.0,
+        m.get("media.metadata_longest_text_run_bytes")
+            .unwrap_or(9999.0)
+            < 100.0,
         "expected wrapped prose token < 100, got {:?}",
-        m.get("media.freeform_max_token_bytes")
+        m.get("media.metadata_longest_text_run_bytes")
     );
 }
 
